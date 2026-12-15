@@ -259,6 +259,119 @@ DIRECTOR_MODEL='gpt-6.2-sol'
 FAST_CHAT_MODEL='qwen3.8-flash'
 FALLBACK_CHAT_MODEL='gemini-3.8-flash'
 
+# Deterministic production calculator: no language-model request, no media execution.
+# Prices are the engine's configured catalog snapshot, not a live quote.
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
+_CALC_NUM=r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+'
+_CALC_TIME=r'(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)'
+
+def _calc_decimal(value):
+    n=Decimal(str(value).replace(',',''))
+    if not n.is_finite() or n<0 or n>Decimal('1000000000'):raise ValueError('Enter a non-negative number within the calculator range.')
+    return n
+
+def _calc_money(n,places=2):
+    return '$'+format(n.quantize(Decimal(1).scaleb(-places),rounding=ROUND_HALF_UP),f',.{places}f')
+
+def _calc_duration(n):
+    seconds=int(n.to_integral_value(rounding=ROUND_FLOOR));h,rem=divmod(seconds,3600);m,s=divmod(rem,60)
+    return (f'{h}h ' if h else '')+(f'{m}m ' if m or h else '')+f'{s}s'
+
+def production_calculator(command,history=(),chosen=()):
+    q=command.lower().replace('–','-').replace('—','-').strip()
+    # Never turn an explicit script/scene instruction into a calculator response.
+    if re.match(r'^\s*(?:please\s+)?(?:write|draft|script|make|create|generate|render|extend|animate|produce)\b',q) and not re.search(r'\b(?:estimate|calculate|how much|how many|cost of|budget for)\b',q):return None
+    if re.search(r'\b(?:wallet|balance|credits? left|money left)\b',q) and re.search(r'\b(?:what|how much|check|show|remaining|available|left|balance)\b',q) and not re.search(r'\b(?:video|movie|clip|seconds?|minutes?|hours?|generate|cost per)\b',q):
+        w=wallet_balance()
+        if not w.get('connected'):return {'text':'Connect ArgoLink in Settings to check your wallet balance.'}
+        if 'error' in w:return {'text':'I could not retrieve your current ArgoLink balance. '+w['error']}
+        return {'text':f"ArgoLink available balance: {_calc_money(_calc_decimal(w['available']))}. Held: {_calc_money(_calc_decimal(w['held']))}. Total: {_calc_money(_calc_decimal(w['total']))}. This is your provider wallet, not a guaranteed video budget."}
+    financial=bool(re.search(r'\b(?:how much|cost|costs|price|pricing|budget|afford|spend|pay|charge|charges|dollars?|usd|wallet|balance|credits?)\b|\$',q))
+    question=bool('?' in q or re.search(r'\b(?:how much|how many|how long|what|calculate|estimate|compare|can i|would|will|could|per second|per minute)\b',q))
+    video=bool(re.search(r'\b(?:video|movie|film|clip|footage|generation|generate|seedance|kling|wan|grok|minimax|magi|happywan|gemini.omni|seconds?|minutes?|hours?|secs?|mins?|hrs?)\b',q))
+    previous=next((x.get('calculator') for x in reversed(history) if x.get('role')=='assistant'),None)
+    follow=bool(isinstance(previous,dict) and re.match(r'^(?:and|what about|how about|instead|at|with|for)\b',q) and len(q)<160 and (financial or video or re.search(r'\b(?:480p|720p|1080p|4k|2k|768p)\b',q)))
+    if not (financial and question and video or follow):return None
+    if re.search(r'\b(?:director|chat|conversation|tokens?|subscription|course|revenue|profit|ad revenue|youtube|facebook|rpm|cpm|hedra|openart|higgsfield)\b',q) and not re.search(r'\b(?:per (?:output )?(?:second|sec|minute|min|hour|hr)|seedance|kling|wan|grok)\b',q):return None
+    if re.search(r'-\s*\$|\$\s*-|(?<![\w.])-\d+(?:\.\d+)?\s*(?:usd|dollars?|seconds?|minutes?|hours?)\b',q):return {'text':'Enter a non-negative budget, price and duration.'}
+    if re.search(r'\b(?:euros?|eur|gbp|pounds?|naira|ngn)\b|[€£₦]',q):return {'text':'The configured generator rates are in US dollars. Give me the USD budget or USD per-second rate; I will not invent an exchange rate.'}
+    if re.search(r'\b(?:extend|extension|video reference|reference video|input video|retries|retry|regenerat\w*|retakes?|upscal\w*|tax|vat|discount)\b',q) or any(x.suffix.lower() in e.VIDEO for x in chosen):
+        return {'text':'That calculation needs more than the standard output-second rate. For an extension or video-reference clip, use the production review for the exact reference-aware estimate. For retries, upscaling or taxes, provide a separate total generated duration or extra cost. No generation has been started.'}
+    # Extract explicit price per unit before extracting the available budget.
+    rate_pat=rf'(?:\$\s*|usd\s*)?({_CALC_NUM})\s*(?:usd|dollars?)?\s*(?:per\s+(?:output\s+)?|/\s*|a\s+)({_CALC_TIME})\b'
+    # _CALC_TIME contains a capturing group; use the last group for the unit.
+    rm=re.search(rate_pat,q)
+    explicit_rate=None
+    def factor(u):return Decimal(3600 if u.startswith('h') else 60 if u.startswith('m') else 1)
+    if rm:
+        explicit_rate=_calc_decimal(rm.group(1))/factor(rm.group(2));q2=q[:rm.start()]+' '+q[rm.end():]
+    else:q2=q
+    if explicit_rate is not None and explicit_rate<=0:return {'text':'The price per second must be greater than zero.'}
+    money_pat=rf'\$\s*({_CALC_NUM})|\busd\s*({_CALC_NUM})|\b({_CALC_NUM})\s*(?:usd|dollars?)\b'
+    monies=[_calc_decimal(next(x for x in m.groups() if x is not None)) for m in re.finditer(money_pat,q2)]
+    if len(monies)>1:return {'text':'I found more than one dollar amount. Please give one budget and one per-second rate (or specify the model and resolution).'}
+    budget=monies[0] if monies else None
+    wallet_used=False
+    if budget is None and re.search(r'\b(?:my|current|remaining|available)\s+(?:argo(?:link)?\s+)?(?:wallet|balance)\b',q):
+        w=wallet_balance()
+        if not w.get('connected') or 'available' not in w:return {'text':'I cannot retrieve your available USD wallet balance. Enter a dollar budget or connect ArgoLink in Settings.'}
+        budget=_calc_decimal(w['available']);wallet_used=True
+    # Recognize spelled model names with spaces or hyphens; keep longest match.
+    aliases={k:re.escape(k).replace(r'\-',r'[\s-]*') for k in e.MODELS}
+    matches=[]
+    for key,pattern in aliases.items():
+        for m in re.finditer(r'(?<![\w.])'+pattern+r'(?![\w.])',q):matches.append((m.start(),m.end(),key))
+    models=[];covered=[]
+    for a,b,key in sorted(matches,key=lambda x:-(x[1]-x[0])):
+        if not any(a<d and b>c for c,d in covered):covered.append((a,b));models.append(key)
+    if not models and re.search(r'\bseedance\b',q):
+        if re.search(r'\bseedance[\s-]*\d',q):return {'text':'I could not identify that Seedance version in the configured catalog. Please use its exact model name.'}
+        models=['seedance-2.5']
+    if not models and re.search(r'\b(?:kling|grok|wan|minimax|magi|happywan|gemini)\b',q) and explicit_rate is None:return {'text':'Which exact video model and resolution do you mean? I can calculate using the configured rates once specified.'}
+    quals=list(dict.fromkeys(re.findall(r'\b(?:480p|720p|1080p|768p|2k|4k)\b',q)))
+    if len(models)>1 or len(quals)>1:
+        if explicit_rate is not None:return {'text':'For a model comparison, please omit the custom rate and give a budget or duration.'}
+    if not models:models=[previous.get('model','seedance-2.5') if follow else 'seedance-2.5']
+    if not quals:quals=[previous.get('resolution','480p') if follow else '480p']
+    if follow and explicit_rate is None and not matches and not re.search(r'\bseedance\b',q) and not re.search(r'\b(?:480p|720p|1080p|768p|2k|4k)\b',q) and previous.get('custom_rate'):
+        explicit_rate=_calc_decimal(previous['custom_rate'])
+    # Durations and clip counts, including 30-second clips.
+    durations=[]
+    for m in re.finditer(rf'(?<![\w.])({_CALC_NUM})\s*[- ]?\s*{_CALC_TIME}\b',q2):durations.append((_calc_decimal(m.group(1))*factor(m.group(2)),m.end()))
+    clip_seconds=None;target=None
+    for n,end in durations:
+        if re.match(r'\s*(?:long\s+)?clips?\b',q2[end:]):clip_seconds=n
+        else:target=(target or Decimal(0))+n
+    count_match=re.search(rf'(?<![\w.])({_CALC_NUM})(?:\s+x\s*|\s+)(?:{_CALC_NUM})\s*[- ]?\s*{_CALC_TIME}\s*clips?\b',q2)
+    if count_match and clip_seconds is not None:target=_calc_decimal(count_match.group(1))*clip_seconds
+    if target is None and clip_seconds is not None and budget is None:target=clip_seconds
+    if follow and budget is None and target is None and previous.get('budget') is not None:budget=_calc_decimal(previous['budget'])
+    if follow and budget is None and target is None and previous.get('target') is not None:target=_calc_decimal(previous['target'])
+    if follow and clip_seconds is None and previous.get('clip_seconds') is not None:clip_seconds=_calc_decimal(previous['clip_seconds'])
+    if clip_seconds is not None and clip_seconds<=0:return {'text':'Clip duration must be greater than zero.'}
+    if not budget and budget is not None:budget=Decimal(0)
+    lines=[]
+    for model in models:
+        for res in quals:
+            if explicit_rate is None:
+                if model not in e.MODELS or res not in e.MODELS[model]:return {'text':f'{model} does not have a configured {res} rate. Please choose a supported model and resolution.'}
+                rate=_calc_decimal(e.MODELS[model][res]);label=f'{model} · {res} (configured base rate)'
+            else:rate=explicit_rate;label='Your supplied rate'
+            if rate<=0:return {'text':'The configured rate is invalid. No estimate available.'}
+            if clip_seconds is not None and explicit_rate is None and (clip_seconds!=int(clip_seconds) or not e.DURATIONS[model][0]<=clip_seconds<=e.DURATIONS[model][1]):return {'text':f'{model} supports {e.DURATIONS[model][0]}–{e.DURATIONS[model][1]} seconds per clip. Choose a valid clip duration.'}
+            lines.append(f'{label}: {_calc_money(rate,6).rstrip("0").rstrip(".")}/second.')
+            if budget is not None:
+                n=budget/rate;lines.append(f'{_calc_money(budget)} ÷ {rate:f} = {n:.2f} seconds, approximately {_calc_duration(n)} of footage.')
+                if clip_seconds is not None:
+                    clips=int((budget/(rate*clip_seconds)).to_integral_value(rounding=ROUND_FLOOR));lines.append(f'{clips:,} complete {clip_seconds:f}-second clips at {_calc_money(rate*clip_seconds,4)} each; {_calc_money(budget-rate*clip_seconds*clips)} remaining.')
+            if target is not None:
+                cost=target*rate;lines.append(f'{_calc_duration(target)} ({target:f} seconds) × {rate:f} = {_calc_money(cost)} estimated generation cost.')
+                if budget is not None:lines.append('Budget remaining: '+_calc_money(budget-cost) if budget>=cost else 'Additional budget required: '+_calc_money(cost-budget))
+            if budget is None and target is None:lines.append(f'One minute: {_calc_money(rate*60)}. One hour: {_calc_money(rate*3600)}.')
+    if wallet_used:lines.insert(0,'Using your current available ArgoLink wallet balance in USD.')
+    lines.append('Calculated locally. Base output-only estimate; excludes video-reference/extension billing, retries, Director chat, upscaling and taxes. '+('Uses your supplied rate, not a verified provider quote.' if explicit_rate is not None else 'Uses the app’s stored rate catalog, not a live provider quote.'))
+    return {'text':'\n\n'.join(lines),'calculator':{'model':models[0],'resolution':quals[0],'custom_rate':str(explicit_rate) if explicit_rate is not None else None,'budget':str(budget) if budget is not None else None,'target':str(target) if target is not None else None,'clip_seconds':str(clip_seconds) if clip_seconds is not None else None}}
+
 def needs_production_model(command,chosen):
     return bool(chosen or re.search(r'\b(?:generate|create|render|extend|continue|analyse|analyze|extract|trim|crop|join|produce|inspect|compare)\b',command,re.I) or re.match(r'^\s*(?:please\s+)?(?:make|do it|go ahead|proceed|yes\b)',command,re.I))
 ACTIVE={}
@@ -466,7 +579,7 @@ def director_plan(p,command,chosen,h,emit=None,previous=None):
                 for t,img in e.samples(path,3,td):
                     content.extend([{'type':'text','text':f'Video {path.name}, sampled frame at {t:.2f}s (no audio)'},{'type':'image_url','image_url':{'url':e.image_data(img)}}])
         # One request per turn; do not make a second paid request just to classify intent.
-        request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat respond briefly and return only message and action=chat. For explicit production requests return all necessary action fields.'},{'role':'user','content':content}],'max_completion_tokens':2400 if deep else 1600}
+        request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat respond briefly and return only message and action=chat. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields.'},{'role':'user','content':content}],'max_completion_tokens':2400 if deep else 1600}
         if deep:request['reasoning_effort']='low'
         raw=director_request(request,KEYS['argo'],90 if deep else 45,emit)
     raw=re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip());plan=json.loads(raw)
@@ -776,7 +889,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.2.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.2.6'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -900,6 +1013,13 @@ class Handler(BaseHTTPRequestHandler):
                     command=str(b.get('text','')).strip();mode=b.get('mode','local');names=b.get('files',[])
                     if not command or len(command)>12000 or not isinstance(names,list) or len(names)>9:raise ValueError('Enter a message and up to nine attachments.')
                     chosen=[target(p,n) for n in names]
+                    if mode=='director' and b.get('production_mode') is None and b.get('attachments_only') is not True:
+                        h=e.read_chat(p)
+                        calculation=production_calculator(command,h,chosen)
+                        if calculation is not None:
+                            item={'role':'assistant',**calculation}
+                            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+                            return self.reply({'ok':True,'chat_reply':item})
                     if b.get('creative_workflow') is not None:
                         if mode!='director' or b.get('production_mode') is not None:raise ValueError('Creative planning requires Director mode.')
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
