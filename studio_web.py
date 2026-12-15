@@ -456,6 +456,57 @@ def director_plan(p,command,chosen,h,emit=None,previous=None):
     if not isinstance(plan,dict):raise ValueError('Director did not return a valid plan.')
     return plan
 
+CREATIVE_WORKFLOWS = {
+    'storyboard': ('Storyboard', 'Build a coherent visual storyboard with sequential beats, framing, blocking, lighting, continuity, and a standalone still-image prompt for each panel. Each shot must also have a motion prompt.'),
+    'ugc': ('UGC Creator', 'Create a natural creator-style video: immediate relatable hook, conversational demonstration, realistic handheld framing, truthful claims only, and a clear call to action. Do not invent personal testimonials.'),
+    'short': ('Shorts Creator', 'Create a scroll-stopping vertical short with a hook in the first 1–3 seconds, tight pacing, clear payoff, natural dialogue and shareable ending. Avoid forced engagement bait.'),
+    'animate': ('Animate', 'Animate the supplied stills using specific subject motion, camera movement, and stable identity and composition. No unrelated changes to the reference.'),
+    'product': ('Product Spot', 'Create a polished commercial with product hero shot, detail shots, realistic demonstration, lighting and a clear call to action. Preserve product shape and branding from references; do not invent claims.'),
+    'presenter': ('Presenter', 'Develop a natural on-camera presenter sequence with exact spoken lines, realistic gestures, eye contact, pauses and voice reference guidance. Do not claim exact lip sync is guaranteed.'),
+    'shots': ('Shot Designer', 'Create a shot list with framing, lens feel, blocking, movement, lighting, sound and continuity. Include purposeful coverage, not repetitive angles.'),
+    'movie': ('Movie Director', 'Develop dramatic sequential movie scenes with escalating stakes, consistent characters, natural dialogue and strong cliffhangers. Number clips in the video prompts.'),
+    'podcast': ('AI Podcast', 'Design a believable podcast conversation with speaker-specific lines, natural reaction shots, pauses, a hook and a useful payoff.'),
+    'musicvideo': ('Music Video', 'Design visually coherent music-video shots aligned with the supplied song or described rhythm; do not invent lyrics or claim to have heard audio you cannot access.'),
+    'poster': ('Poster & Thumbnail', 'Design distinct visual concepts with a focal character, readable hierarchy, composition, negative space and a compelling visual hook. Keep lettering instructions precise.'),
+    'character': ('Character Studio', 'Design reusable character reference shots with consistent face, clothing, height and body proportions; include neutral lighting and useful reference angles.')
+}
+
+def creative_plan(p, command, chosen, options):
+    if not isinstance(options,dict) or options.get('type') not in CREATIVE_WORKFLOWS:raise ValueError('Choose a creative workflow.')
+    key=options['type']; title,rules=CREATIVE_WORKFLOWS[key]
+    count=options.get('shots',4);duration=options.get('duration',30);ratio=options.get('ratio','9:16')
+    if type(count) is not int or not 1<=count<=8 or type(duration) is not int or not 4<=duration<=120 or ratio not in ('9:16','16:9','1:1'):raise ValueError('Invalid creative planning settings.')
+    if duration<count:raise ValueError('Choose at least one second per shot.')
+    if key=='animate' and not any(x.suffix.lower() in e.IMAGE for x in chosen):raise ValueError('Attach at least one still image to animate.')
+    if not KEYS['argo']:raise ValueError('Connect ArgoLink first. Planning may incur text-model charges.')
+    catalog=files(p)[:150];known={x['name'] for x in catalog};known.update(x.name for x in chosen)
+    context={'brief':command,'workflow':title,'shot_count':count,'total_seconds':duration,'aspect_ratio':ratio,'attached':[x.name for x in chosen],'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p)}
+    content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
+    for path in chosen[:4]:
+        if path.suffix.lower() in e.IMAGE:content.extend([{'type':'text','text':'Image: '+path.name},{'type':'image_url','image_url':{'url':e.image_data(path)}}])
+    system='You are a specialist creative director. '+rules+' Return ONLY JSON with message (short overview) and shots (array of exactly the requested count). Each shot has title, framing, action, dialogue, sound, image_prompt, video_prompt, references (array of exact existing filenames from supplied context). Do not invent files or claim to inspect audio/video from filenames. Include exact user dialogue where provided. Prompts must stand alone, specify reference purpose and aspect ratio; video prompts must include numbered Clip labels and timing. This is planning only, never execute anything.'
+    raw=director_request({'model':DIRECTOR_MODEL,'messages':[{'role':'system','content':system},{'role':'user','content':content}],'max_completion_tokens':6500,'reasoning_effort':'low'},KEYS['argo'],90)
+    obj=json.loads(re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip()))
+    if not isinstance(obj,dict) or not isinstance(obj.get('shots'),list) or len(obj['shots'])!=count:raise ValueError('Director returned an incomplete shot plan. No media generation started.')
+    shots=[]
+    for i,shot in enumerate(obj['shots']):
+        if not isinstance(shot,dict):raise ValueError('Invalid shot plan.')
+        clean={}
+        for field in ('title','framing','action','dialogue','sound','image_prompt','video_prompt'):
+            value=shot.get(field,'')
+            if not isinstance(value,str):raise ValueError('Invalid shot text.')
+            clean[field]=value.strip()[:4000]
+        if not clean['image_prompt'] or not clean['video_prompt']:raise ValueError('Shot prompts missing. No media generation started.')
+        refs=shot.get('references',[])
+        if not isinstance(refs,list):raise ValueError('Invalid shot references.')
+        refs=list(dict.fromkeys(x for x in refs if isinstance(x,str) and x in known))[:9]
+        # Never silently drop explicitly attached references from the proposed shot selection.
+        refs=list(dict.fromkeys([x.name for x in chosen]+refs))[:9]
+        clean.update(number=i+1,seconds=duration//count+(1 if i<duration%count else 0),references=refs)
+        shots.append(clean)
+    msg=obj.get('message','')
+    return {'type':key,'title':title,'ratio':ratio,'duration':duration,'message':str(msg)[:2000],'shots':shots}
+
 def clean_director(p,plan,chosen,command,auto_voice=True):
     action=plan.get('action','chat')
     if action not in {'chat','local','video','extend','image','remember'}:raise ValueError('Unknown director action.')
@@ -683,7 +734,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.2';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -708,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -831,7 +882,13 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path=='/studio-api/chat':
                     command=str(b.get('text','')).strip();mode=b.get('mode','local');names=b.get('files',[])
                     if not command or len(command)>12000 or not isinstance(names,list) or len(names)>9:raise ValueError('Enter a message and up to nine attachments.')
-                    chosen=[target(p,n) for n in names];explicit=b.get('production_mode');fixed={}
+                    chosen=[target(p,n) for n in names]
+                    if b.get('creative_workflow') is not None:
+                        if mode!='director' or b.get('production_mode') is not None:raise ValueError('Creative planning requires Director mode.')
+                        if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                        workflow=creative_plan(p,command,chosen,b['creative_workflow'])
+                        h=e.read_chat(p);e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},{'role':'assistant','text':workflow['message'] or 'Your shot plan is ready. Review the shots before generating.','creative_plan':workflow}]);return self.reply({'ok':True})
+                    explicit=b.get('production_mode');fixed={}
                     if explicit is not None:
                         if mode!='director' or not isinstance(explicit,dict) or explicit.get('action') not in ('video','extend','image'):raise ValueError('Invalid production mode.')
                         action=explicit['action'];fixed={'action':action,'model':explicit.get('model','seedance-2.5')}
