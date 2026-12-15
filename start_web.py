@@ -26,7 +26,8 @@ def main():
             if p.poll() is None:p.terminate()
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     try:
-        children.append(subprocess.Popen([sys.executable,'-m','streamlit','run','app.py'],env=stream_env))
+        children.append(subprocess.Popen([sys.executable,'-m','streamlit','run','app.py','--server.baseUrlPath=tools'],env=stream_env))
+        children.append(subprocess.Popen([sys.executable,'studio_web.py'],env=stream_env))
         children.append(subprocess.Popen(['caddy','run','--config','Caddyfile','--adapter','caddyfile'],env=proxy_env))
         while all(p.poll() is None for p in children):time.sleep(.5)
     finally:

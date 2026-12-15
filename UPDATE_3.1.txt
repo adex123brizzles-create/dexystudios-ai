@@ -1,0 +1,14 @@
+DEXY STUDIOS AI — 3.1 CUSTOM WEB INTERFACE
+
+Deploy: Extract and upload all ten files (excluding this instruction file if desired) to the ROOT of your existing private GitHub repository, main branch. Replace files with matching names. Commit them together. Render should auto-deploy.
+Do not change render.yaml, hosting, DNS, disk mount, or password. Do not upload secrets or projects.
+
+New homepage: https://ai.dexystudio.com/
+Existing advanced Streamlit tools: https://ai.dexystudio.com/tools/ (Settings > Advanced studio tools).
+The new frontend and the advanced tools share the same project disk, chat history and job journals. Avoid editing/deleting the same project in two tabs at once.
+
+Settings: enter a new ArgoLink API key and, optionally, an OpenAI key. Keys entered in the new interface remain in server memory until a restart. To persist them across deploys and use the same keys in advanced tools, set ARGOLINK_API_KEY and (optional) OPENAI_API_KEY in Render Environment. Do not put keys in GitHub or in chat. Your existing HTTP Basic login remains studio + DEXY_STUDIO_PASSWORD.
+
+Chat defaults to Create video; the square model icon opens modes (Create, Extend, Local free commands, Paid AI). + uploads files; @ selects existing project files. All paid generations require review and approval. The library button switches to a separate filterable gallery. Local operations are deterministic; full conversational/visual analysis requires the optional OpenAI API. The new chat samples four video frames for paid analysis; advanced sampling and dialogue transcription remain under Advanced studio tools. Ordinary generation accepts image and WAV references; Extend uses a video and defaults to the last 10s plus 30s of new footage. Review settings before authorizing. Original files are preserved. Completed new jobs are saved when their chat tracker is open; prior jobs or failed downloads can be saved manually. The app does not automatically retry paid generations.
+
+Verified locally: Python and JS syntax; API upload, path rejection, local frame extraction, simulated generation/status/duplicate prevention, byte-identical download, range requests, file deletion and request protection. Live ArgoLink, OpenAI, Caddy/Render deployment and browser/mobile layout not yet tested. Browser testing was blocked in the development environment. The extra native web process and existing advanced tools share the 512 MB instance, so large edits may exceed memory. If deploy fails, revert the GitHub commit to the previous working version. Before uploading private files or keys, test that the homepage AND /tools/ AND /studio-api/state require login in a fresh private browser. Health endpoint intentionally contains no private data.
