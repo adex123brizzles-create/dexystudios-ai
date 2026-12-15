@@ -149,6 +149,102 @@ def records(p):
             except (ValueError,TypeError,KeyError):continue
     return r
 
+
+# Script clip labels are user-authored, not generation order. Never guess a missing take.
+_CLIP_WORDS='zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split()
+_CLIP_NUMBERS={w:i for i,w in enumerate(_CLIP_WORDS) if i}
+for tens,w in enumerate('twenty thirty forty fifty sixty seventy eighty ninety'.split(),2):
+    _CLIP_NUMBERS[w]=tens*10
+    for n in range(1,10):
+        _CLIP_NUMBERS[w+' '+_CLIP_WORDS[n]]=tens*10+n
+        _CLIP_NUMBERS[w+'-'+_CLIP_WORDS[n]]=tens*10+n
+_CLIP_NUMBER=r'(?:[0-9]{1,4}|'+ '|'.join(sorted(_CLIP_NUMBERS,key=len,reverse=True))+r')(?!\w)'
+def clip_int(value):
+    return int(value) if value.isdigit() else _CLIP_NUMBERS[value.lower()]
+
+def prompt_clip_number(text):
+    if not isinstance(text,str):return None
+    # Recognise headings and explicit generation requests, not casual mentions of source clips.
+    pattern=r'(?im)^\s*(?:[#*>\-]+\s*)*(?:(?:please\s+)?(?:can you\s+|could you\s+)?(?:generate|create|render|produce|make)\s+(?:the\s+)?)?(?:scene\s+\d+\s*[,/:\-–—]\s*)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')'
+    values=set()
+    for match in re.finditer(pattern,text):
+        n=clip_int(match[1]);rest=text[match.end():].split('\n',1)[0]
+        if re.match(r'\s*(?:\*{1,2})?\s*(?:to|through|and)\b',rest,re.I) or re.fullmatch(r'\s*[-–—]\s*(?:clip\s+)?'+_CLIP_NUMBER+r'\s*',rest,re.I):continue
+        if 1<=n<=9999:values.add(n)
+    return next(iter(values)) if len(values)==1 else None
+
+def clip_job_number(row):
+    n=row.get('clip_number')
+    return n if type(n) is int and 1<=n<=9999 else prompt_clip_number(row.get('prompt'))
+
+def clip_jobs(p):
+    result=records(p)
+    # Older director versions sometimes rewrote the prompt without its heading.
+    # Recover only a label from the adjacent, actually approved proposal, linked
+    # to the same task's saved production prompt. No position-based assignment.
+    recent_number=None;approved=None
+    for message in e.read_chat(p):
+        if message['role']=='user':
+            n=prompt_clip_number(message['text'])
+            if n:recent_number=n
+            elif not message['text'].startswith('Correction:'):recent_number=None
+            approved=None
+        if isinstance(message.get('approved_proposal'),dict):
+            plan=message['approved_proposal'];approved=(plan.get('prompt'),clip_job_number(plan) or recent_number)
+        tid=message.get('task_id')
+        if tid in result:
+            row=result[tid]
+            if not clip_job_number(row) and approved and approved[0] and approved[0]==row.get('prompt') and approved[1]:row['clip_number']=approved[1]
+            if not clip_job_number(row) and message.get('prompt')==row.get('prompt') and message.get('prompt') and prompt_clip_number(message['prompt']):row['clip_number']=prompt_clip_number(message['prompt'])
+            approved=None;recent_number=None
+    for tid,row in result.items():
+        n=clip_job_number(row)
+        if n:row['clip_number']=n
+        name=saved_clip(p,tid,row)
+        if name:row['saved']=name
+    return result
+
+def saved_clip(p,tid,row):
+    if row.get('deleted_output'):return None
+    name=row.get('saved') or row.get('extension')
+    if name:
+        try:
+            path=target(p,name)
+            if path.suffix.lower() in e.VIDEO:return name
+        except ValueError:pass
+        return None
+    prefix='extension_' if row.get('kind')=='extension' or row.get('source') else 'generated_'
+    stem=re.sub(r'[^a-zA-Z0-9._-]+','_',prefix+tid)[:70].strip('._')
+    candidates=[x for x in (p/'Media').glob(stem+'*.mp4') if x.is_file() and not x.is_symlink() and (x.stem==stem or re.fullmatch(re.escape(stem)+r'_[0-9a-f]{8}',x.stem))]
+    # Truncated task IDs cannot safely identify a file absent an explicit saved record.
+    return candidates[0].name if len(candidates)==1 and stem==prefix+tid else None
+
+def numbered_join_request(command):
+    q=re.sub(r'\s+',' ',command.strip().lower()).strip(' .?!')
+    m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stitch|combine|merge)\s+(?:the\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+together)?(?:\s+please)?',q)
+    if not m:return None
+    a,b=map(clip_int,m.groups())
+    if not 1<=a<b<=9999 or b-a>=100:raise ValueError('Choose an ascending range of 2–100 numbered clips.')
+    return a,b
+
+def clip_join_proposal(p,first,last):
+    found={i:[] for i in range(first,last+1)}
+    for tid,row in clip_jobs(p).items():
+        n=row.get('clip_number')
+        if n not in found or row.get('deleted_output'):continue
+        name=saved_clip(p,tid,row)
+        found[n].append((tid,name))
+    issues=[];ordered=[]
+    for n,takes in found.items():
+        if not takes:issues.append(f'Clip {n}: no matching saved generation.');continue
+        if len(takes)>1:issues.append(f'Clip {n}: multiple takes — '+', '.join(name or ('pending '+tid) for tid,name in takes)+'. Attach the intended take(s) manually for this assembly; no need to delete anything.');continue
+        if not takes[0][1]:issues.append(f'Clip {n}: video not saved yet.');continue
+        ordered.append(takes[0][1])
+    if issues:return {'role':'assistant','text':'I cannot safely assemble that range yet:\n'+'\n'.join(issues)+'\nNo videos were changed. I use clip labels from this project, not library position.'}
+    token=secrets.token_urlsafe(24)
+    PENDING[token]=(p.name,{'action':'join_copy','clip_numbers':list(range(first,last+1))},ordered,time.time())
+    return {'role':'assistant','text':f'Found Clip {first} through Clip {last} from your numbered production prompts, in order. Review the selected files below. Approve to join without recompression if compatible; original files stay untouched.\n'+'\n'.join(f'Clip {n}: {name}' for n,name in zip(range(first,last+1),ordered)),'approval':token,'join_review':ordered}
+
 def append(p,item):
     e.save_chat(p,e.read_chat(p)+[item])
 
@@ -429,6 +525,9 @@ def clean_director(p,plan,chosen,command,auto_voice=True):
     else:video_cost=e.MODELS[model][res]*sec
     e.validate_voice_refs(model,[target(p,x) for x in refs if x.lower().endswith('.wav')],[target(p,x) for x in refs if Path(x).suffix.lower() in e.IMAGE], 'reference')
     result.update(seconds=sec,resolution=res,ratio=ratio,model=model,estimate=round(cost+video_cost,4),voice_aliases=voice_aliases(p,refs))
+    number=plan.get('clip_number') or prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
+    if type(number) is not int or not 1<=number<=9999:number=None
+    if number:result['clip_number']=number
     return result
 
 def reference_mapping(plan):
@@ -508,6 +607,7 @@ def director_worker(p,plan,run,key):
         if ext:tid=e.submit_extension(key,target(p,plan['source']),prompt,plan['seconds'],plan['resolution'],plan.get('direction','forward'),plan['context'],imgs,voices,True)
         else:tid=e.submit(key,plan['model'],prompt,plan['seconds'],plan['resolution'],plan['ratio'],imgs,'reference',voices,video_refs=vids)
         e.job_path(tid);row={'task_id':tid,'submitted_at':time.time(),'model':plan['model'],'seconds':plan['seconds'],'resolution':plan['resolution'],'ratio':plan['ratio'],'estimated_usd':plan['estimate'],'prompt':plan['prompt'],'kind':'extension' if ext else 'generation'}
+        if plan.get('clip_number'):row['clip_number']=plan['clip_number']
         if ext:row.update(source=plan['source'],direction=plan.get('direction','forward'),context_seconds=plan['context'],new_seconds=plan['seconds'])
         with LOCK:
             with (p/('extensions.jsonl' if ext else 'jobs.jsonl')).open('a') as f:f.write(json.dumps(row)+'\n')
@@ -546,7 +646,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.0';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.0.1';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -571,7 +671,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.0'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.0.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -589,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
                     spaces=spaces_info(projects)
                     wanted=q.get('project');name=wanted if wanted in projects else spaces[0]['name']
                     p=project(name)
-                    return self.reply({'project':p.name,'projects':projects,'spaces':spaces,'trash':trash_items(),'history':[dict(x,approval=None) if x.get('approval') not in PENDING or time.time()-PENDING[x['approval']][3]>3600 else x for x in e.read_chat(p)],'files':files(p),'jobs':records(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'imageModels':e.IMAGE_RATES,'imagePending':e.IMAGE_PENDING,'durations':e.DURATIONS,'extensionRates':e.EXT_RATES,'director_running':p.name in ACTIVE,'director_budget':director_budget(p),'missing_project':wanted if wanted and wanted not in projects else None})
+                    return self.reply({'project':p.name,'projects':projects,'spaces':spaces,'trash':trash_items(),'history':[dict(x,approval=None) if x.get('approval') not in PENDING or time.time()-PENDING[x['approval']][3]>3600 else x for x in e.read_chat(p)],'files':files(p),'jobs':clip_jobs(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'imageModels':e.IMAGE_RATES,'imagePending':e.IMAGE_PENDING,'durations':e.DURATIONS,'extensionRates':e.EXT_RATES,'director_running':p.name in ACTIVE,'director_budget':director_budget(p),'missing_project':wanted if wanted and wanted not in projects else None})
             if u.path=='/studio-api/media':return self.media(target(project(q['project']),q['file']),q.get('download')=='1')
             if u.path=='/studio-api/status':
                 p=project(q['project']);tid=q['task'];record=records(p).get(tid)
@@ -706,6 +806,10 @@ class Handler(BaseHTTPRequestHandler):
                         if p.name in ACTIVE:raise ValueError('Director is preparing a scene in this space. Check its progress in chat.')
                         for token,entry in list(PENDING.items()):
                             if time.time()-entry[3]>3600:PENDING.pop(token,None)
+                        join_range=numbered_join_request(command) if not fixed else None
+                        if join_range:
+                            item=clip_join_proposal(p,*join_range)
+                            e.save_chat(p,h+[new,item]);return self.reply({'ok':True})
                         match=voice_request(command) if not fixed else None
                         if match:
                             alias=re.sub(r"['’]s$","",match[1].strip(),flags=re.I)
@@ -731,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
                             if raw.get('action') not in ('video','extend','image'):raise ValueError('Director did not prepare a production proposal. No generation started.')
                             if fixed['action']=='image' and raw.get('action')!='image':raise ValueError('Director did not prepare an image proposal. No generation started.')
                             raw.update(fixed)
+                        raw.pop('clip_number',None)
                         plan=clean_director(p,raw,chosen,command)
                         item={'role':'assistant','text':plan['message']}
                         if plan['action']=='remember':
@@ -772,6 +877,8 @@ class Handler(BaseHTTPRequestHandler):
                     instruction='Revise the previous production proposal according to this instruction only: '+correction.strip()
                     revision=director_plan(p,instruction,[target(p,x) for x in names],h,previous=draft)
                     merged=dict(draft,**revision)
+                    merged.pop('clip_number',None)
+                    if draft.get('clip_number'):merged['clip_number']=draft['clip_number']
                     for k in ('model','image_model','image_ratio'): 
                         if k in draft:merged[k]=draft[k]
                     if draft['action']=='extend' and revision.get('action') in ('video','extend'):
@@ -812,7 +919,9 @@ class Handler(BaseHTTPRequestHandler):
                     with journal.open('a') as f:f.write(json.dumps({'request':req,'at':time.time()})+'\n')
                     if ext:tid=e.submit_extension(KEYS['argo'],vids[0],prompt,sec,res,'forward',context,imgs,voices,True)
                     else:tid=e.submit(KEYS['argo'],model,prompt,sec,res,ratio,imgs,'reference',voices)
-                    e.job_path(tid);row={'task_id':tid,'submitted_at':time.time(),'model':'seedance-2.5' if ext else model,'seconds':sec,'resolution':res,'estimated_usd':estimate,'time':time.strftime('%Y-%m-%d %H:%M:%S'),'kind':'extension' if ext else 'generation'}
+                    e.job_path(tid);row={'task_id':tid,'submitted_at':time.time(),'model':'seedance-2.5' if ext else model,'seconds':sec,'resolution':res,'estimated_usd':estimate,'time':time.strftime('%Y-%m-%d %H:%M:%S'),'kind':'extension' if ext else 'generation','prompt':prompt}
+                    number=prompt_clip_number(prompt)
+                    if number:row['clip_number']=number
                     if ext:row.update({'source':vids[0].name,'direction':'forward','context_seconds':context,'new_seconds':sec})
                     with (p/('extensions.jsonl' if ext else 'jobs.jsonl')).open('a') as f:f.write(json.dumps(row)+'\n')
                     e.save_chat(p,e.read_chat(p)+[{'role':'user','text':prompt,'attachments':[x.name for x in chosen]},{'role':'assistant','text':'Your '+('continuation' if ext else 'video')+' is rendering.',**row}]);return self.reply({'task':tid})
@@ -821,7 +930,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not r:raise ValueError('Unknown task.')
                     if r.get('deleted_output'):raise ValueError('This output was deleted. Automatic retrieval is disabled.')
                     prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
-                    old=next((x for x in (p/'Media').glob(prefix+tid+'*.mp4') if x.is_file() and not x.is_symlink()),None)
+                    old=next((x for x in (p/'Media').glob(prefix+tid+'*.mp4') if x.is_file() and not x.is_symlink() and (x.stem==prefix+tid or re.fullmatch(re.escape(prefix+tid)+r'_[0-9a-f]{8}',x.stem))),None)
                     if old:return self.reply({'name':old.name})
                     if str(e.status(KEYS['argo'],tid).get('status')).lower()!='done':raise ValueError('Generation is not ready.')
                     dest=e.download(KEYS['argo'],tid,e.unique(p/'Media',prefix+tid,'.mp4'))
