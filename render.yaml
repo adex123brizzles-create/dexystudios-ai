@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: dexy-studios-ai
+    runtime: docker
+    plan: 1c-2g
+    region: frankfurt
+    numInstances: 1
+    healthCheckPath: /_stcore/health
+    disk:
+      name: dexy-media
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: DEXY_STUDIO_PASSWORD
+        sync: false
+      - key: DEXY_DATA_DIR
+        value: /var/data/projects

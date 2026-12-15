@@ -1,0 +1,17 @@
+[server]
+headless = true
+address = "127.0.0.1"
+port = 8501
+maxUploadSize = 100
+maxMessageSize = 200
+fileWatcherType = "none"
+enableXsrfProtection = true
+enableCORS = true
+[browser]
+gatherUsageStats = false
+[theme]
+base = "dark"
+primaryColor = "#D6AF70"
+backgroundColor = "#111827"
+secondaryBackgroundColor = "#1F2937"
+textColor = "#F3F4F6"

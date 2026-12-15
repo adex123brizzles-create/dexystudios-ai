@@ -1,0 +1,24 @@
+{
+    auto_https off
+    admin off
+}
+:{$PORT:10000} {
+    @health path /_stcore/health
+    handle @health {
+        reverse_proxy 127.0.0.1:8501
+    }
+    handle {
+        basic_auth {
+            studio {$DEXY_PASSWORD_HASH}
+        }
+        header {
+            X-Content-Type-Options nosniff
+            Referrer-Policy no-referrer
+            X-Frame-Options DENY
+            Cache-Control "private, no-store"
+        }
+        reverse_proxy 127.0.0.1:8501 {
+            header_up -Authorization
+        }
+    }
+}
