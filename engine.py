@@ -10,7 +10,30 @@ VIDEO = {'.mp4','.mov','.mkv','.webm','.avi','.m4v'}
 IMAGE = {'.png','.jpg','.jpeg','.webp'}
 ARGO = 'https://argolink.io/v1'
 OPENAI = 'https://api.openai.com/v1'
-MODELS = {'seedance-2.0-fast':{'480p':.0478,'720p':None},'seedance-2.0':{'480p':.0598,'720p':.129},'seedance-2.5':{'480p':.0874,'720p':.196}}
+# Catalog snapshot, 2026-12-15. Rates USD/output second (no video input).
+MODELS = {
+ 'seedance-2.0-fast':{'480p':.0478,'720p':.103},'seedance-2.0':{'480p':.0598,'720p':.129,'1080p':.318,'4k':.661},'seedance-2.5':{'480p':.0874,'720p':.196,'1080p':.483,'4k':.777},
+ 'seedance-2.0-mini':{'480p':.0299,'720p':.0643},'seedance-2.5-flash':{'480p':.0572,'720p':.129},
+ 'wan-3':{'480p':.029,'720p':.058,'1080p':.116},'wan-3-prime':{'480p':.0442,'720p':.091,'1080p':.182},'happywan':{'480p':.029,'720p':.058,'1080p':.116},'happywan-prime':{'480p':.054054,'720p':.108108,'1080p':.216216},
+ 'grok-imagine-video-1.5':{'480p':.032,'720p':.056,'1080p':.1},'minimax-h3':{'768p':.039,'2k':.064},'gemini-omni-1.2-flash':{'720p':.0215,'1080p':.0215,'4k':.05},
+ 'kling-3.0':{'720p':.1134,'1080p':.1512,'4k':.378},'kling-4.0':{'720p':.1256,'1080p':.188},'kling-4.0-flash':{'720p':.07536},'kling-4.5-preview':{'480p':.0392,'1080p':.1576},'magi-2':{'1080p':.068}}
+DURATIONS={'seedance-2.0-fast':(4,15),'seedance-2.0':(4,15),'seedance-2.5':(4,30),'seedance-2.0-mini':(4,15),'seedance-2.5-flash':(4,30),'wan-3':(2,30),'wan-3-prime':(4,30),'happywan':(2,45),'happywan-prime':(2,45),'grok-imagine-video-1.5':(1,15),'minimax-h3':(4,15),'gemini-omni-1.2-flash':(3,15),'kling-3.0':(3,15),'kling-4.0':(3,30),'kling-4.0-flash':(3,20),'kling-4.5-preview':(4,45),'magi-2':(4,30)}
+IMAGE_RATES={'gpt-image-2':.015,'gpt-image-2.5-flare':.015,'gpt-image-2.5-sunburst':.015,'gpt-image-2.6-flare':.015,'gpt-image-2.6-sunburst':.015,'nano-banana-pro':.03,'nano-banana-2':.02,'nano-banana-2.1':.02,'nano-banana-3':.02,'nano-banana-2-lite':.01,'seedream-5.0-pro':.03,'seedream-5.0-flash':.009,'seedream-5.5':.01,'grok-imagine-image-2.0':.015}
+IMAGE_PENDING=['gpt-image-2.5-flare-azure','gpt-image-2.5-sunburst-azure','gpt-image-2.6-flare-token','gpt-image-2.6-sunburst-token']
+# Conservative initial support: no unsupported audio/video references silently dropped.
+FIRST_ONLY={'kling-3.0','kling-4.5-preview'}
+REF_LIMIT={'minimax-h3':9,'gemini-omni-1.2-flash':9,'kling-4.0':9,'kling-4.0-flash':9,'grok-imagine-video-1.5':3}
+CUSTOM_AUDIO={'seedance-2.5','seedance-2.0','seedance-2.0-fast'}
+def validate_video_settings(model,seconds,res,ratio,imgs=(),voices=(),vids=(),mode='reference'):
+    if model not in MODELS or res not in MODELS[model] or type(seconds) is not int or not DURATIONS[model][0]<=seconds<=DURATIONS[model][1] or ratio not in {'16:9','9:16','1:1'}:raise ValueError('This model does not support the chosen duration, resolution or aspect ratio. Choose compatible settings.')
+    if model=='gemini-omni-1.2-flash' and ratio=='1:1':raise ValueError('Gemini Omni requires 16:9 or 9:16.')
+    if model in FIRST_ONLY and (len(imgs)>1 or (imgs and mode!='first')):raise ValueError('This Kling model accepts one first frame, not general image references. Choose another model or use a text-only request.')
+    if len(imgs)>REF_LIMIT.get(model,9):raise ValueError('Too many image references for this model.')
+    if model=='grok-imagine-video-1.5' and imgs and res=='1080p' and mode!='first':raise ValueError('Grok reference-image mode is limited to 720p.')
+    if voices and model not in CUSTOM_AUDIO:raise ValueError('Custom voice references are currently enabled only for Seedance 2.5/2.0. Other models require their own audio integration.')
+    if vids and model!='seedance-2.5':raise ValueError('Mixed video references are currently enabled only for Seedance 2.5.')
+    return MODELS[model][res]*seconds
+
 
 def unique(folder, stem, suffix):
     folder = Path(folder); folder.mkdir(parents=True, exist_ok=True)
@@ -216,19 +239,20 @@ def argo_upload(path,key,model):
     return {'url':media}
 
 def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs=()):
-    if model not in MODELS or res not in MODELS[model] or ratio not in {'16:9','9:16','1:1'}: raise ValueError('Invalid model settings.')
-    if not 4<=int(seconds)<=(30 if model=='seedance-2.5' else 15) or not prompt.strip(): raise ValueError('Invalid duration or empty prompt.')
-    if mode=='first' and len(refs)!=1: raise ValueError('First-frame mode requires exactly one image.')
-    if len(refs)>9: raise ValueError('This app limits references to nine per generation.')
+    validate_video_settings(model,seconds,res,ratio,refs,audio_refs,video_refs,mode)
+    if not prompt.strip():raise ValueError('Enter a prompt.')
+    if mode=='first' and len(refs)!=1:raise ValueError('First-frame mode requires exactly one image.')
     validate_voice_refs(model,audio_refs,refs,mode)
     if video_refs:
         if model!='seedance-2.5' or mode!='reference':raise ValueError('Video references require Seedance 2.5 reference mode.')
         video_reference_estimate(video_refs,seconds,res)
     body={'model':model,'prompt':prompt,'duration':int(seconds),'resolution':res,'aspect_ratio':ratio}
+    if model=='kling-4.5-preview' and res=='480p':body['draft']=True
     if refs:
-        uploaded=[argo_upload(p,key,model) for p in refs]
+        uploaded=[{'url':image_data(p)} for p in refs] if model=='grok-imagine-video-1.5' else [argo_upload(p,key,model) for p in refs]
         if mode=='first':
-            body['start_image']=uploaded[0]; body['aspect_ratio']='adaptive'
+            body['image' if model=='grok-imagine-video-1.5' else 'start_image']=uploaded[0]
+            if model not in {'grok-imagine-video-1.5','kling-4.5-preview'}:body['aspect_ratio']='adaptive'
         else: body['reference_images']=uploaded
     if audio_refs: body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
     if video_refs:body['reference_videos']=[argo_video_upload(p,key) for p in video_refs]
