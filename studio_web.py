@@ -492,7 +492,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.7'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.7.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -502,8 +502,7 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     projects=project_names()
                     if not projects:
-                        # Keep a usable default workspace only when needed; never recreate a missing requested project.
-                        project('My Movie',create=True);projects=project_names()
+                        return self.reply({'project':None,'projects':[],'spaces':[],'trash':trash_items(),'history':[],'files':[],'jobs':{},'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'extensionRates':e.EXT_RATES,'director_running':False,'director_budget':{'cap':0,'used':0},'missing_project':None})
                     spaces=spaces_info(projects)
                     wanted=q.get('project');name=wanted if wanted in projects else spaces[0]['name']
                     p=project(name)
@@ -566,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                     name=b.get('project');p=project(name,create=True);return self.reply({'project':p.name})
                 if u.path=='/studio-api/restore-project':
                     return self.reply({'project':restore_project(b.get('id'),b.get('name'))})
-                p=project(b.get('project','My Movie'))
+                p=project(b.get('project'))
                 if u.path=='/studio-api/rename-project':
                     return self.reply({'project':rename_project(p,b.get('name'))})
                 if u.path=='/studio-api/delete-project':
@@ -580,7 +579,18 @@ class Handler(BaseHTTPRequestHandler):
                     tmp=p/'director_budget.tmp';tmp.write_text(json.dumps({'cap':round(cap,2)}));tmp.replace(p/'director_budget.json');return self.reply(director_budget(p))
                 if u.path=='/studio-api/delete':
                     if b.get('confirm') is not True:raise ValueError('Confirm deletion first.')
-                    t=target(p,b['file']);e.delete_media(t.parent,[t]);return self.reply({'ok':True})
+                    t=target(p,b['file'])
+                    if p.name in ACTIVE:raise ValueError('Wait for the director workflow to finish before deleting media.')
+                    # Keep job history, but mark explicitly deleted generated outputs so no automatic download can revive them.
+                    matches=[]
+                    for tid,r in records(p).items():
+                        prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
+                        if t.name in (r.get('saved'),r.get('extension')) or t.name.startswith(prefix+tid+'_'):
+                            matches.append(tid)
+                    if matches:
+                        with (p/'jobs.jsonl').open('a') as f:
+                            for tid in matches:f.write(json.dumps({'task_id':tid,'deleted_output':t.name})+'\n')
+                    e.delete_media(t.parent,[t]);return self.reply({'ok':True})
                 if u.path=='/studio-api/combine':
                     if b.get('approve') is not True:raise ValueError('Approval required.')
                     original,extension=target(p,b['source']),target(p,b['extension'])
@@ -684,6 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path=='/studio-api/save':
                     tid=b['task'];r=records(p).get(tid)
                     if not r:raise ValueError('Unknown task.')
+                    if r.get('deleted_output'):raise ValueError('This output was deleted. Automatic retrieval is disabled.')
                     prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
                     old=next((x for x in (p/'Media').glob(prefix+tid+'*.mp4') if x.is_file() and not x.is_symlink()),None)
                     if old:return self.reply({'name':old.name})
