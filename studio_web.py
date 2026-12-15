@@ -1,5 +1,5 @@
 """Private native studio UI. Only reachable through the authenticated Caddy proxy."""
-import os, json, time, re, threading, secrets, shutil, mimetypes
+import os, json, time, re, threading, secrets, shutil, mimetypes, math
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote, quote
@@ -11,6 +11,33 @@ LOCK=threading.RLock()
 KEYS={'argo':os.environ.get('ARGOLINK_API_KEY',''),'ai':os.environ.get('OPENAI_API_KEY','')}
 PENDING={}
 MAX_UPLOAD=100*1024*1024
+
+
+WALLET_LOCK=threading.Lock()
+WALLET_CACHE={}
+def wallet_balance():
+    # The existing standard key can read the shared wallet.
+    key=KEYS['argo'].strip()
+    if not key:return {'connected':False}
+    with WALLET_LOCK:
+        now=time.monotonic()
+        if WALLET_CACHE.get('key')==key and now-WALLET_CACHE.get('at',0)<5:
+            return WALLET_CACHE['data']
+        try:
+            with e.requests.get(e.ARGO+'/account/balance',headers={'Authorization':'Bearer '+key},timeout=(5,10),allow_redirects=False) as r:
+                if r.status_code!=200:
+                    raise RuntimeError(f'Wallet unavailable (HTTP {r.status_code}).')
+                d=r.json()
+            if d.get('currency')!='USD' or any(isinstance(d.get(k),bool) or not isinstance(d.get(k),(float,int)) or not math.isfinite(d[k]) for k in ('available','held','total')):
+                raise RuntimeError('Unexpected ArgoLink wallet response.')
+            data={'connected':True,'currency':'USD',**{k:d[k] for k in ('available','held','total')},'observed_at':str(d.get('observed_at',''))[:60]}
+        except Exception as ex:
+            # Never return the key, request headers, or raw provider response.
+            if isinstance(ex,RuntimeError):msg=str(ex)
+            else:msg='Unable to read ArgoLink wallet. Try refreshing.'
+            data={'connected':True,'error':msg}
+        WALLET_CACHE.update(key=key,at=now,data=data)
+        return data
 
 def project(name):
     if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9 _-]{1,70}',name) or not name.strip():raise ValueError('Invalid project name.')
@@ -66,8 +93,8 @@ def error_text(ex):
     return re.sub(r'https?://\S+','[URL redacted]',msg)[:900]
 
 # Director: bounded planning and execution, using the existing ArgoLink wallet.
-DIRECTOR_MODEL='gpt-6.1-sol'
-FAST_CHAT_MODEL='gpt-5.4-mini'
+DIRECTOR_MODEL='gpt-6.2-sol'
+FAST_CHAT_MODEL='gemini-3.8-flash'
 
 def needs_production_model(command,chosen):
     return bool(chosen or re.search(r'\b(?:generate|create|render|extend|continue|analyse|analyze|extract|trim|crop|join|produce|inspect|compare)\b',command,re.I) or re.match(r'^\s*(?:please\s+)?(?:make|do it|go ahead|proceed|yes\b)',command,re.I))
@@ -115,29 +142,79 @@ def partial_message(raw):
         return text.encode('utf-8','replace').decode('utf-8')[:3000]
     except (ValueError,UnicodeError):return ''
 
-def stream_plan(request,key,timeout,emit):
-    req=dict(request,stream=True);raw='';previous='';complete=False
-    with e.requests.post(e.ARGO+'/chat/completions',headers={'Authorization':'Bearer '+key.strip()},json=req,stream=True,timeout=(10,timeout),allow_redirects=False) as r:
-        if 300<=r.status_code<400:raise RuntimeError('Unexpected API redirect.')
-        e.check(r)
-        if 'text/event-stream' not in r.headers.get('Content-Type','').lower():
-            return r.json()['choices'][0]['message']['content']
-        for line in r.iter_lines(chunk_size=1):
-            if not line.startswith(b'data:'):continue
-            data=line[5:].strip()
-            if data==b'[DONE]':complete=True;break
-            event=json.loads(data)
-            if event.get('error'):raise RuntimeError('ArgoLink returned a streaming error. Check provider dashboard.')
-            for choice in event.get('choices',[]):
-                if choice.get('index',0)!=0:continue
-                if choice.get('finish_reason')=='stop':complete=True
-                part=choice.get('delta',{}).get('content')
-                if isinstance(part,str):raw+=part
-                if len(raw)>100000:raise ValueError('Director reply too long.')
-            message=partial_message(raw)
-            if message and message!=previous:emit(message);previous=message
-        if not complete:raise RuntimeError('Director stream ended early. No production was started.')
-    return raw
+def response_request(request, streaming):
+    messages=request['messages'];items=[];instructions=[]
+    for msg in messages:
+        if msg['role']=='system':
+            instructions.append(msg['content']);continue
+        parts=msg['content']
+        if isinstance(parts,str):parts=[{'type':'text','text':parts}]
+        content=[]
+        for part in parts:
+            if part['type']=='text':content.append({'type':'input_text','text':part['text']})
+            elif part['type']=='image_url':content.append({'type':'input_image','image_url':part['image_url']['url']})
+        items.append({'role':msg['role'],'content':content})
+    return {'model':request['model'],'instructions':'\n'.join(instructions),'input':items,'max_output_tokens':request['max_completion_tokens'],'reasoning':{'effort':'low'},'stream':streaming}
+
+def completed_response(data):
+    if data.get('status') in ('failed','incomplete','cancelled') or data.get('error'):
+        raise RuntimeError('Director response did not complete. No media generation was started.')
+    raw=''.join(c.get('text','') for x in data.get('output',[]) if x.get('type')=='message' for c in x.get('content',[]) if c.get('type')=='output_text')
+    return raw or data.get('output_text','')
+
+def director_request(request,key,timeout,emit=None):
+    # Retry only HTTP 404 before accepting a reply. Never retry a timeout, a partial stream,
+    # a billing error, or a request that may already have completed. Only text planning is here.
+    preferred=request['model'];alternate=FAST_CHAT_MODEL if preferred==DIRECTOR_MODEL else DIRECTOR_MODEL
+    routes={FAST_CHAT_MODEL:['/chat/completions','/responses'],DIRECTOR_MODEL:['/responses','/chat/completions']}
+    attempts=[]
+    for model in (preferred,alternate):
+        for path in routes[model]:
+            req=dict(request,model=model,reasoning_effort='low',stream=bool(emit))
+            body=response_request(req,bool(emit)) if path=='/responses' else req
+            if model.startswith('gemini-'):
+                body.pop('reasoning_effort',None);body.pop('reasoning',None)
+            with e.requests.post(e.ARGO+path,headers={'Authorization':'Bearer '+key.strip()},json=body,stream=bool(emit),timeout=(10,timeout),allow_redirects=False) as r:
+                if r.status_code==404:
+                    attempts.append(model+' '+path+' (404)');continue
+                if 300<=r.status_code<400:raise RuntimeError('Unexpected API redirect. No media generation was started.')
+                if not r.ok:
+                    if r.status_code in (401,403):hint='Check your ArgoLink API key, available balance and text-model permissions.'
+                    elif r.status_code==402:hint='Check your ArgoLink balance.'
+                    elif r.status_code==429:hint='ArgoLink rate limit reached. Try again later.'
+                    else:hint='Check the ArgoLink dashboard.'
+                    raise RuntimeError(f'Director text request failed: HTTP {r.status_code} ({model}, {path}). {hint} No media generation was started.')
+                if not emit or 'text/event-stream' not in r.headers.get('Content-Type','').lower():
+                    data=r.json();raw=completed_response(data) if path=='/responses' else data['choices'][0]['message']['content']
+                    if not raw:raise RuntimeError('Director returned no text. No media generation was started.')
+                    return raw
+                raw='';previous='';complete=False
+                for line in r.iter_lines(chunk_size=1):
+                    if not line.startswith(b'data:'):continue
+                    data=line[5:].strip()
+                    if data==b'[DONE]':
+                        if path=='/chat/completions':complete=True
+                        break
+                    event=json.loads(data);kind=event.get('type','')
+                    if event.get('error') or kind in ('error','response.failed','response.incomplete'):
+                        raise RuntimeError('Director stream failed. No media generation was started.')
+                    if path=='/responses':
+                        if kind=='response.output_text.delta' and isinstance(event.get('delta'),str):raw+=event['delta']
+                        elif kind=='response.completed':
+                            complete=True;raw=completed_response(event.get('response',{})) or raw
+                    else:
+                        for choice in event.get('choices',[]):
+                            if choice.get('index',0)!=0:continue
+                            if choice.get('finish_reason')=='stop':complete=True
+                            if choice.get('finish_reason') in ('length','content_filter'):raise RuntimeError('Director reply was incomplete. No media generation was started.')
+                            part=choice.get('delta',{}).get('content')
+                            if isinstance(part,str):raw+=part
+                    if len(raw)>100000:raise ValueError('Director reply too long.')
+                    message=partial_message(raw)
+                    if message and message!=previous:emit(message);previous=message
+                if not complete or not raw:raise RuntimeError('Director stream ended early. No media generation was started.')
+                return raw
+    raise RuntimeError('ArgoLink text models returned HTTP 404: '+ '; '.join(attempts)+'. Check text-model access in ArgoLink. Video generation is separate. No media generation was started.')
 
 def director_plan(p,command,chosen,h,emit=None):
     catalog=files(p)[:150];known={f['name'] for f in catalog};names=[x.name for x in chosen];known.update(names)
@@ -161,8 +238,7 @@ def director_plan(p,command,chosen,h,emit=None):
         # One request per turn; do not make a second paid request just to classify intent.
         request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat respond briefly and return only message and action=chat. For explicit production requests return all necessary action fields.'},{'role':'user','content':content}],'max_completion_tokens':2400 if deep else 1600}
         if deep:request['reasoning_effort']='low'
-        if emit:raw=stream_plan(request,KEYS['argo'],90 if deep else 45,emit)
-        else:raw=e.api(e.ARGO,'/chat/completions',KEYS['argo'],request,90 if deep else 45)['choices'][0]['message']['content']
+        raw=director_request(request,KEYS['argo'],90 if deep else 45,emit)
     raw=re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip());plan=json.loads(raw)
     if not isinstance(plan,dict):raise ValueError('Director did not return a valid plan.')
     return plan
@@ -285,7 +361,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/4.3';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/4.4';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -310,9 +386,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.3'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.4'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
+            if u.path=='/studio-api/balance':
+                self.guard()
+                return self.reply(wallet_balance())
             if u.path=='/studio-api/state':
                 projects=sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink()) or ['My Movie']
                 p=project(q.get('project',projects[0]));projects=sorted(set(projects+[p.name]));return self.reply({'project':p.name,'projects':projects,'spaces':spaces_info(projects),'history':[dict(x,approval=None) if x.get('approval') not in PENDING else x for x in e.read_chat(p)],'files':files(p),'jobs':records(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'extensionRates':e.EXT_RATES,'director_running':p.name in ACTIVE,'director_budget':director_budget(p)})
