@@ -110,6 +110,15 @@ def files(p):
             result.append({'name':f.name,'kind':e.media_category(f),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(p.name)+'&file='+quote(f.name)})
     return sorted(result,key=lambda x:x['date'],reverse=True)
 
+def global_library(names):
+    assets=[]; warnings=[]
+    for name in names:
+        try:
+            assets.extend(dict(f,project=name) for f in files(project(name)))
+        except (OSError,ValueError):
+            warnings.append(name)
+    return sorted(assets,key=lambda x:x['date'],reverse=True),warnings
+
 def spaces_info(names):
     out=[]
     for name in names:
@@ -492,12 +501,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.7.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.7.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
                 self.guard()
                 return self.reply(wallet_balance())
+            if u.path=='/studio-api/library':
+                with LOCK:
+                    assets,warnings=global_library(project_names())
+                    return self.reply({'files':assets,'warnings':warnings,'trash_count':len(trash_items())})
             if u.path=='/studio-api/state':
                 with LOCK:
                     projects=project_names()
