@@ -256,7 +256,8 @@ def error_text(ex):
 
 # Director: bounded planning and execution, using the existing ArgoLink wallet.
 DIRECTOR_MODEL='gpt-6.2-sol'
-FAST_CHAT_MODEL='gemini-3.8-flash'
+FAST_CHAT_MODEL='qwen3.8-flash'
+FALLBACK_CHAT_MODEL='gemini-3.8-flash'
 
 def needs_production_model(command,chosen):
     return bool(chosen or re.search(r'\b(?:generate|create|render|extend|continue|analyse|analyze|extract|trim|crop|join|produce|inspect|compare)\b',command,re.I) or re.match(r'^\s*(?:please\s+)?(?:make|do it|go ahead|proceed|yes\b)',command,re.I))
@@ -375,18 +376,21 @@ def completed_response(data):
 def director_request(request,key,timeout,emit=None):
     # Retry only HTTP 404 before accepting a reply. Never retry a timeout, a partial stream,
     # a billing error, or a request that may already have completed. Only text planning is here.
-    preferred=request['model'];alternate=FAST_CHAT_MODEL if preferred==DIRECTOR_MODEL else DIRECTOR_MODEL
-    routes={FAST_CHAT_MODEL:['/chat/completions','/responses'],DIRECTOR_MODEL:['/responses','/chat/completions']}
-    attempts=[]
-    for model in (preferred,alternate):
+    preferred=request['model']
+    order=(DIRECTOR_MODEL,FALLBACK_CHAT_MODEL) if preferred==DIRECTOR_MODEL else (FAST_CHAT_MODEL,FALLBACK_CHAT_MODEL,DIRECTOR_MODEL)
+    routes={FAST_CHAT_MODEL:['/chat/completions'],FALLBACK_CHAT_MODEL:['/chat/completions','/responses'],DIRECTOR_MODEL:['/responses','/chat/completions']}
+    attempts=[];started=time.monotonic()
+    for model in order:
         for path in routes[model]:
             req=dict(request,model=model,reasoning_effort='low',stream=bool(emit))
             body=response_request(req,bool(emit)) if path=='/responses' else req
+            if model==FAST_CHAT_MODEL:
+                body.pop('reasoning_effort',None);body['enable_thinking']=False
             # ArgoLink documents low reasoning effort for Gemini Chat Completions.
             if model.startswith('gemini-') and path=='/responses':body.pop('reasoning',None)
             with e.requests.post(e.ARGO+path,headers={'Authorization':'Bearer '+key.strip()},json=body,stream=bool(emit),timeout=(10,timeout),allow_redirects=False) as r:
                 if r.status_code==404:
-                    attempts.append(model+' '+path+' (404)');continue
+                    attempts.append(model+' '+path+' (404)');print(f'Director timing model={model} route={path} status=404 elapsed={time.monotonic()-started:.2f}s',flush=True);continue
                 if 300<=r.status_code<400:raise RuntimeError('Unexpected API redirect. No media generation was started.')
                 if not r.ok:
                     if r.status_code in (401,403):hint='Check your ArgoLink API key, available balance and text-model permissions.'
@@ -397,6 +401,10 @@ def director_request(request,key,timeout,emit=None):
                 if not emit or 'text/event-stream' not in r.headers.get('Content-Type','').lower():
                     data=r.json();raw=completed_response(data) if path=='/responses' else data['choices'][0]['message']['content']
                     if not raw:raise RuntimeError('Director returned no text. No media generation was started.')
+                    if emit:
+                        message=partial_message(raw)
+                        if message:emit(message)
+                    print(f'Director timing model={model} route={path} buffered_total={time.monotonic()-started:.2f}s',flush=True)
                     return raw
                 raw='';previous='';complete=False
                 for line in r.iter_lines(chunk_size=1):
@@ -421,8 +429,11 @@ def director_request(request,key,timeout,emit=None):
                             if isinstance(part,str):raw+=part
                     if len(raw)>100000:raise ValueError('Director reply too long.')
                     message=partial_message(raw)
-                    if message and message!=previous:emit(message);previous=message
+                    if message and message!=previous:
+                        if not previous:print(f'Director timing model={model} route={path} first_visible={time.monotonic()-started:.2f}s',flush=True)
+                        emit(message);previous=message
                 if not complete or not raw:raise RuntimeError('Director stream ended early. No media generation was started.')
+                print(f'Director timing model={model} route={path} total={time.monotonic()-started:.2f}s',flush=True)
                 return raw
     raise RuntimeError('ArgoLink text models returned HTTP 404: '+ '; '.join(attempts)+'. Check text-model access in ArgoLink. Video generation is separate. No media generation was started.')
 
@@ -433,6 +444,12 @@ def director_plan(p,command,chosen,h,emit=None,previous=None):
     context={'video_models':{m:{'rates':rates,'duration':e.DURATIONS[m]} for m,rates in e.MODELS.items()},'image_models':e.IMAGE_RATES,'request':command,'attached':names,'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p),'recent_jobs':last,'recent_conversation':[{k:x[k] for k in ('role','text','attachments','outputs') if k in x} for x in h[-10:]]}
     for message in context['recent_conversation']:
         if 'text' in message:message['text']=message['text'][:2500]
+    if not deep:
+        # Ordinary chat needs recent story context, not a full inventory and verbose job records.
+        context['library']=context['library'][:30]
+        context['recent_jobs']=[dict(job,prompt=str(job.get('prompt',''))[:1500]) for job in last]
+        for message in context['recent_conversation']:
+            if 'text' in message:message['text']=message['text'][:1500]
     if previous is not None:context['previous_proposal']=previous
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     # Inspect attached images and sampled frames; if a continuation explicitly refers to the previous clip, inspect that too.
@@ -471,7 +488,7 @@ CREATIVE_WORKFLOWS = {
     'character': ('Character Studio', 'Design reusable character reference shots with consistent face, clothing, height and body proportions; include neutral lighting and useful reference angles.')
 }
 
-def creative_plan(p, command, chosen, options):
+def creative_plan(p, command, chosen, options, emit=None):
     if not isinstance(options,dict) or options.get('type') not in CREATIVE_WORKFLOWS:raise ValueError('Choose a creative workflow.')
     key=options['type']; title,rules=CREATIVE_WORKFLOWS[key]
     count=options.get('shots',4);duration=options.get('duration',30);ratio=options.get('ratio','9:16')
@@ -484,8 +501,8 @@ def creative_plan(p, command, chosen, options):
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     for path in chosen[:4]:
         if path.suffix.lower() in e.IMAGE:content.extend([{'type':'text','text':'Image: '+path.name},{'type':'image_url','image_url':{'url':e.image_data(path)}}])
-    system='You are a specialist creative director. '+rules+' Return ONLY JSON with message (short overview) and shots (array of exactly the requested count). Each shot has title, framing, action, dialogue, sound, image_prompt, video_prompt, references (array of exact existing filenames from supplied context). Do not invent files or claim to inspect audio/video from filenames. Include exact user dialogue where provided. Prompts must stand alone, specify reference purpose and aspect ratio; video prompts must include numbered Clip labels and timing. This is planning only, never execute anything.'
-    raw=director_request({'model':DIRECTOR_MODEL,'messages':[{'role':'system','content':system},{'role':'user','content':content}],'max_completion_tokens':6500,'reasoning_effort':'low'},KEYS['argo'],90)
+    system='You are a specialist creative director. '+rules+' Return ONLY JSON with message (short overview) as the FIRST field, followed by shots (array of exactly the requested count). Each shot has title, framing, action, dialogue, sound, image_prompt, video_prompt, references (array of exact existing filenames from supplied context). Do not invent files or claim to inspect audio/video from filenames. Include exact user dialogue where provided. Prompts must stand alone, specify reference purpose and aspect ratio; video prompts must include numbered Clip labels and timing. This is planning only, never execute anything.'
+    raw=director_request({'model':DIRECTOR_MODEL,'messages':[{'role':'system','content':system},{'role':'user','content':content}],'max_completion_tokens':6500,'reasoning_effort':'low'},KEYS['argo'],90,emit)
     obj=json.loads(re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip()))
     if not isinstance(obj,dict) or not isinstance(obj.get('shots'),list) or len(obj['shots'])!=count:raise ValueError('Director returned an incomplete shot plan. No media generation started.')
     shots=[]
@@ -734,7 +751,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.2';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.2.1';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -759,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.2.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -886,7 +903,10 @@ class Handler(BaseHTTPRequestHandler):
                     if b.get('creative_workflow') is not None:
                         if mode!='director' or b.get('production_mode') is not None:raise ValueError('Creative planning requires Director mode.')
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
-                        workflow=creative_plan(p,command,chosen,b['creative_workflow'])
+                        emit=None
+                        if b.get('stream') is True:
+                            self.start_stream();emit=lambda message:self.event({'type':'text','text':message})
+                        workflow=creative_plan(p,command,chosen,b['creative_workflow'],emit)
                         h=e.read_chat(p);e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},{'role':'assistant','text':workflow['message'] or 'Your shot plan is ready. Review the shots before generating.','creative_plan':workflow}]);return self.reply({'ok':True})
                     explicit=b.get('production_mode');fixed={}
                     if explicit is not None:
