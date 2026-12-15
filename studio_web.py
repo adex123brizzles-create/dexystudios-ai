@@ -172,8 +172,8 @@ def director_request(request,key,timeout,emit=None):
         for path in routes[model]:
             req=dict(request,model=model,reasoning_effort='low',stream=bool(emit))
             body=response_request(req,bool(emit)) if path=='/responses' else req
-            if model.startswith('gemini-'):
-                body.pop('reasoning_effort',None);body.pop('reasoning',None)
+            # ArgoLink documents low reasoning effort for Gemini Chat Completions.
+            if model.startswith('gemini-') and path=='/responses':body.pop('reasoning',None)
             with e.requests.post(e.ARGO+path,headers={'Authorization':'Bearer '+key.strip()},json=body,stream=bool(emit),timeout=(10,timeout),allow_redirects=False) as r:
                 if r.status_code==404:
                     attempts.append(model+' '+path+' (404)');continue
@@ -281,6 +281,7 @@ def clean_director(p,plan,chosen,command):
     if model not in e.MODELS or res not in e.MODELS[model] or e.MODELS[model][res] is None or sec>15 or any(x.endswith('.wav') for x in refs):model='seedance-2.5'
     refs=[x for x in refs if Path(x).suffix.lower() in e.IMAGE|{'.wav'}];result['references']=refs
     if len(refs)+len(images)>9:raise ValueError('Maximum nine still/audio references including new images.')
+    if action=='video' and any(Path(x).suffix.lower() in e.VIDEO for x in attached):raise ValueError('A video reference is attached. Request a seamless extension or use a still extracted from it for a new scene.')
     if action=='extend':
         source=target(p,plan.get('source'));d=e.info(source)['duration'];context=min(10,d);model='seedance-2.5';_,video_cost=e.extension_estimate(context,sec,res)
         result.update(source=source.name,context=context)
@@ -361,7 +362,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/4.4';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/4.5';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -386,7 +387,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.4'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.5'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -441,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
                             f.write(b);remaining-=len(b)
                     tmp.replace(dest)
                 finally:tmp.unlink(missing_ok=True)
-                return self.reply({'name':dest.name})
+                return self.reply({'name':dest.name,'file':{'name':dest.name,'kind':e.media_category(dest),'size':dest.stat().st_size,'date':dest.stat().st_mtime,'url':'/studio-api/media?project='+quote(p.name)+'&file='+quote(dest.name)}})
             b=self.jsonbody()
             if u.path=='/studio-api/keys':
                 for k in KEYS:
@@ -472,6 +473,8 @@ class Handler(BaseHTTPRequestHandler):
                     command=str(b.get('text','')).strip();mode=b.get('mode','local');names=b.get('files',[])
                     if not command or len(command)>12000 or not isinstance(names,list) or len(names)>9:raise ValueError('Enter a message and up to nine attachments.')
                     chosen=[target(p,n) for n in names];h=e.read_chat(p);new={'role':'user','text':command,'attachments':names};plan={'action':'none'}
+                    if b.get('attachments_only') is True and names:
+                        item={'role':'assistant','text':'Your references are saved in this space and stay selected for your next instruction. Tell me how you want to use them.'};e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item})
                     social=social_reply(command)
                     if social:
                         item={'role':'assistant','text':social};e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item})
@@ -543,7 +546,9 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         if vids:raise ValueError('Choose Extend to use video footage as a reference.')
                         if model not in e.MODELS or res not in e.MODELS[model] or ratio not in {'16:9','9:16','1:1'} or not 4<=sec<=(30 if model=='seedance-2.5' else 15):raise ValueError('Invalid generation settings.')
-                        rate=e.MODELS[model][res];estimate=rate*sec if rate is not None else None
+                        rate=e.MODELS[model][res]
+                        if rate is None:raise ValueError('This model and quality do not have a supported price. Select a different resolution.')
+                        estimate=rate*sec
                     with journal.open('a') as f:f.write(json.dumps({'request':req,'at':time.time()})+'\n')
                     if ext:tid=e.submit_extension(KEYS['argo'],vids[0],prompt,sec,res,'forward',context,imgs,voices,True)
                     else:tid=e.submit(KEYS['argo'],model,prompt,sec,res,ratio,imgs,'reference',voices)
