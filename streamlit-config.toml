@@ -11,7 +11,7 @@ enableCORS = true
 gatherUsageStats = false
 [theme]
 base = "dark"
-primaryColor = "#D6AF70"
-backgroundColor = "#111827"
-secondaryBackgroundColor = "#1F2937"
-textColor = "#F3F4F6"
+primaryColor = "#E5B46D"
+backgroundColor = "#171717"
+secondaryBackgroundColor = "#292929"
+textColor = "#F5F2ED"

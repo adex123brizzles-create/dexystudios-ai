@@ -29,7 +29,17 @@ def main():
         children.append(subprocess.Popen([sys.executable,'-m','streamlit','run','app.py','--server.baseUrlPath=tools'],env=stream_env))
         children.append(subprocess.Popen([sys.executable,'studio_web.py'],env=stream_env))
         children.append(subprocess.Popen(['caddy','run','--config','Caddyfile','--adapter','caddyfile'],env=proxy_env))
-        while all(p.poll() is None for p in children):time.sleep(.5)
+        names=['Advanced Streamlit tools','Native Dexy 4.0 web server','Caddy authentication proxy']
+        reported=set()
+        while True:
+            for i,child in enumerate(children):
+                rc=child.poll()
+                if rc is not None and i not in reported:
+                    print(f'{names[i]} exited with code {rc}.',file=sys.stderr,flush=True)
+                    reported.add(i)
+            # Keep the new primary interface running if optional legacy tools exit.
+            if children[1].poll() is not None or children[2].poll() is not None:break
+            time.sleep(.5)
     finally:
         stop()
         for p in children:

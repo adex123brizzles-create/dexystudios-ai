@@ -66,7 +66,7 @@ def error_text(ex):
     return re.sub(r'https?://\S+','[URL redacted]',msg)[:900]
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/3.2';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/4.0';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def reply(self,obj,status=200):
         data=json.dumps(obj,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(data)
@@ -84,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True})
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'4.0'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/state':
@@ -147,6 +147,15 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path=='/studio-api/delete':
                     if b.get('confirm') is not True:raise ValueError('Confirm deletion first.')
                     t=target(p,b['file']);e.delete_media(t.parent,[t]);return self.reply({'ok':True})
+                if u.path=='/studio-api/combine':
+                    if b.get('approve') is not True:raise ValueError('Approval required.')
+                    original,extension=target(p,b['source']),target(p,b['extension'])
+                    if original==extension or any(x.suffix.lower() not in e.VIDEO for x in (original,extension)):raise ValueError('Select two distinct video files.')
+                    out=e.unique(p/'Media','joined_original_quality_'+original.stem,'.mp4')
+                    try:e.combine_extension(original,extension,out,allow_reencode=False)
+                    except Exception:out.unlink(missing_ok=True);raise
+                    append(p,{'role':'assistant','text':'Full original and continuation joined without recompression. Both originals are preserved.','outputs':[out.name]})
+                    return self.reply({'name':out.name})
                 if u.path=='/studio-api/chat':
                     command=str(b.get('text','')).strip();mode=b.get('mode','local');names=b.get('files',[])
                     if not command or len(command)>12000 or not isinstance(names,list) or len(names)>9:raise ValueError('Enter a message and up to nine attachments.')
