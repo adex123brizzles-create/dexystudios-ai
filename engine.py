@@ -365,7 +365,7 @@ def combine_extension(original,extension,out,direction='forward',allow_reencode=
     return out
 
 
-CHAT_ACTIONS={'extract_frame','extract_many','trim','crop','join','set_reference','extract_voice'}
+CHAT_ACTIONS={'extract_frame','extract_many','trim','crop','join','set_reference','extract_voice','join_copy'}
 
 def chat_targets(directory, names):
     directory=Path(directory).resolve(strict=True)
@@ -387,7 +387,10 @@ def chat_execute(plan,names,folder,voice_dir):
         if paths[0].suffix.lower() not in VIDEO: raise ValueError('Attach a video first.')
         out=unique(voice_dir,str(plan.get('name') or paths[0].stem+'_voice')[:70],'.wav')
         return [extract_voice(paths[0],plan['start'],plan['end'],out,plan.get('clean') is True)]
-    if plan['action']=='join' and len(paths)<2: raise ValueError('Attach at least two videos.')
+    if plan['action'] in {'join','join_copy'} and (len(paths)<2 or any(p.suffix.lower() not in VIDEO for p in paths)):
+        raise ValueError('Attach at least two videos.')
+    if plan['action']=='join_copy':
+        return [copy_join(paths,unique(folder,'joined_original_quality','.mp4'))]
     return execute(plan,paths,folder)
 
 def read_chat(project):
@@ -403,3 +406,78 @@ def save_chat(project, history):
         tmp.write_text(json.dumps(history[-40:],ensure_ascii=False),encoding='utf-8')
         tmp.replace(p)
     finally: tmp.unlink(missing_ok=True)
+
+
+LOCAL_HELP = ("Free local commands (no AI API call):\n"
+    "• Extract the last frame / first frame / frame at 5 seconds\n"
+    "• Extract 5 frames\n"
+    "• Extract the last 10 seconds / remove the first 3 seconds\n"
+    "• Trim from 2 to 12 seconds\n"
+    "• Extract voice from 3 to 9 seconds\n"
+    "• Crop to 16:9 / 9:16 / 1:1\n"
+    "• Join videos (no recompression if compatible) / join videos in 16:9\n"
+    "• Use this image as reference / use last frame as reference\n"
+    "Attach media above, then approve the proposed action. Use Paid AI for visual judgement, complex requests or conversation. Nothing is sent to AI automatically.")
+
+
+def local_chat(command, assets):
+    """Deterministic command parser. No network, no language model, no automatic fallback."""
+    raw=command.strip()
+    q=re.sub(r'\s+', ' ', raw.lower()).strip(' .!?')
+    q=re.sub(r'^(?:please |can you |could you |i want you to )+', '', q)
+    q=re.sub(r' please$', '', q)
+    assets=list(map(Path,assets)); p=assets[0] if assets else None
+    def reply(message,action='none',**kwargs): return {'message':message,'action':action,**kwargs}
+    if q in {'hi','hello','hey','help','what can you do','show commands','commands'}:
+        return reply(LOCAL_HELP)
+    if q in {'thanks','thank you','ok','okay'}: return reply('Ready for your next command. Type help to see free commands.')
+    num=r'(\d+(?:\.\d+)?)'; sec=r'(?:\s*(?:seconds?|secs?|s))?'
+    # Full matches only: do not guess at ambiguous, multi-action or visual requests.
+    ref=re.fullmatch(r'(?:use|set|attach) (?:this |the |selected )?(?:image|frame) as (?:a |my |the )?(?:next )?reference(?: image)?',q)
+    edge=re.fullmatch(r'(?:extract|take|save|get|use) (?:the )?(first|last) (?:still )?frame(?: (?:from|of) (?:this |the )?(?:video|clip))?(?:(?: and use it)? as (?:a |my |the )?(?:next )?reference(?: image)?)?',q)
+    at=re.fullmatch(r'(?:extract|take|save|get) (?:a |the )?(?:still )?frame at '+num+sec,q)
+    many=re.fullmatch(r'(?:extract|take|save|get) (\d+) (?:still )?frames',q)
+    voice=re.fullmatch(r'(?:extract|save) (?:a |the )?(?:voice(?: sample)?|audio|dialogue)(?: from)? '+num+sec+r' (?:to|-) '+num+sec,q)
+    tail=re.fullmatch(r'(?:extract|keep|save) (?:the )?(last|first) '+num+sec+r'(?: of (?:this|the) (?:video|clip))?',q)
+    remove=re.fullmatch(r'(?:remove|cut|trim off) (?:the )?(first|last) '+num+sec+r'(?: of (?:this|the) (?:video|clip))?',q)
+    tr=re.fullmatch(r'(?:trim|cut)(?: (?:this|the) (?:video|clip))? from '+num+sec+r' (?:to|-) '+num+sec,q)
+    cr=re.fullmatch(r'crop(?: (?:this|the) (?:video|clip))? to (16:9|9:16|1:1)',q)
+    jo=re.fullmatch(r'(?:join|combine|merge) (?:these |the |selected )?(?:(?:two|three|all|\d+) )?(?:clips|videos)(?: together)?(?: (?:in|to) (16:9|9:16|1:1))?',q)
+    if not any((ref,edge,at,many,voice,tail,remove,tr,cr,jo)):
+        return reply('I could not match this to a free local command. No API call was made. Try a command from Help, or select Paid AI for analysis, conversation or more complex requests.')
+    if not p:return reply('Attach a video or image first using the media selector above, then send the command again.')
+    if ref:
+        if p.suffix.lower() not in IMAGE:return reply('Attach an image, or type “Use last frame as reference” with a video attached.')
+        return reply('Ready to select this image as a generation reference.','set_reference')
+    if jo:
+        if len(assets)<2 or any(x.suffix.lower() not in VIDEO for x in assets):return reply('Attach at least two videos in the order you want them joined.')
+        if jo[1]:return reply('Ready to join clips in '+jo[1]+'. This explicitly re-encodes with the high-quality editing settings. Originals are preserved.','join',ratio=jo[1])
+        return reply('Ready to join clips without recompression. If their encoding settings differ, the operation will stop instead of compressing them.','join_copy')
+    if p.suffix.lower() not in VIDEO:return reply('Attach a video as the first file for this command.')
+    if cr:return reply('Ready to crop a copy to '+cr[1]+'. Original stays untouched.','crop',ratio=cr[1])
+    if many:
+        count=int(many[1]);
+        if not 1<=count<=24:return reply('Choose between 1 and 24 frames.')
+        return reply(f'Ready to extract {count} evenly spaced PNG frames.','extract_many',count=count)
+    meta=info(p); d=meta['duration']
+    if edge:
+        t=0 if edge[1]=='first' else max(0,d-max(.10,2/meta['fps']))
+        return reply(f'Ready to extract a frame near {t:.2f}s. This is timestamp-based, not an AI judgement of clarity.', 'set_reference' if 'as ' in q else 'extract_frame',time=t)
+    if at:
+        t=float(at[1]);
+        if not 0<=t<d:return reply(f'Choose a timestamp inside this {d:.2f}s clip.')
+        return reply(f'Ready to extract a PNG near {t:g}s.','extract_frame',time=t)
+    if voice:
+        a,b=float(voice[1]),float(voice[2]);
+        if not meta['audio']:return reply('This video has no audio track.')
+        if not 0<=a<b<=d or not 2<=b-a<=30:return reply('Choose a valid 2–30 second audio segment inside the clip.')
+        return reply(f'Ready to save audio from {a:g} to {b:g}s as WAV. This extracts the existing audio, not isolated speakers.','extract_voice',start=a,end=b,clean=False)
+    if tr:a,b=float(tr[1]),float(tr[2])
+    elif tail:
+        length=float(tail[2]);a,b=(max(0,d-length),d) if tail[1]=='last' else (0,min(d,length))
+        if length>d:return reply(f'The clip is only {d:.2f}s long. Choose a shorter segment.')
+    else:
+        length=float(remove[2]);a,b=(length,d) if remove[1]=='first' else (0,d-length)
+        if length<=0:return reply('Choose a positive number of seconds to remove.')
+    if not 0<=a<b<=d:return reply(f'Choose a valid range inside this {d:.2f}s clip.')
+    return reply(f'Ready to save a new clip from {a:.2f} to {b:.2f}s. Your full original remains unchanged.','trim',start=a,end=b)

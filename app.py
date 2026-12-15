@@ -108,7 +108,7 @@ sections=['ArgoLink generation','Extend video','Media library','AI operator','Fr
 nav_labels={'ArgoLink generation':'Create','Extend video':'Extend','Media library':'Library','AI operator':'AI Chat','Frame & edit tools':'Edit','Character voices':'Voices','Storage & deletion':'Storage'}
 headings={'ArgoLink generation':('Create video','Turn your finished prompt into a cinematic scene.'),'Extend video':('Extend a shot','Continue from the previous scene without cutting the original.'),'Media library':('Your library','Review, import and download your original media.'),'AI operator':('AI Chat','Ask about your footage or give the studio an editing instruction.'),'Frame & edit tools':('Edit footage','Extract stills, trim, crop or assemble clips.'),'Character voices':('Character voices','Build a reusable library of dialogue samples.'),'Storage & deletion':('Storage','Manage media and free up project space.')}
 st.markdown('<div class="dx-brand"><span class="dx-logo">DS</span> DEXY STUDIOS AI</div>',unsafe_allow_html=True)
-st.caption(f'{project}  ·  '+('ArgoLink connected' if argo else 'ArgoLink key needed')+'  ·  v2.7')
+st.caption(f'{project}  ·  '+('ArgoLink connected' if argo else 'ArgoLink key needed')+'  ·  v2.8')
 if 'chat_send_prompt' in s:
     s['create_prompt']=s.pop('chat_send_prompt');s['workspace']='ArgoLink generation'
 with st.container(key='workspace_nav'):
@@ -142,7 +142,14 @@ if section=='Media library':
         st.caption('Files are stored on the hosting disk. Download copies to your device and keep backups.')
 if section=='AI operator':
     st.caption('Your production assistant · Chat, inspect media and approve practical actions.')
-    if not ai: st.info('Open Studio settings (top left) and enter your OpenAI API key to enable chat.')
+    mode=st.radio('Assistant mode',['Local (free)','Paid AI'],horizontal=True,key='chat_mode_'+project,
+                  help='Local mode never calls OpenAI. Paid AI sends the selected media and recent conversation only when you submit a message.')
+    paid=mode=='Paid AI'
+    if paid:
+        st.caption('Paid AI mode · each submitted message may incur OpenAI API charges. Switch back to Local any time.')
+        if not ai: st.info('Enter your OpenAI API key in Studio settings for paid analysis. Local chat works without a key.')
+    else:
+        st.caption('Local mode · no OpenAI key or credits required. Type help for supported commands.')
     try: history=e.read_chat(project_dir)
     except Exception as ex: error(ex); history=[]
     with st.expander('＋ Attach video or image',expanded=not all_assets):
@@ -163,13 +170,15 @@ if section=='AI operator':
         if 'chat_attach_next' in s: s[key]=s.pop('chat_attach_next')
         if key in s: s[key]=[x for x in s[key] if x in options]
         chosen_names=st.multiselect('Attached media (first file is the editing target; selection order is join order)',options,max_selections=3,key=key)
-        n=st.select_slider('Frames sampled per video',options=[4,8,12],value=4,key='chat_samples')
-        audio=st.checkbox('Include dialogue transcription (extra API charge)',key='chat_audio')
-        st.caption('Only attached images, sampled frames, optional audio and recent chat text are sent to OpenAI. Sampling can miss actions. Attach again if you want the AI to inspect previous footage.')
+        n=4; audio=False
+        if paid:
+            n=st.select_slider('Frames sampled per video',options=[4,8,12],value=4,key='chat_samples')
+            audio=st.checkbox('Include dialogue transcription (extra API charge)',key='chat_audio')
+            st.caption('Only attached images, sampled frames, optional audio and recent chat text are sent to OpenAI. Sampling can miss actions. Attach again if you want the AI to inspect previous footage.')
     if chosen_names: st.caption('Attached: '+', '.join(chosen_names))
     if not history:
         with st.chat_message('assistant'):
-            st.write('What would you like to do with your footage? Ask me to find a clear frame, compare two scenes, extract a voice sample, or prepare a trim.')
+            st.write('Ready. Type help for free editing commands. Select Paid AI for intelligent analysis or open-ended conversation.')
     for item in history:
         with st.chat_message(item['role']):
             st.text(item['text'])
@@ -183,7 +192,7 @@ if section=='AI operator':
             st.markdown('**Action awaiting your approval**')
             st.json({k:v for k,v in plan.items() if k in ('action','time','start','end','count','ratio','name','clean')})
             st.caption('Target: '+', '.join(names))
-            st.caption('Creates new files; existing media is not overwritten. Local processing does not use ArgoLink credits.')
+            st.caption('Creates new files; existing media is not overwritten. Local processing does not use OpenAI or ArgoLink credits.')
             c1,c2=st.columns(2)
             if c1.button('Approve & run',type='primary',key='chat_approve'):
                 s.chat_pending=None
@@ -215,7 +224,7 @@ if section=='AI operator':
             if st.checkbox('Clear this project’s saved chat',key='chat_clear_confirm_'+project):
                 if st.button('Clear chat permanently',key='chat_clear'):
                     e.save_chat(project_dir,[]);s.chat_pending=None;s.chat_outputs=[];s.chat_last_usage={};st.rerun()
-    command=st.chat_input('Message your AI assistant…',key='chat_message_'+project,max_chars=6000,disabled=not ai)
+    command=st.chat_input('Ask AI (paid)…' if paid else 'Type a free editing command…',key='chat_message_'+project,max_chars=6000,disabled=paid and not ai)
     if command and command.strip():
         s.chat_pending=None;s.chat_last_usage={};s.chat_outputs=[]
         user_item={'role':'user','text':command.strip(),'attachments':chosen_names}
@@ -224,10 +233,14 @@ if section=='AI operator':
             with st.chat_message('assistant'):
                 with st.spinner('Reading your request…'):
                     chosen=e.chat_targets(folder,chosen_names)
-                    if audio:
-                        for p in chosen:
-                            if p.suffix.lower() in e.VIDEO and str(p) not in s.transcripts:s.transcripts[str(p)]=e.transcript(ai,p)
-                    plan,usage=e.analyze(ai,model,command,chosen,n,s.transcripts if audio else None,history=history)
+                    if paid:
+                        if not ai: raise ValueError('Configure the OpenAI API key first.')
+                        if audio:
+                            for p in chosen:
+                                if p.suffix.lower() in e.VIDEO and str(p) not in s.transcripts:s.transcripts[str(p)]=e.transcript(ai,p)
+                        plan,usage=e.analyze(ai,model,command,chosen,n,s.transcripts if audio else None,history=history)
+                    else:
+                        plan,usage=e.local_chat(command,chosen),{}
                 reply=str(plan.get('message') or 'No response received.')[:12000]
                 st.text(reply)
             e.save_chat(project_dir,history+[user_item,{'role':'assistant','text':reply}]);s.chat_last_usage=usage
