@@ -530,6 +530,43 @@ def clean_director(p,plan,chosen,command,auto_voice=True):
     if number:result['clip_number']=number
     return result
 
+def manual_plan(p,b):
+    """Prepare only. No generation or automatic reference substitution."""
+    command=b.get('text','');names=b.get('files',[]);action=b.get('action')
+    if not isinstance(command,str) or not command.strip() or len(command)>12000:raise ValueError('Enter a production prompt up to 12,000 characters.')
+    if action not in ('video','extend','image') or not isinstance(names,list) or len(names)>9:raise ValueError('Invalid manual settings or reference count.')
+    chosen=[target(p,n) for n in names];command=command.strip()
+    plan={'action':action,'message':'Manual production prepared. Review the selected settings, prompt and references before generating.','prompt':command,'references':names,'images':[]}
+    if action=='image':
+        count=b.get('count',1)
+        if type(count) is not int or count not in (1,2):raise ValueError('Choose one or two images.')
+        if any(x.suffix.lower() not in e.IMAGE for x in chosen):raise ValueError('Only still images are supported as image references.')
+        if len(command)>6000:raise ValueError('Image prompts are limited to 6,000 characters.')
+        plan.update(image_model=b.get('image_model'),image_ratio=b.get('image_ratio'),images=[{'name':f'Manual image {j+1}','prompt':command,'references':names} for j in range(count)])
+    else:
+        plan.update(model=b.get('model'),seconds=b.get('seconds'),resolution=b.get('resolution'),ratio=b.get('ratio'))
+        if action=='extend':
+            vids=[x for x in chosen if x.suffix.lower() in e.VIDEO]
+            if len(vids)!=1:raise ValueError('Select exactly one source video for extension.')
+            plan.update(model='seedance-2.5',source=vids[0].name,direction=b.get('direction','forward'),context=b.get('context',10),ratio='16:9')
+    # Reject incompatible settings before optional paid prompt assistance.
+    checked=clean_director(p,plan,chosen,command,auto_voice=False)
+    if b.get('enhance') is True:
+        instruction='Enhance only the production prompt for this manual request. Preserve dialogue and creative intent exactly. Do not select or generate extra assets or change any settings. '+command
+        raw=director_plan(p,instruction,chosen,e.read_chat(p),previous=checked)
+        if action=='image':
+            images=raw.get('images',[])
+            text=images[0].get('prompt') if isinstance(images,list) and images and isinstance(images[0],dict) else raw.get('prompt')
+        else:text=raw.get('prompt')
+        if not isinstance(text,str) or not text.strip() or len(text)>(6000 if action=='image' else 12000):raise ValueError('No valid enhanced prompt returned. Your draft is unchanged; turn enhancement off to review the original.')
+        plan['prompt']=text.strip()
+        for item in plan['images']:item['prompt']=text.strip()
+        plan['message']='Enhanced manual prompt prepared. Your chosen model, settings and references are unchanged. Review before generating.'
+    number=prompt_clip_number(command)
+    if number:plan['clip_number']=number
+    return clean_director(p,plan,chosen,command,auto_voice=False)
+
+
 def reference_mapping(plan):
     refs=plan['references']; imgs=[x for x in refs if Path(x).suffix.lower() in e.IMAGE]; vids=[x for x in refs if Path(x).suffix.lower() in e.VIDEO]; audio=[x for x in refs if x.lower().endswith('.wav')]
     if plan.get('source'):vids.insert(0,plan['source'])
@@ -646,7 +683,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.0.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.1';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -671,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.0.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -783,6 +820,14 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:out.unlink(missing_ok=True);raise
                     append(p,{'role':'assistant','text':'Full original and continuation joined without recompression. Both originals are preserved.','outputs':[out.name]})
                     return self.reply({'name':out.name})
+                if u.path=='/studio-api/manual-proposal':
+                    if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
+                    if p.name in ACTIVE:raise ValueError('A production workflow is running in this project.')
+                    plan=manual_plan(p,b)
+                    item=proposal_item(p,plan)
+                    append(p,{'role':'user','text':b['text'].strip(),'attachments':b.get('files',[]),'manual':True})
+                    append(p,item)
+                    return self.reply({'ok':True})
                 if u.path=='/studio-api/chat':
                     command=str(b.get('text','')).strip();mode=b.get('mode','local');names=b.get('files',[])
                     if not command or len(command)>12000 or not isinstance(names,list) or len(names)>9:raise ValueError('Enter a message and up to nine attachments.')
