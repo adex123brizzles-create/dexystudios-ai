@@ -7,12 +7,16 @@ st.set_page_config(page_title='Dexy Studios AI',page_icon='🎬',layout='wide',i
 st.markdown('''<style>.block-container{padding-top:2rem;max-width:1260px} [data-testid="stSidebar"]{border-right:1px solid #394154} div[data-testid="stMetric"]{border:1px solid #394154;border-radius:12px;padding:12px}</style>''',unsafe_allow_html=True)
 ROOT=Path(os.environ.get('DEXY_DATA_DIR',str(Path.home()/'Dexy_Studios_Projects'))); ROOT.mkdir(parents=True,exist_ok=True)
 s=st.session_state
+if s.pop('reset_deleted_project',False):
+    for k in list(s):
+        if k not in ('argo_secret','ai_secret'): del s[k]
+    s['storage_notice']='Project deleted from the studio.'
 for k,v in {'refs':[], 'plan':None,'plan_assets':[], 'result':[], 'transcripts':{}, 'usage':{}, 'job':'', 'analysis':'','messages':[]}.items():
     if k not in s:s[k]=v
 with st.sidebar:
     st.title('DEXY STUDIOS')
-    st.caption('AI production assistant • Web 2.4')
-    projects=sorted(p.name for p in ROOT.iterdir() if p.is_dir()); projects=projects or ['My Movie']
+    st.caption('AI production assistant • Web 2.5')
+    projects=sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink()); projects=projects or ['My Movie']
     if s.get('next_project') in projects: s['selected_project']=s.pop('next_project')
     project=st.selectbox('Movie project',projects,key='selected_project')
     new=st.text_input('New project name')
@@ -36,7 +40,10 @@ with st.sidebar:
     st.caption('Keys entered here stay in this browser session on the server. Optional hosting secrets stay on the server and work across devices. API calls cost credits; editing uses your hosting resources.')
     st.markdown('[OpenAI API keys](https://platform.openai.com/api-keys) · [ArgoLink model prices](https://argolink.io/en/models)')
     used=sum(f.stat().st_size for f in ROOT.rglob('*') if f.is_file())
-    st.caption(f'All projects: {used/1024**3:.2f} GiB stored. Download backups regularly.')
+    disk=shutil.disk_usage(ROOT)
+    st.caption(f'All projects: {used/10**9:.2f} GB stored. Download backups regularly.')
+    st.caption(f'Filesystem free space: {disk.free/10**9:.2f} GB')
+    st.progress(min(1.,disk.used/disk.total),text=f'Filesystem: {disk.used/disk.total:.0%} used')
 
 def assets():return sorted([p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in e.VIDEO|e.IMAGE],key=lambda p:p.stat().st_mtime,reverse=True)
 def add_refs(paths):
@@ -68,7 +75,9 @@ if not argo: st.info('Open the sidebar (top left on phones) to connect ArgoLink 
 all_assets=assets(); vids=[p for p in all_assets if p.suffix.lower() in e.VIDEO]; imgs=[p for p in all_assets if p.suffix.lower() in e.IMAGE]
 a,b,c=st.columns(3); a.metric('Videos',len(vids)); b.metric('Images / stills',len(imgs)); c.metric('Selected references',len(s.refs))
 sections=['Media library','AI operator','Frame & edit tools','Character voices','ArgoLink generation','Extend video']
+sections.append('Storage & deletion')
 section=st.selectbox('Studio workspace',sections, key='workspace')
+if s.get('storage_notice'): st.success(s.pop('storage_notice'))
 if section=='Media library':
     st.subheader('Import media')
     uploaded=st.file_uploader('Select videos or images',type=[x[1:] for x in sorted(e.VIDEO|e.IMAGE)],accept_multiple_files=True)
@@ -336,3 +345,38 @@ if section=='Extend video':
                     out=e.combine_extension(orig,newclip,e.unique(folder,orig.stem+'_extended','.mp4'),order,allow_reencode=reencode)
                 st.success('Saved '+out.name);st.video(str(out))
             except Exception as ex:error(ex)
+
+if section=='Storage & deletion':
+    st.subheader('Manage storage')
+    st.warning('Download and verify backups before deleting. Deletion is permanent in the studio; it does not cancel paid ArgoLink jobs or delete provider copies. Close other studio tabs and finish active edits first.')
+    choices=assets()+sorted(p for p in voice_dir.glob('*.wav') if p.is_file() and not p.is_symlink())
+    choices=[p for p in choices if not p.is_symlink()]
+    if choices:
+        picked=st.multiselect('Select one or more files to delete',choices,format_func=lambda p:f'{p.parent.name}/{p.name} · {p.stat().st_size/10**6:.2f} MB',key='delete_media_'+project)
+        size=sum(p.stat().st_size for p in picked)
+        st.metric('Selected for deletion',f'{size/10**6:.2f} MB')
+        confirm=st.checkbox('I have backed up any files I need. Permanently delete the selected files.',key='confirm_delete_'+project)
+        if st.button('Delete selected files',disabled=not(picked and confirm),key='delete_go_'+project):
+            try:
+                for directory in (folder,voice_dir):
+                    e.delete_media(directory,[p for p in picked if p.parent==directory])
+                deleted=set(map(str,picked))
+                for k in ('refs','result','plan_assets'):
+                    s[k]=[p for p in s[k] if str(p) not in deleted]
+                s.plan=None
+                s.transcripts={p:t for p,t in s.transcripts.items() if p not in deleted}
+                s['storage_notice']=f'Deleted {len(picked)} files ({size/10**6:.2f} MB).'
+                st.rerun()
+            except Exception as ex:error(ex)
+    else:st.info('No media or saved voices in this project.')
+    st.divider()
+    st.subheader('Delete entire project')
+    st.caption('Removes all media, saved voices and local task/analysis logs in this project. Provider task IDs may be lost from the studio. Other projects are not affected.')
+    typed=st.text_input(f'Type the project name exactly: {project}',key='project_delete_text_'+project)
+    agree=st.checkbox('I understand that the entire project will be permanently deleted.',key='project_delete_confirm_'+project)
+    if st.button('Permanently delete this project',disabled=not(agree and typed==project),key='delete_project_'+project):
+        try:
+            e.delete_project(ROOT,project_dir)
+            s['reset_deleted_project']=True
+            st.rerun()
+        except Exception as ex:error(ex)

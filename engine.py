@@ -17,6 +17,30 @@ def unique(folder, stem, suffix):
     stem = re.sub(r'[^a-zA-Z0-9._-]+','_',str(stem))[:70].strip('._') or 'asset'
     return folder / (stem+'_'+uuid.uuid4().hex[:8]+suffix)
 
+def delete_media(directory, paths):
+    """Delete only existing supported regular files immediately inside a media directory."""
+    directory=Path(directory).resolve(strict=True)
+    targets=[]
+    for path in dict.fromkeys(map(Path,paths)):
+        if (path.is_symlink() or path.parent.resolve()!=directory or not path.is_file()
+                or path.suffix.lower() not in VIDEO|IMAGE|{'.wav'}):
+            raise ValueError('Invalid or missing media selection. Refresh the library.')
+        targets.append(path)
+    freed=0
+    for path in targets:
+        size=path.stat().st_size
+        path.unlink()
+        freed+=size
+    return freed
+
+def delete_project(root, project):
+    """Delete only a direct, non-symlink project directory, never the storage root."""
+    root=Path(root).resolve(strict=True); project=Path(project)
+    if project.is_symlink() or not project.is_dir() or project.parent.resolve()!=root or project.resolve()==root:
+        raise ValueError('Invalid project selection.')
+    shutil.rmtree(project)
+
+
 def ff(args, timeout=600):
     p=subprocess.run([FF,'-hide_banner','-nostdin','-y',*map(str,args)],capture_output=True,timeout=timeout,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if p.returncode: raise RuntimeError(p.stderr.decode(errors='replace')[-1800:])
