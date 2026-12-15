@@ -3,8 +3,42 @@ from pathlib import Path
 import streamlit as st
 import engine as e
 
-st.set_page_config(page_title='Dexy Studios AI',page_icon='🎬',layout='wide',initial_sidebar_state='auto')
-st.markdown('''<style>.block-container{padding-top:2rem;max-width:1260px} [data-testid="stSidebar"]{border-right:1px solid #394154} div[data-testid="stMetric"]{border:1px solid #394154;border-radius:12px;padding:12px}</style>''',unsafe_allow_html=True)
+st.set_page_config(page_title='Dexy Studios AI',page_icon='🎬',layout='wide',initial_sidebar_state='collapsed')
+st.markdown("""<style>
+:root { --dx-gold:#e9bb75; --dx-muted:#a5a5ad; }
+[data-testid="stAppViewContainer"] {background:#0d0e11;}
+[data-testid="stHeader"] {background:rgba(13,14,17,.94);}
+.block-container {padding-top:3.3rem;padding-bottom:3rem;max-width:1080px;}
+[data-testid="stSidebar"] {border-right:1px solid #2b2c33;}
+.dx-brand {font-size: .79rem;font-weight:750;letter-spacing:.18em;color:var(--dx-gold);display:flex;align-items:center;gap:.65rem;}
+.dx-logo {display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:10px;background:#d9aa67;color:#17120c;font-size:.95rem;letter-spacing:0;font-weight:900;}
+.dx-title {font-size:clamp(1.65rem,5vw,2.4rem);line-height:1.15;font-weight:750;letter-spacing:-.04em;margin:.65rem 0 .25rem;color:#f8f6f2;}
+.dx-sub {font-size:.87rem;color:var(--dx-muted);margin:0 0 .25rem;}
+.st-key-workspace_nav [role="radiogroup"] {display:flex;flex-wrap:wrap;gap:6px;}
+.st-key-workspace_nav [role="radiogroup"] > label {margin:0!important;min-height:40px;padding:4px 10px;border:1px solid #34353d;border-radius:9px;background:#17181d;}
+.st-key-workspace_nav [role="radiogroup"] > label:has(input:checked) {background:#352a1c;border-color:#c99c5c;}
+.st-key-workspace_nav [role="radiogroup"] > label:has(input:checked) p {color:#f2c985;font-weight:650;}
+[data-testid="stMetric"] {border:1px solid #303139;border-radius:10px;padding:10px 12px;}
+[data-testid="stMetricValue"] {font-size:1.35rem;}
+[data-testid="stExpander"] details {border-radius:11px;border-color:#303139;}
+[data-testid="stFileUploaderDropzone"] {border:1px dashed #57504a;border-radius:12px;padding:12px;}
+[data-testid="stTextArea"] textarea {line-height:1.5;}
+[data-testid="stChatMessage"] {border:1px solid #292a31;border-radius:12px;padding:.65rem;}
+[data-testid="stChatMessage"] pre {white-space:pre-wrap!important;overflow-wrap:anywhere;}
+[data-testid="stButton"] button, [data-testid="stDownloadButton"] button {border-radius:10px;min-height:42px;font-weight:600;}
+[data-testid="stBaseButton-primary"] {background:#e5b46d!important;color:#17120d!important;border-color:#e5b46d!important;}
+[data-testid="stBaseButton-primary"]:disabled {background:#302a23!important;color:#aaa095!important;border-color:#40372d!important;}
+[data-testid="stMarkdownContainer"] h2 {font-size:1.35rem;letter-spacing:-.025em;}
+[data-testid="stMarkdownContainer"] h3 {font-size:1.12rem;letter-spacing:-.015em;}
+@media (max-width:640px) {
+ .block-container {padding-top:3rem;padding-left:1rem;padding-right:1rem;}
+ .st-key-workspace_nav [role="radiogroup"] > label {padding:3px 7px;min-height:36px;}
+ .st-key-workspace_nav [role="radiogroup"] > label p {font-size:.81rem;}
+ .st-key-create_controls [data-testid="stHorizontalBlock"] {flex-wrap:wrap!important;gap:.55rem!important;}
+ .st-key-create_controls [data-testid="stColumn"] {min-width:calc(50% - .55rem)!important;width:calc(50% - .55rem)!important;flex:1 1 calc(50% - .55rem)!important;}
+ .dx-sub {font-size:.8rem;}
+}
+</style>""",unsafe_allow_html=True)
 ROOT=Path(os.environ.get('DEXY_DATA_DIR',str(Path.home()/'Dexy_Studios_Projects'))); ROOT.mkdir(parents=True,exist_ok=True)
 s=st.session_state
 if s.pop('reset_deleted_project',False):
@@ -14,8 +48,8 @@ if s.pop('reset_deleted_project',False):
 for k,v in {'refs':[], 'plan':None,'plan_assets':[], 'result':[], 'transcripts':{}, 'usage':{}, 'job':'', 'analysis':'','messages':[]}.items():
     if k not in s:s[k]=v
 with st.sidebar:
-    st.title('DEXY STUDIOS')
-    st.caption('AI production assistant • Web 2.5')
+    st.markdown('### Studio settings')
+    st.caption('Projects · API connections · storage')
     projects=sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink()); projects=projects or ['My Movie']
     if s.get('next_project') in projects: s['selected_project']=s.pop('next_project')
     project=st.selectbox('Movie project',projects,key='selected_project')
@@ -25,18 +59,18 @@ with st.sidebar:
         if name: (ROOT/name).mkdir(exist_ok=True); s['next_project']=name; st.rerun()
     project_dir=ROOT/project; project_dir.mkdir(exist_ok=True)
     if s.get('active_project')!=project:
-        for k,v in {'refs':[],'plan':None,'plan_assets':[],'result':[],'transcripts':{},'usage':{},'analysis':'','messages':[],'job':''}.items():s[k]=v
+        for k,v in {'refs':[],'plan':None,'plan_assets':[],'result':[],'transcripts':{},'usage':{},'analysis':'','messages':[],'job':'','chat_pending':None,'chat_last_usage':{},'chat_outputs':[]}.items():s[k]=v
         s.active_project=project
     folder=project_dir/'Media'; folder.mkdir(exist_ok=True)
     voice_dir=project_dir/'Voices'; voice_dir.mkdir(exist_ok=True)
-    st.divider(); st.subheader('API connections')
+    st.divider(); st.markdown('**API connections**')
     argo=os.environ.get('ARGOLINK_API_KEY','')
     if argo: st.success('ArgoLink key configured on server')
     else: argo=st.text_input('ArgoLink API key',type='password',key='argo_secret')
     ai=os.environ.get('OPENAI_API_KEY','')
     if ai: st.success('OpenAI key configured on server')
     else: ai=st.text_input('OpenAI API key (optional)',type='password',key='ai_secret')
-    model=st.text_input('Analysis model',value='gpt-6.2-sol',help='Use an image-capable model available to your OpenAI API account.')
+    model=st.text_input('Analysis model',value='gpt-5.4-mini',help='Use an image-capable model available to your OpenAI API account.')
     st.caption('Keys entered here stay in this browser session on the server. Optional hosting secrets stay on the server and work across devices. API calls cost credits; editing uses your hosting resources.')
     st.markdown('[OpenAI API keys](https://platform.openai.com/api-keys) · [ArgoLink model prices](https://argolink.io/en/models)')
     used=sum(f.stat().st_size for f in ROOT.rglob('*') if f.is_file())
@@ -69,16 +103,23 @@ def run_action(plan,paths):
         for p in out:show(p)
     except Exception as ex:error(ex)
 
-st.title('AI Production Studio')
-st.caption(f'{project}  /  Video workbench   •   Private web workspace')
-if not argo: st.info('Open the sidebar (top left on phones) to connect ArgoLink and optionally OpenAI.')
 all_assets=assets(); vids=[p for p in all_assets if p.suffix.lower() in e.VIDEO]; imgs=[p for p in all_assets if p.suffix.lower() in e.IMAGE]
-a,b,c=st.columns(3); a.metric('Videos',len(vids)); b.metric('Images / stills',len(imgs)); c.metric('Selected references',len(s.refs))
-sections=['Media library','AI operator','Frame & edit tools','Character voices','ArgoLink generation','Extend video']
-sections.append('Storage & deletion')
-section=st.selectbox('Studio workspace',sections, key='workspace')
+sections=['ArgoLink generation','Extend video','Media library','AI operator','Frame & edit tools','Character voices','Storage & deletion']
+nav_labels={'ArgoLink generation':'Create','Extend video':'Extend','Media library':'Library','AI operator':'AI Chat','Frame & edit tools':'Edit','Character voices':'Voices','Storage & deletion':'Storage'}
+headings={'ArgoLink generation':('Create video','Turn your finished prompt into a cinematic scene.'),'Extend video':('Extend a shot','Continue from the previous scene without cutting the original.'),'Media library':('Your library','Review, import and download your original media.'),'AI operator':('AI Chat','Ask about your footage or give the studio an editing instruction.'),'Frame & edit tools':('Edit footage','Extract stills, trim, crop or assemble clips.'),'Character voices':('Character voices','Build a reusable library of dialogue samples.'),'Storage & deletion':('Storage','Manage media and free up project space.')}
+st.markdown('<div class="dx-brand"><span class="dx-logo">DS</span> DEXY STUDIOS AI</div>',unsafe_allow_html=True)
+st.caption(f'{project}  ·  '+('ArgoLink connected' if argo else 'ArgoLink key needed')+'  ·  v2.7')
+if 'chat_send_prompt' in s:
+    s['create_prompt']=s.pop('chat_send_prompt');s['workspace']='ArgoLink generation'
+with st.container(key='workspace_nav'):
+    section=st.radio('Workspace',sections,format_func=lambda x:nav_labels[x],horizontal=True,key='workspace',label_visibility='collapsed')
+heading,sub=headings[section]
+st.markdown(f'<div class="dx-title">{heading}</div><div class="dx-sub">{sub}</div>',unsafe_allow_html=True)
+if not argo and section in ('ArgoLink generation','Extend video'):
+    st.caption('Connect your ArgoLink key in the sidebar (top-left menu) before generating.')
 if s.get('storage_notice'): st.success(s.pop('storage_notice'))
 if section=='Media library':
+    st.caption(f'{len(vids)} videos · {len(imgs)} images · {len(s.refs)} selected references')
     st.subheader('Import media')
     uploaded=st.file_uploader('Select videos or images',type=[x[1:] for x in sorted(e.VIDEO|e.IMAGE)],accept_multiple_files=True)
     if st.button('Import to project',disabled=not uploaded):
@@ -100,38 +141,102 @@ if section=='Media library':
             st.download_button('Download selected asset',data=p.read_bytes(),file_name=p.name,mime='video/mp4' if p.suffix.lower()=='.mp4' else 'application/octet-stream')
         st.caption('Files are stored on the hosting disk. Download copies to your device and keep backups.')
 if section=='AI operator':
-    st.subheader('Give the AI a production task')
-    st.write('Example: “Find a clear frame where Nicole is looking at Dexy and use it as my next reference.”')
-    chosen=st.multiselect('Assets to inspect (first item is the editing target; selection order is join order)',all_assets,max_selections=4,format_func=lambda p:p.name,key='analysis_assets')
-    n=st.select_slider('Sample frames per video',options=[4,8,12,16,24],value=12)
-    audio=st.checkbox('Transcribe dialogue as well (additional paid OpenAI call)')
-    command=st.text_area('Your instruction',placeholder='Compare these scenes for continuity, or extract a suitable still frame.',height=100)
-    st.caption('Analysis sends sampled images and, if enabled, audio to OpenAI. Short actions can occur between samples. AI proposes edits; you approve them.')
-    if st.button('Analyze / prepare action',type='primary',disabled=not(chosen and command.strip() and ai)):
-        s.plan=None;s.analysis='';s.usage={};s.plan_assets=[]
+    st.caption('Your production assistant · Chat, inspect media and approve practical actions.')
+    if not ai: st.info('Open Studio settings (top left) and enter your OpenAI API key to enable chat.')
+    try: history=e.read_chat(project_dir)
+    except Exception as ex: error(ex); history=[]
+    with st.expander('＋ Attach video or image',expanded=not all_assets):
+        uploads=st.file_uploader('Upload media to this project',type=[x[1:] for x in sorted(e.VIDEO|e.IMAGE)],accept_multiple_files=True,key='chat_upload_'+project)
+        st.caption('Up to 3 files per import, 50 MiB each. Larger files can be imported in Library.')
+        if st.button('Import and attach',disabled=not uploads,key='chat_import'):
+            try:
+                if len(uploads)>3 or any(f.size>50*1024*1024 for f in uploads):raise ValueError('Choose up to 3 files, each at most 50 MiB.')
+                new=[]
+                for f in uploads:
+                    dest=e.unique(folder,Path(f.name).stem,Path(f.name).suffix.lower()); f.seek(0)
+                    with dest.open('wb') as out: shutil.copyfileobj(f,out)
+                    new.append(dest.name)
+                s['chat_attach_next']=new;st.rerun()
+            except Exception as ex:error(ex)
+        key='chat_assets_'+project
+        options=[p.name for p in all_assets if not p.is_symlink()]
+        if 'chat_attach_next' in s: s[key]=s.pop('chat_attach_next')
+        if key in s: s[key]=[x for x in s[key] if x in options]
+        chosen_names=st.multiselect('Attached media (first file is the editing target; selection order is join order)',options,max_selections=3,key=key)
+        n=st.select_slider('Frames sampled per video',options=[4,8,12],value=4,key='chat_samples')
+        audio=st.checkbox('Include dialogue transcription (extra API charge)',key='chat_audio')
+        st.caption('Only attached images, sampled frames, optional audio and recent chat text are sent to OpenAI. Sampling can miss actions. Attach again if you want the AI to inspect previous footage.')
+    if chosen_names: st.caption('Attached: '+', '.join(chosen_names))
+    if not history:
+        with st.chat_message('assistant'):
+            st.write('What would you like to do with your footage? Ask me to find a clear frame, compare two scenes, extract a voice sample, or prepare a trim.')
+    for item in history:
+        with st.chat_message(item['role']):
+            st.text(item['text'])
+            if item.get('attachments'):st.caption('Media: '+', '.join(item['attachments']))
+    if s.get('chat_last_usage'):
+        u=s.chat_last_usage;st.caption(f"Latest AI call: {u.get('input_tokens','?')} input / {u.get('output_tokens','?')} output tokens.")
+    pending=s.get('chat_pending')
+    if pending and pending.get('project')==project:
+        plan=pending['plan']; names=pending['names']
+        with st.container(border=True):
+            st.markdown('**Action awaiting your approval**')
+            st.json({k:v for k,v in plan.items() if k in ('action','time','start','end','count','ratio','name','clean')})
+            st.caption('Target: '+', '.join(names))
+            st.caption('Creates new files; existing media is not overwritten. Local processing does not use ArgoLink credits.')
+            c1,c2=st.columns(2)
+            if c1.button('Approve & run',type='primary',key='chat_approve'):
+                s.chat_pending=None
+                try:
+                    with st.spinner('Processing your footage…'):
+                        out=e.chat_execute(plan,names,folder,voice_dir)
+                    s.chat_outputs=[str(p) for p in out]
+                    if plan['action']=='set_reference':add_refs(out)
+                    history.append({'role':'assistant','text':'Action completed. Saved: '+', '.join(p.name for p in out)+(' — selected as generation reference.' if plan['action']=='set_reference' else '')})
+                    e.save_chat(project_dir,history);st.rerun()
+                except Exception as ex:error(ex)
+            if c2.button('Cancel action',key='chat_cancel'):
+                s.chat_pending=None;history.append({'role':'assistant','text':'Proposed action cancelled. No edit was performed.'});e.save_chat(project_dir,history);st.rerun()
+    if s.get('chat_outputs'):
+        with st.expander('Latest action results',expanded=True):
+            for path in s.chat_outputs:
+                p=Path(path)
+                if not p.is_file() or p.is_symlink():continue
+                st.caption(p.name)
+                if p.suffix.lower()=='.wav':st.audio(str(p),format='audio/wav')
+                else:show(p)
+            st.caption('Saved in Library or Voices; download originals there.')
+    if history:
+        last_user=next((x['text'] for x in reversed(history) if x['role']=='user'),None)
+        if last_user and st.button('Use my last message as Create prompt',key='chat_to_create'):
+            s['chat_send_prompt']=last_user;st.rerun()
+        with st.expander('Chat history settings'):
+            st.caption('The latest 40 messages are saved with this project on the hosting disk. The latest 16 text messages are used for conversational context. Do not enter passwords or API keys in chat. Clearing does not delete media.')
+            if st.checkbox('Clear this project’s saved chat',key='chat_clear_confirm_'+project):
+                if st.button('Clear chat permanently',key='chat_clear'):
+                    e.save_chat(project_dir,[]);s.chat_pending=None;s.chat_outputs=[];s.chat_last_usage={};st.rerun()
+    command=st.chat_input('Message your AI assistant…',key='chat_message_'+project,max_chars=6000,disabled=not ai)
+    if command and command.strip():
+        s.chat_pending=None;s.chat_last_usage={};s.chat_outputs=[]
+        user_item={'role':'user','text':command.strip(),'attachments':chosen_names}
+        with st.chat_message('user'):st.text(command.strip())
         try:
-            with st.spinner('Reading media and asking the AI…'):
-                if audio:
-                    for p in chosen:
-                        if p.suffix.lower() in e.VIDEO and str(p) not in s.transcripts:s.transcripts[str(p)]=e.transcript(ai,p)
-                plan,usage=e.analyze(ai,model,command,chosen,n,s.transcripts if audio else None)
-            s.plan=plan;s.plan_assets=[str(p) for p in chosen];s.analysis=str(plan.get('message',''));s.usage=usage
-            s.messages.append({'command':command,'message':s.analysis})
-            with (project_dir/'analysis_log.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(s.messages[-1],ensure_ascii=False)+'\n')
+            with st.chat_message('assistant'):
+                with st.spinner('Reading your request…'):
+                    chosen=e.chat_targets(folder,chosen_names)
+                    if audio:
+                        for p in chosen:
+                            if p.suffix.lower() in e.VIDEO and str(p) not in s.transcripts:s.transcripts[str(p)]=e.transcript(ai,p)
+                    plan,usage=e.analyze(ai,model,command,chosen,n,s.transcripts if audio else None,history=history)
+                reply=str(plan.get('message') or 'No response received.')[:12000]
+                st.text(reply)
+            e.save_chat(project_dir,history+[user_item,{'role':'assistant','text':reply}]);s.chat_last_usage=usage
+            if chosen_names and plan.get('action') in e.CHAT_ACTIONS:
+                s.chat_pending={'project':project,'plan':plan,'names':chosen_names}
+            st.rerun()
         except Exception as ex:error(ex)
-    if s.analysis:st.write(s.analysis)
-    if s.usage:st.caption(f"API usage (latest analysis): {s.usage.get('input_tokens','?')} input / {s.usage.get('output_tokens','?')} output tokens; actual billing is in OpenAI dashboard.")
-    if s.plan and s.plan.get('action') in {'extract_frame','extract_many','trim','crop','join','set_reference'}:
-        st.subheader('Proposed local action')
-        st.json({k:v for k,v in s.plan.items() if k!='message'})
-        st.caption('Targets: '+', '.join(Path(x).name for x in s.plan_assets))
-        if st.button('Approve and execute action',type='primary'):
-            run_action(s.plan,s.plan_assets);s.plan=None
-    if s.transcripts:
-        with st.expander('Dialogue transcripts'):
-            for p,t in s.transcripts.items():st.markdown('**'+Path(p).name+'**');st.write(t)
 if section=='Frame & edit tools':
-    st.subheader('Server-side editing — no API required')
+    st.caption('Local editing · no AI API required')
     if not vids:st.info('Import a video to begin.')
     else:
         clip=st.selectbox('Video to edit',vids,format_func=lambda p:p.name,key='edit_clip')
@@ -165,7 +270,6 @@ if section=='Frame & edit tools':
                 st.image(str(p),width=240)
                 if st.button('Use '+p.name+' as reference',key='ref_'+p.name):add_refs([p]);st.success('Reference added.')
 if section=='Character voices':
-    st.subheader('Character voice library')
     st.caption('Extract a clean, single-speaker dialogue excerpt for future scenes. No AI API charge for extraction; your hosting resources are used.')
     st.info('Choose a section containing only the intended speaker. Noise reduction can reduce steady noise but cannot reliably remove music or other voices. Use voices you own or have permission to reuse.')
     if vids:
@@ -200,13 +304,26 @@ if section=='Character voices':
         st.caption('To reuse, select this saved sample in ArgoLink generation. Samples are stored in '+str(voice_dir))
     else:st.caption('No saved voices yet.')
 if section=='ArgoLink generation':
-    st.subheader('Generate from your own prompt')
-    st.caption('Your prompt is sent unchanged. The assistant does not write or modify it.')
-    gm=st.selectbox('ArgoLink video model',list(e.MODELS))
-    a,b,c=st.columns(3)
-    sec=a.selectbox('Duration (seconds)',list(range(4,31 if gm=='seedance-2.5' else 16)),index=1)
-    res=b.selectbox('Resolution',list(e.MODELS[gm]))
-    ratio=c.selectbox('Aspect ratio',['16:9','9:16','1:1'])
+    prompt=st.text_area('Scene prompt',height=150,placeholder='Paste your finished cinematic prompt here…',key='create_prompt')
+    with st.container(key='create_controls'):
+        gm=st.selectbox('Model',list(e.MODELS),format_func=lambda x:{'seedance-2.0-fast':'Seedance 2.0 Fast','seedance-2.0':'Seedance 2.0','seedance-2.5':'Seedance 2.5'}[x])
+        a,b,c=st.columns(3)
+        sec=a.selectbox('Duration (s)',list(range(4,31 if gm=='seedance-2.5' else 16)),index=1)
+        res=b.selectbox('Quality',list(e.MODELS[gm]))
+        ratio=c.selectbox('Format',['16:9','9:16','1:1'])
+    with st.expander('＋ Upload character or scene images'):
+        quick=st.file_uploader('Reference images',type=[x[1:] for x in sorted(e.IMAGE)],accept_multiple_files=True,key='quick_refs')
+        if st.button('Save and attach images',disabled=not quick,key='quick_import'):
+            try:
+                saved=[]
+                for f in quick:
+                    if f.size>100*1024*1024: raise ValueError('Each file must be 100 MiB or smaller.')
+                    dest=e.unique(folder,Path(f.name).stem,Path(f.name).suffix.lower())
+                    f.seek(0)
+                    with dest.open('wb') as out:shutil.copyfileobj(f,out)
+                    saved.append(dest)
+                add_refs(saved);st.rerun()
+            except Exception as ex:error(ex)
     mode=st.radio('Reference mode',['reference','first'],format_func=lambda x:'Character / scene references' if x=='reference' else 'Start from exact supplied first frame',horizontal=True)
     if mode=='first':st.caption('First-frame mode follows the reference image aspect ratio, overriding the ratio setting.')
     if st.button('Clear carried references'):s.refs=[];st.rerun()
@@ -225,14 +342,13 @@ if section=='ArgoLink generation':
         st.caption('Example: Let the character in @Image 1 speak using the voice in @Audio 1. Voice matching is approximate, not guaranteed.')
         try:e.validate_voice_refs(gm,audio_refs,refs,mode)
         except Exception as ex:voice_valid=False;error(ex)
-    prompt=st.text_area('Paste your finished scene prompt',height=170)
     rate=e.MODELS[gm][res]
     st.caption(f'Indicative generation cost: ${rate*sec:.3f} USD at published rate; actual charge may vary.' if rate else 'Check the live model price before submitting.')
     approve=st.checkbox('I approve one paid ArgoLink generation and the upload of selected image and voice references I have permission to use.')
     journal=project_dir/'jobs.jsonl'
     def log(row):
         with journal.open('a',encoding='utf-8') as f:f.write(json.dumps(row,ensure_ascii=False)+'\n')
-    if st.button('Submit one generation',type='primary',disabled=not(argo and approve and prompt.strip() and voice_valid)):
+    if st.button('Generate video',type='primary',use_container_width=True,disabled=not(argo and approve and prompt.strip() and voice_valid)):
         try:
             with st.spinner('Uploading references and submitting one job…'):
                 job=e.submit(argo,gm,prompt,sec,res,ratio,refs,mode,audio_refs)
@@ -264,8 +380,7 @@ if section=='ArgoLink generation':
     st.caption('Task IDs are stored on the hosting disk so you can resume after restarting. Do not resubmit a pending generation.')
 
 if section=='Extend video':
-    st.subheader('Extend Video • Seedance 2.5')
-    st.write('Native video-to-video continuation, not a last-frame restart. Extend either end of a clip, then review and join the new footage locally.')
+    st.caption('Seedance 2.5 · native video continuation')
     st.caption('ArgoLink returns only new footage. Continuity of movement, sound and appearance is AI-generated and not guaranteed. No extra OpenAI key is required.')
     ext_journal=project_dir/'extensions.jsonl'
     def ext_log(row):
@@ -295,7 +410,7 @@ if section=='Extend video':
                 st.metric('Estimated extension charge (USD)',f'${estimate:.2f}')
                 st.caption(f'Estimated {billed} billed seconds including input and provider minimum; actual charge may vary. [Current rates](https://argolink.io/en/models/seedance-2.5).')
                 confirmed=st.checkbox('Approve one paid extension and upload the selected video context and references I have permission to use.',key='ext_confirm')
-                if st.button('Generate extension',type='primary',disabled=not(confirmed and argo and ext_prompt.strip()),key='ext_go'):
+                if st.button('Generate extension',type='primary',use_container_width=True,disabled=not(confirmed and argo and ext_prompt.strip()),key='ext_go'):
                     try:
                         with st.spinner('Uploading video context and submitting extension…'):
                             job=e.submit_extension(argo,src,ext_prompt,seconds,res,direction,context,ext_imgs,ext_audio,use_audio)
@@ -347,7 +462,7 @@ if section=='Extend video':
             except Exception as ex:error(ex)
 
 if section=='Storage & deletion':
-    st.subheader('Manage storage')
+    st.caption(f'{used/10**9:.2f} GB in all projects · {disk.free/10**9:.2f} GB filesystem free')
     st.warning('Download and verify backups before deleting. Deletion is permanent in the studio; it does not cancel paid ArgoLink jobs or delete provider copies. Close other studio tabs and finish active edits first.')
     choices=assets()+sorted(p for p in voice_dir.glob('*.wav') if p.is_file() and not p.is_symlink())
     choices=[p for p in choices if not p.is_symlink()]
