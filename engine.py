@@ -481,3 +481,16 @@ def local_chat(command, assets):
         if length<=0:return reply('Choose a positive number of seconds to remove.')
     if not 0<=a<b<=d:return reply(f'Choose a valid range inside this {d:.2f}s clip.')
     return reply(f'Ready to save a new clip from {a:.2f} to {b:.2f}s. Your full original remains unchanged.','trim',start=a,end=b)
+
+
+def media_category(path):
+    """Classify existing media without relocating or altering any files."""
+    p=Path(path); n=p.stem.lower(); suffix=p.suffix.lower()
+    if suffix=='.wav':return 'Voice samples'
+    if suffix in IMAGE:return 'Images & stills'
+    if suffix in VIDEO:
+        if re.search(r'_(?:trim|crop|join|extended)_[a-f0-9]{8}$',n) or n.startswith('joined_original_quality_'):return 'Edited clips'
+        if n.startswith('extension_'):return 'Extensions'
+        if n.startswith('generated_'):return 'Generated videos'
+        return 'Imported / other videos'
+    return 'Other'
