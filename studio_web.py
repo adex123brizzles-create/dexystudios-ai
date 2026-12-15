@@ -11,6 +11,35 @@ LOCK=threading.RLock()
 KEYS={'argo':os.environ.get('ARGOLINK_API_KEY',''),'ai':os.environ.get('OPENAI_API_KEY','')}
 PENDING={}
 MAX_UPLOAD=100*1024*1024
+MAX_CHAT_CHARS=60000
+MAX_PRODUCTION_CHARS=12000
+
+def validate_chat_message(b):
+    text=b.get('text','');names=b.get('files',[])
+    if not isinstance(text,str) or not text.strip():raise ValueError('Enter a message or attach reference media.')
+    command=text.strip()
+    if len(command)>MAX_CHAT_CHARS:raise ValueError(f'Your message is {len(command):,} characters. Director accepts up to {MAX_CHAT_CHARS:,} characters per message. Your draft is retained.')
+    if not isinstance(names,list) or len(names)>9:raise ValueError('Attach up to nine reference files. Remove extra attachments and retry.')
+    if b.get('production_mode') is not None and len(command)>MAX_PRODUCTION_CHARS:raise ValueError('Individual media prompts are limited to 12,000 characters. Paste the full script in Director mode first, then select one scene for production.')
+    return command,names
+
+def script_message(text):
+    # Multi-scene scripts are context, not wallet questions or local editing commands.
+    return len(text)>4000 or len(re.findall(r'^\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:scene|clip|shot)\s*#?\s*\d+\b',text,re.I|re.M))>=2
+
+def director_history(h,command,deep):
+    # Keep one full recent script plus a bounded tail of normal conversation.
+    recent=h[-10:];latest=next((x for x in reversed(h) if x.get('role')=='user' and script_message(x.get('text',''))),None)
+    result=[]
+    if latest is not None and not any(x is latest for x in recent) and not script_message(command):
+        result.append({'role':'user','text':latest['text'][:MAX_CHAT_CHARS]})
+    for x in recent:
+        msg={k:x[k] for k in ('role','text','attachments','outputs') if k in x}
+        if 'text' in msg:
+            limit=MAX_CHAT_CHARS if x is latest and not script_message(command) else (2500 if deep else 1500)
+            if len(msg['text'])>limit:msg['text']=msg['text'][:limit]+'\n[Earlier message shortened for context.]'
+        result.append(msg)
+    return result
 
 
 WALLET_LOCK=threading.Lock()
@@ -554,15 +583,11 @@ def director_plan(p,command,chosen,h,emit=None,previous=None):
     catalog=files(p)[:150];known={f['name'] for f in catalog};names=[x.name for x in chosen];known.update(names)
     last=[{k:x[k] for k in ('task_id','model','seconds','duration','resolution','ratio','status','saved','extension','source','kind','prompt') if k in x} for x in list(records(p).values())[-3:]]
     deep=bool(previous) or needs_production_model(command,chosen)
-    context={'video_models':{m:{'rates':rates,'duration':e.DURATIONS[m]} for m,rates in e.MODELS.items()},'image_models':e.IMAGE_RATES,'request':command,'attached':names,'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p),'recent_jobs':last,'recent_conversation':[{k:x[k] for k in ('role','text','attachments','outputs') if k in x} for x in h[-10:]]}
-    for message in context['recent_conversation']:
-        if 'text' in message:message['text']=message['text'][:2500]
+    context={'video_models':{m:{'rates':rates,'duration':e.DURATIONS[m]} for m,rates in e.MODELS.items()},'image_models':e.IMAGE_RATES,'request':command,'attached':names,'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p),'recent_jobs':last,'recent_conversation':director_history(h,command,deep)}
     if not deep:
         # Ordinary chat needs recent story context, not a full inventory and verbose job records.
         context['library']=context['library'][:30]
         context['recent_jobs']=[dict(job,prompt=str(job.get('prompt',''))[:1500]) for job in last]
-        for message in context['recent_conversation']:
-            if 'text' in message:message['text']=message['text'][:1500]
     if previous is not None:context['previous_proposal']=previous
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     # Inspect attached images and sampled frames; if a continuation explicitly refers to the previous clip, inspect that too.
@@ -579,9 +604,9 @@ def director_plan(p,command,chosen,h,emit=None,previous=None):
                 for t,img in e.samples(path,3,td):
                     content.extend([{'type':'text','text':f'Video {path.name}, sampled frame at {t:.2f}s (no audio)'},{'type':'image_url','image_url':{'url':e.image_data(img)}}])
         # One request per turn; do not make a second paid request just to classify intent.
-        request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat respond briefly and return only message and action=chat. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields.'},{'role':'user','content':content}],'max_completion_tokens':2400 if deep else 1600}
+        request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields.'},{'role':'user','content':content}],'max_completion_tokens':4000 if script_message(command) else (2400 if deep else 1600)}
         if deep:request['reasoning_effort']='low'
-        raw=director_request(request,KEYS['argo'],90 if deep else 45,emit)
+        raw=director_request(request,KEYS['argo'],90 if deep or script_message(command) else 45,emit)
     raw=re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip());plan=json.loads(raw)
     if not isinstance(plan,dict):raise ValueError('Director did not return a valid plan.')
     return plan
@@ -656,7 +681,10 @@ def clean_director(p,plan,chosen,command,auto_voice=True):
                         try:target(p,name)
                         except ValueError:continue
                         if name not in refs:refs.append(name)
-    result={'action':action,'message':str(plan.get('message','Ready.'))[:3000],'references':refs,'prompt':str(plan.get('prompt') or command).strip()[:12000]}
+    prompt=str(plan.get('prompt') or command).strip()
+    if action in ('video','extend','image') and len(prompt)>MAX_PRODUCTION_CHARS:
+        return {'action':'chat','message':'Your full script is available in this conversation. The individual production prompt is too long. Tell me which scene or clip to prepare first (maximum 12,000 characters per video prompt). No media generation started.','references':[],'prompt':''}
+    result={'action':action,'message':str(plan.get('message','Ready.'))[:12000 if action=='chat' else 3000],'references':refs,'prompt':prompt[:MAX_PRODUCTION_CHARS]}
     if action=='chat':return result
     if action=='remember':
         result['alias']=str(plan.get('alias','')).strip()[:80]
@@ -877,7 +905,8 @@ class Handler(BaseHTTPRequestHandler):
         data=json.dumps(obj,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(data)
     def jsonbody(self):
         n=int(self.headers.get('Content-Length','0'))
-        if n<1 or n>256*1024 or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Invalid request body.')
+        limit=512*1024 if urlsplit(self.path).path=='/studio-api/chat' else 256*1024
+        if n<1 or n>limit or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Invalid request body or request too large.')
         x=json.loads(self.rfile.read(n));
         if not isinstance(x,dict):raise ValueError('Invalid request.')
         return x
@@ -1010,10 +1039,10 @@ class Handler(BaseHTTPRequestHandler):
                     append(p,item)
                     return self.reply({'ok':True})
                 if u.path=='/studio-api/chat':
-                    command=str(b.get('text','')).strip();mode=b.get('mode','local');names=b.get('files',[])
-                    if not command or len(command)>12000 or not isinstance(names,list) or len(names)>9:raise ValueError('Enter a message and up to nine attachments.')
+                    command,names=validate_chat_message(b);mode=b.get('mode','local')
+                    screenplay=script_message(command)
                     chosen=[target(p,n) for n in names]
-                    if mode=='director' and b.get('production_mode') is None and b.get('attachments_only') is not True:
+                    if mode=='director' and not screenplay and b.get('production_mode') is None and b.get('creative_workflow') is None and b.get('attachments_only') is not True:
                         h=e.read_chat(p)
                         calculation=production_calculator(command,h,chosen)
                         if calculation is not None:
@@ -1052,7 +1081,7 @@ class Handler(BaseHTTPRequestHandler):
                         if join_range:
                             item=clip_join_proposal(p,*join_range)
                             e.save_chat(p,h+[new,item]);return self.reply({'ok':True})
-                        match=voice_request(command) if not fixed else None
+                        match=voice_request(command) if not fixed and not screenplay else None
                         if match:
                             alias=re.sub(r"['’]s$","",match[1].strip(),flags=re.I)
                             source=voice_source(p,chosen)
