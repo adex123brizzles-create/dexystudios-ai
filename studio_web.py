@@ -31,6 +31,14 @@ def files(p):
             result.append({'name':f.name,'kind':e.media_category(f),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(p.name)+'&file='+quote(f.name)})
     return sorted(result,key=lambda x:x['date'],reverse=True)
 
+def spaces_info(names):
+    out=[]
+    for name in names:
+        p=project(name);media=files(p);covers=[x for x in media if Path(x['name']).suffix.lower() in e.IMAGE|e.VIDEO]
+        updated=max([p.stat().st_mtime]+[x['date'] for x in media])
+        out.append({'name':name,'cover':covers[0]['name'] if covers else None,'updated':updated})
+    return sorted(out,key=lambda x:x['updated'],reverse=True)
+
 def target(p,name):
     if not isinstance(name,str) or Path(name).name!=name or Path(name).suffix.lower() not in e.VIDEO|e.IMAGE|{'.wav'}:raise ValueError('Invalid file.')
     q=p/('Voices' if name.lower().endswith('.wav') else 'Media')/name
@@ -58,7 +66,7 @@ def error_text(ex):
     return re.sub(r'https?://\S+','[URL redacted]',msg)[:900]
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/3.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/3.2';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def reply(self,obj,status=200):
         data=json.dumps(obj,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(data)
@@ -78,10 +86,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path=='/_stcore/health':return self.reply({'ok':True})
             if u.path=='/':
-                b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b);return
+                b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/state':
                 projects=sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink()) or ['My Movie']
-                p=project(q.get('project',projects[0]));projects=sorted(set(projects+[p.name]));return self.reply({'project':p.name,'projects':projects,'history':[dict(x,approval=None) if x.get('approval') not in PENDING else x for x in e.read_chat(p)],'files':files(p),'jobs':records(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'extensionRates':e.EXT_RATES})
+                p=project(q.get('project',projects[0]));projects=sorted(set(projects+[p.name]));return self.reply({'project':p.name,'projects':projects,'spaces':spaces_info(projects),'history':[dict(x,approval=None) if x.get('approval') not in PENDING else x for x in e.read_chat(p)],'files':files(p),'jobs':records(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'extensionRates':e.EXT_RATES})
             if u.path=='/studio-api/media':return self.media(target(project(q['project']),q['file']),q.get('download')=='1')
             if u.path=='/studio-api/status':
                 p=project(q['project']);tid=q['task'];record=records(p).get(tid)
