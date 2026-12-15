@@ -215,12 +215,15 @@ def argo_upload(path,key,model):
     if not 200<=r.status_code<300: raise RuntimeError(f'Reference upload failed: HTTP {r.status_code}')
     return {'url':media}
 
-def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=()):
+def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs=()):
     if model not in MODELS or res not in MODELS[model] or ratio not in {'16:9','9:16','1:1'}: raise ValueError('Invalid model settings.')
     if not 4<=int(seconds)<=(30 if model=='seedance-2.5' else 15) or not prompt.strip(): raise ValueError('Invalid duration or empty prompt.')
     if mode=='first' and len(refs)!=1: raise ValueError('First-frame mode requires exactly one image.')
     if len(refs)>9: raise ValueError('This app limits references to nine per generation.')
     validate_voice_refs(model,audio_refs,refs,mode)
+    if video_refs:
+        if model!='seedance-2.5' or mode!='reference':raise ValueError('Video references require Seedance 2.5 reference mode.')
+        video_reference_estimate(video_refs,seconds,res)
     body={'model':model,'prompt':prompt,'duration':int(seconds),'resolution':res,'aspect_ratio':ratio}
     if refs:
         uploaded=[argo_upload(p,key,model) for p in refs]
@@ -228,6 +231,7 @@ def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=()):
             body['start_image']=uploaded[0]; body['aspect_ratio']='adaptive'
         else: body['reference_images']=uploaded
     if audio_refs: body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
+    if video_refs:body['reference_videos']=[argo_video_upload(p,key) for p in video_refs]
     return api(ARGO,'/videos/generations',key,body)['request_id']
 
 def job_path(job):
@@ -306,6 +310,19 @@ def extension_estimate(input_seconds, output_seconds, resolution):
         raise ValueError('Extension requires 2–30 seconds of source and 4–30 seconds of new footage.')
     billed=max(math.ceil(output_seconds*5/3),output_seconds+math.floor(input_seconds))
     return billed,billed*EXT_RATES[resolution]
+
+def video_reference_estimate(paths,seconds,res):
+    if not paths or len(paths)>9 or not 4<=seconds<=30 or res not in EXT_RATES:raise ValueError('Invalid video reference settings.')
+    durations=[]
+    for path in paths:
+        path=Path(path)
+        if path.suffix.lower() not in {'.mp4','.mov'} or not 0<path.stat().st_size<=100*1024*1024:raise ValueError('Use MP4 or MOV video references up to 100 MiB.')
+        d=info(path)['duration']
+        if not 2<=d<=30:raise ValueError('Each video reference must be 2–30 seconds.')
+        durations.append(d)
+    if sum(durations)>30:raise ValueError('This studio limits combined reference video duration to 30 seconds.')
+    # Round up for an estimate rather than understate the likely provider charge.
+    return max(math.ceil(seconds*5/3),seconds+math.ceil(sum(durations)))*EXT_RATES[res]
 
 def argo_video_upload(path,key):
     path=Path(path); size=path.stat().st_size
@@ -398,12 +415,12 @@ def read_chat(project):
     if not p.exists(): return []
     data=json.loads(p.read_text(encoding='utf-8'))
     if not isinstance(data,list): raise ValueError('Invalid saved chat.')
-    return [x for x in data if isinstance(x,dict) and x.get('role') in ('user','assistant') and isinstance(x.get('text'),str)][-40:]
+    return [x for x in data if isinstance(x,dict) and x.get('role') in ('user','assistant') and isinstance(x.get('text'),str)]
 
 def save_chat(project, history):
     p=Path(project)/'studio_chat.json'; tmp=p.with_name('studio_chat_'+uuid.uuid4().hex+'.tmp')
     try:
-        tmp.write_text(json.dumps(history[-40:],ensure_ascii=False),encoding='utf-8')
+        tmp.write_text(json.dumps(history,ensure_ascii=False),encoding='utf-8')
         tmp.replace(p)
     finally: tmp.unlink(missing_ok=True)
 
