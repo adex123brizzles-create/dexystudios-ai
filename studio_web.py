@@ -29,14 +29,14 @@ def script_message(text):
 
 def director_history(h,command,deep):
     # Keep one full recent script plus a bounded tail of normal conversation.
-    recent=h[-10:];latest=next((x for x in reversed(h) if x.get('role')=='user' and script_message(x.get('text',''))),None)
+    recent=h[-14:] if deep else h[-10:];latest=next((x for x in reversed(h) if x.get('role')=='user' and script_message(x.get('text',''))),None)
     result=[]
     if latest is not None and not any(x is latest for x in recent) and not script_message(command):
         result.append({'role':'user','text':latest['text'][:MAX_CHAT_CHARS]})
     for x in recent:
         msg={k:x[k] for k in ('role','text','attachments','outputs') if k in x}
         if 'text' in msg:
-            limit=MAX_CHAT_CHARS if x is latest and not script_message(command) else (2500 if deep else 1500)
+            limit=MAX_CHAT_CHARS if x is latest and not script_message(command) else (4000 if deep else 1500)
             if len(msg['text'])>limit:msg['text']=msg['text'][:limit]+'\n[Earlier message shortened for context.]'
         result.append(msg)
     return result
@@ -515,6 +515,10 @@ def completed_response(data):
     raw=''.join(c.get('text','') for x in data.get('output',[]) if x.get('type')=='message' for c in x.get('content',[]) if c.get('type')=='output_text')
     return raw or data.get('output_text','')
 
+def director_stage(emit,step,label,detail='',assets=None):
+    callback=getattr(emit,'stage',None)
+    if callback:callback(step,label,detail,assets or [])
+
 def director_request(request,key,timeout,emit=None):
     # Retry only HTTP 404 before accepting a reply. Never retry a timeout, a partial stream,
     # a billing error, or a request that may already have completed. Only text planning is here.
@@ -530,6 +534,7 @@ def director_request(request,key,timeout,emit=None):
                 body.pop('reasoning_effort',None);body['enable_thinking']=False
             # ArgoLink documents low reasoning effort for Gemini Chat Completions.
             if model.startswith('gemini-') and path=='/responses':body.pop('reasoning',None)
+            director_stage(emit,'model','Preparing Director response',model+' · text-model request')
             with e.requests.post(e.ARGO+path,headers={'Authorization':'Bearer '+key.strip()},json=body,stream=bool(emit),timeout=(10,timeout),allow_redirects=False) as r:
                 if r.status_code==404:
                     attempts.append(model+' '+path+' (404)');print(f'Director timing model={model} route={path} status=404 elapsed={time.monotonic()-started:.2f}s',flush=True);continue
@@ -579,10 +584,11 @@ def director_request(request,key,timeout,emit=None):
                 return raw
     raise RuntimeError('ArgoLink text models returned HTTP 404: '+ '; '.join(attempts)+'. Check text-model access in ArgoLink. Video generation is separate. No media generation was started.')
 
-def director_plan(p,command,chosen,h,emit=None,previous=None):
+def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
+    director_stage(emit,'context','Reviewing project context','Reading saved script, character memory and recent jobs')
     catalog=files(p)[:150];known={f['name'] for f in catalog};names=[x.name for x in chosen];known.update(names)
-    last=[{k:x[k] for k in ('task_id','model','seconds','duration','resolution','ratio','status','saved','extension','source','kind','prompt') if k in x} for x in list(records(p).values())[-3:]]
-    deep=bool(previous) or needs_production_model(command,chosen)
+    last=[{k:x[k] for k in ('task_id','clip_number','model','seconds','duration','resolution','ratio','status','saved','extension','source','kind','prompt') if k in x} for x in list(clip_jobs(p).values())[-3:]]
+    deep=bool(previous) or script_message(command) or needs_production_model(command,chosen) or bool(re.search(r'\b(?:script|screenplay|storyline|plot|dialogue|character|continuity|blocking|cinematic|storyboard|rewrite|revise|scene|clip|shot|framing|camera|sound design|next take)\b',command,re.I)) or (len(command)>240 and any(script_message(x.get('text','')) for x in h[-6:] if x.get('role')=='user'))
     context={'video_models':{m:{'rates':rates,'duration':e.DURATIONS[m]} for m,rates in e.MODELS.items()},'image_models':e.IMAGE_RATES,'request':command,'attached':names,'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p),'recent_jobs':last,'recent_conversation':director_history(h,command,deep)}
     if not deep:
         # Ordinary chat needs recent story context, not a full inventory and verbose job records.
@@ -592,23 +598,34 @@ def director_plan(p,command,chosen,h,emit=None,previous=None):
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     # Inspect attached images and sampled frames; if a continuation explicitly refers to the previous clip, inspect that too.
     inspect=list(chosen)
-    if not any(x.suffix.lower() in e.VIDEO for x in inspect) and re.search(r'\b(?:previous|last|latest)\s+(?:scene|clip|video|shot)|\bextend\b|\bcontinue\s+(?:the\s+)?(?:scene|video|clip|shot)\b',command,re.I):
-        prev=next((x for x in catalog if Path(x['name']).suffix.lower() in e.VIDEO),None)
-        if prev:inspect.append(target(p,prev['name']))
+    if not any(x.suffix.lower() in e.VIDEO for x in inspect) and not script_message(command) and re.search(r'\b(?:previous|last|latest|next)\s+(?:scene|clip|video|shot)|\bextend\b|\bcontinue\s+(?:the\s+)?(?:scene|video|clip|shot)\b',command,re.I):
+        source_name=None
+        for job in reversed(last):
+            candidate=job.get('extension') or job.get('saved')
+            if candidate in known and Path(candidate).suffix.lower() in e.VIDEO:
+                source_name=candidate;break
+        if source_name is None:
+            prev=next((x for x in catalog if Path(x['name']).suffix.lower() in e.VIDEO),None)
+            source_name=prev['name'] if prev else None
+        if source_name:inspect.append(target(p,source_name))
     import tempfile
+    visual=[x for x in inspect if x.suffix.lower() in e.IMAGE|e.VIDEO][:4]
+    if visual:director_stage(emit,'assets','Preparing visual references','Reading images and sampling video frames; audio is not analysed here',[x.name for x in visual])
     with tempfile.TemporaryDirectory() as td:
-        for path in inspect[:4]:
+        for path in visual:
             if path.suffix.lower() in e.IMAGE:
                 content.extend([{'type':'text','text':'Image: '+path.name},{'type':'image_url','image_url':{'url':e.image_data(path)}}])
             elif path.suffix.lower() in e.VIDEO:
                 for t,img in e.samples(path,3,td):
                     content.extend([{'type':'text','text':f'Video {path.name}, sampled frame at {t:.2f}s (no audio)'},{'type':'image_url','image_url':{'url':e.image_data(img)}}])
+        if visual:director_stage(emit,'assets_ready','Visual references prepared','Selected images and sampled frames are ready for the model',[x.name for x in visual])
         # One request per turn; do not make a second paid request just to classify intent.
-        request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields.'},{'role':'user','content':content}],'max_completion_tokens':4000 if script_message(command) else (2400 if deep else 1600)}
+        request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. Avoid repeated questions and generic praise.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
         if deep:request['reasoning_effort']='low'
         raw=director_request(request,KEYS['argo'],90 if deep or script_message(command) else 45,emit)
     raw=re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip());plan=json.loads(raw)
     if not isinstance(plan,dict):raise ValueError('Director did not return a valid plan.')
+    if reply_only:plan={'action':'chat','message':str(plan.get('message','')),'references':[]}
     return plan
 
 CREATIVE_WORKFLOWS = {
@@ -628,6 +645,7 @@ CREATIVE_WORKFLOWS = {
 
 def creative_plan(p, command, chosen, options, emit=None):
     if not isinstance(options,dict) or options.get('type') not in CREATIVE_WORKFLOWS:raise ValueError('Choose a creative workflow.')
+    director_stage(emit,'context','Reviewing creative brief','Reading workflow settings and project references')
     key=options['type']; title,rules=CREATIVE_WORKFLOWS[key]
     count=options.get('shots',4);duration=options.get('duration',30);ratio=options.get('ratio','9:16')
     if type(count) is not int or not 1<=count<=8 or type(duration) is not int or not 4<=duration<=120 or ratio not in ('9:16','16:9','1:1'):raise ValueError('Invalid creative planning settings.')
@@ -637,7 +655,9 @@ def creative_plan(p, command, chosen, options, emit=None):
     catalog=files(p)[:150];known={x['name'] for x in catalog};known.update(x.name for x in chosen)
     context={'brief':command,'workflow':title,'shot_count':count,'total_seconds':duration,'aspect_ratio':ratio,'attached':[x.name for x in chosen],'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p)}
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
-    for path in chosen[:4]:
+    visual=[x for x in chosen if x.suffix.lower() in e.IMAGE][:4]
+    if visual:director_stage(emit,'assets','Preparing image references','Reading selected images',[x.name for x in visual])
+    for path in visual:
         if path.suffix.lower() in e.IMAGE:content.extend([{'type':'text','text':'Image: '+path.name},{'type':'image_url','image_url':{'url':e.image_data(path)}}])
     system='You are a specialist creative director. '+rules+' Return ONLY JSON with message (short overview) as the FIRST field, followed by shots (array of exactly the requested count). Each shot has title, framing, action, dialogue, sound, image_prompt, video_prompt, references (array of exact existing filenames from supplied context). Do not invent files or claim to inspect audio/video from filenames. Include exact user dialogue where provided. Prompts must stand alone, specify reference purpose and aspect ratio; video prompts must include numbered Clip labels and timing. This is planning only, never execute anything.'
     raw=director_request({'model':DIRECTOR_MODEL,'messages':[{'role':'system','content':system},{'role':'user','content':content}],'max_completion_tokens':6500,'reasoning_effort':'low'},KEYS['argo'],90,emit)
@@ -892,10 +912,15 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.2.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.3.0';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
+    def stream_emitter(self):
+        self.start_stream()
+        def emit(message):self.event({'type':'text','text':message})
+        emit.stage=lambda step,label,detail,assets:self.event({'type':'stage','step':step,'label':label,'detail':detail,'assets':assets})
+        return emit
     def start_stream(self):
         self.send_response(200);self.send_header('Content-Type','text/event-stream; charset=utf-8');self.send_header('Cache-Control','private, no-store');self.send_header('X-Accel-Buffering','no');self.send_header('Connection','close');self.end_headers();self.streaming=True
         self.event({'type':'start'})
@@ -918,7 +943,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.2.6'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.3.0'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -1042,6 +1067,16 @@ class Handler(BaseHTTPRequestHandler):
                     command,names=validate_chat_message(b);mode=b.get('mode','local')
                     screenplay=script_message(command)
                     chosen=[target(p,n) for n in names]
+                    if b.get('reply_only') is True:
+                        if mode!='director' or b.get('production_mode') is not None or b.get('creative_workflow') is not None:raise ValueError('Text retry requires Director mode.')
+                        if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
+                        if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                        h=e.read_chat(p);emit=self.stream_emitter() if b.get('stream') is True else None
+                        raw=director_plan(p,command,chosen,h,emit,reply_only=True)
+                        item={'role':'assistant','text':str(raw.get('message',''))[:12000]}
+                        if not item['text'].strip():raise ValueError('Director returned no text.')
+                        director_stage(emit,'saving','Saving text response','No media generation started')
+                        e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item})
                     if mode=='director' and not screenplay and b.get('production_mode') is None and b.get('creative_workflow') is None and b.get('attachments_only') is not True:
                         h=e.read_chat(p)
                         calculation=production_calculator(command,h,chosen)
@@ -1054,8 +1089,9 @@ class Handler(BaseHTTPRequestHandler):
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                         emit=None
                         if b.get('stream') is True:
-                            self.start_stream();emit=lambda message:self.event({'type':'text','text':message})
+                            emit=self.stream_emitter()
                         workflow=creative_plan(p,command,chosen,b['creative_workflow'],emit)
+                        director_stage(emit,'saving','Saving shot plan','Validated shot plan; no media generation started')
                         h=e.read_chat(p);e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},{'role':'assistant','text':workflow['message'] or 'Your shot plan is ready. Review the shots before generating.','creative_plan':workflow}]);return self.reply({'ok':True})
                     explicit=b.get('production_mode');fixed={}
                     if explicit is not None:
@@ -1098,10 +1134,11 @@ class Handler(BaseHTTPRequestHandler):
                             e.save_chat(p,h+[new,{'role':'assistant','text':"I'm ready to help. Connect your ArgoLink key in Settings for full conversation, automatic references and video production. Basic greetings and supported local editing commands work without it."}]);return self.reply({'ok':True})
                         emit=None
                         if b.get('stream') is True:
-                            self.start_stream();emit=lambda message:self.event({'type':'text','text':message})
+                            emit=self.stream_emitter()
                         instruction=command
                         if fixed:instruction+='\nExplicit production settings selected by the user: '+json.dumps(fixed)+'. Prepare a paid media proposal for review only, honoring those settings; do not execute local actions. For extension preserve the specified direction and boundary continuity.'
                         raw=director_plan(p,instruction,chosen,h,emit)
+                        director_stage(emit,'validation','Checking response','Validating requested action, settings and references')
                         if fixed and raw.get('action')!='chat':
                             if raw.get('action') not in ('video','extend','image'):raise ValueError('Director did not prepare a production proposal. No generation started.')
                             if fixed['action']=='image' and raw.get('action')!='image':raise ValueError('Director did not prepare an image proposal. No generation started.')
@@ -1115,6 +1152,7 @@ class Handler(BaseHTTPRequestHandler):
                             out=e.chat_execute(plan['local'],plan['references'],p/'Media',p/'Voices');item.update(text='Done locally. Original media preserved.',outputs=[x.name for x in out])
                         elif plan['action'] in ('video','extend','image'):
                             item=proposal_item(p,plan)
+                        director_stage(emit,'saving','Saving Director response','Writing conversation and any review proposal to this project')
                         e.save_chat(p,h+[new,item]);return self.reply({'ok':True,**({'chat_reply':item} if plan['action']=='chat' else {})})
                     if mode=='local':plan=e.local_chat(command,[x for x in chosen if x.suffix.lower()!='.wav'])
                     elif mode=='ai':
