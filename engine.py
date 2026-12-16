@@ -20,21 +20,49 @@ MODELS = {
 DURATIONS={'seedance-2.0-fast':(4,15),'seedance-2.0':(4,15),'seedance-2.5':(4,30),'seedance-2.0-mini':(4,15),'seedance-2.5-flash':(4,30),'wan-3':(2,30),'wan-3-prime':(4,30),'happywan':(2,45),'happywan-prime':(2,45),'grok-imagine-video-1.5':(1,15),'minimax-h3':(4,15),'gemini-omni-1.2-flash':(3,15),'kling-3.0':(3,15),'kling-4.0':(3,30),'kling-4.0-flash':(3,20),'kling-4.5-preview':(4,45),'magi-2':(4,30)}
 IMAGE_RATES={'gpt-image-2':.015,'gpt-image-2.5-flare':.015,'gpt-image-2.5-sunburst':.015,'gpt-image-2.6-flare':.015,'gpt-image-2.6-sunburst':.015,'nano-banana-pro':.03,'nano-banana-2':.02,'nano-banana-2.1':.02,'nano-banana-3':.02,'nano-banana-2-lite':.01,'seedream-5.0-pro':.03,'seedream-5.0-flash':.009,'seedream-5.5':.01,'grok-imagine-image-2.0':.015}
 IMAGE_PENDING=['gpt-image-2.5-flare-azure','gpt-image-2.5-sunburst-azure','gpt-image-2.6-flare-token','gpt-image-2.6-sunburst-token']
-# Conservative initial support: no unsupported audio/video references silently dropped.
-FIRST_ONLY={'kling-3.0','kling-4.5-preview'}
-REF_LIMIT={'magi-2':10,'minimax-h3':9,'gemini-omni-1.2-flash':9,'kling-4.0':9,'kling-4.0-flash':9,'grok-imagine-video-1.5':3}
-CUSTOM_AUDIO={'magi-2','seedance-2.5','seedance-2.0','seedance-2.0-fast'}
+# Shared, documented ArgoLink video catalog, checked 2026-12-16.
+# Local transport supports JPEG/PNG, MP4/MOV and WAV. Provider may impose additional asset checks.
+WIDE=['21:9','16:9','4:3','1:1','3:4','9:16']
+BASIC=['16:9','9:16','1:1']
+def caps(i,v,a,total,lo,hi,billing='output',frames=0,edit=False,ratios=None,combined=False,prompt=12000):
+    return dict(reference_images=i,reference_videos=v,reference_audios=a,total=total,reference_min=lo,reference_max=hi,billing=billing,frames=frames,edit=edit,ratios=ratios or WIDE,combined_output=combined,prompt_max=prompt)
+VIDEO_CAPABILITIES={
+ 'seedance-2.0-fast':caps(9,3,3,15,2,15,'seedance',2),
+ 'seedance-2.0':caps(9,3,3,15,2,15,'seedance',2),
+ 'seedance-2.0-mini':caps(9,3,3,15,2,15,'seedance',2),
+ 'seedance-2.5':caps(30,10,10,50,2,30,'seedance',2,True),
+ 'seedance-2.5-flash':caps(10,5,5,20,2,30,'seedance',2,True),
+ 'wan-3':caps(10,5,5,20,1,15,'add',2,True,combined=True),
+ 'wan-3-prime':caps(10,5,5,20,1,15,'add',0,False,BASIC,True),
+ 'happywan':caps(50,10,10,70,2,45,'add',2,True),
+ 'happywan-prime':caps(50,10,10,70,2,45,'add',2,True),
+ 'minimax-h3':caps(9,3,3,12,2,15,'add',2,prompt=7000),
+ 'gemini-omni-1.2-flash':caps(10,3,0,13,3,15,'output',2,True,['16:9','9:16'],prompt=5000),
+ 'kling-3.0':caps(0,0,0,0,3,15,frames=2,ratios=BASIC),
+ 'kling-4.0':caps(10,5,0,15,3,30,'kling',2,True,['21:9',*BASIC]),
+ 'kling-4.0-flash':caps(10,5,0,15,3,20,'kling',1,True,['21:9',*BASIC]),
+ 'kling-4.5-preview':caps(0,0,0,0,4,45,frames=2),
+ 'magi-2':caps(10,5,5,20,2,30),
+ 'grok-imagine-video-1.5':caps(3,0,0,3,1,15,frames=2,ratios=[*BASIC,'4:3','3:4','3:2','2:3'])}
+VIDEO_INPUT_RATES={
+ 'seedance-2.0-fast':{'480p':.0282,'720p':.0607},'seedance-2.0':{'480p':.0367,'720p':.0792,'1080p':.194,'4k':.397},'seedance-2.0-mini':{'480p':.0179,'720p':.0386},'seedance-2.5':{'480p':.0523,'720p':.117,'1080p':.289,'4k':.479},'seedance-2.5-flash':{'480p':.0351,'720p':.0792}}
+FIRST_ONLY={m for m,c in VIDEO_CAPABILITIES.items() if not c['reference_images']}
+REF_LIMIT={m:c['reference_images'] for m,c in VIDEO_CAPABILITIES.items()}
+CUSTOM_AUDIO={m for m,c in VIDEO_CAPABILITIES.items() if c['reference_audios']}
 def validate_video_settings(model,seconds,res,ratio,imgs=(),voices=(),vids=(),mode='reference'):
-    if model not in MODELS or res not in MODELS[model] or type(seconds) is not int or not DURATIONS[model][0]<=seconds<=DURATIONS[model][1] or ratio not in {'16:9','9:16','1:1'}:raise ValueError('This model does not support the chosen duration, resolution or aspect ratio. Choose compatible settings.')
-    if model=='gemini-omni-1.2-flash' and ratio=='1:1':raise ValueError('Gemini Omni requires 16:9 or 9:16.')
-    if model in FIRST_ONLY and (len(imgs)>1 or (imgs and mode!='first')):raise ValueError('This Kling model accepts one first frame, not general image references. Choose another model or use a text-only request.')
-    if len(imgs)>REF_LIMIT.get(model,9):raise ValueError('Too many image references for this model.')
-    if model=='grok-imagine-video-1.5' and imgs and res=='1080p' and mode!='first':raise ValueError('Grok reference-image mode is limited to 720p.')
-    if voices and model not in CUSTOM_AUDIO:raise ValueError('Custom audio references are enabled for MAGI-2 and selected Seedance models.')
-    if vids and model not in {'seedance-2.5','magi-2'}:raise ValueError('Mixed video references are enabled for Seedance 2.5 and MAGI-2.')
-    if model=='magi-2':
-        if len(vids)>5 or len(voices)>5 or len(imgs)+len(vids)+len(voices)>20:raise ValueError('MAGI-2 allows up to 10 images, 5 videos, 5 audio references and 20 total.')
-        if mode=='first' and (vids or voices):raise ValueError('MAGI-2 first-frame mode cannot be combined with reference video or audio.')
+    if model not in MODELS or res not in MODELS[model] or type(seconds) is not int or not DURATIONS[model][0]<=seconds<=DURATIONS[model][1]:raise ValueError('This model does not support the chosen duration or resolution.')
+    c=VIDEO_CAPABILITIES[model]
+    if ratio not in c['ratios'] and not (ratio=='adaptive' and (mode in ('first','frames') or model in {'wan-3','happywan','happywan-prime','minimax-h3','kling-4.0','kling-4.0-flash'})):raise ValueError('Choose an aspect ratio supported by '+model+'.')
+    if mode in ('first','frames'):
+        count=1 if mode=='first' else 2
+        if c['frames']<count or len(imgs)!=count or voices or vids:raise ValueError(f'{model}: {mode} requires exactly {count} frame image(s) and no other references.')
+    elif mode in ('reference','edit'):
+        if mode=='edit' and (not c['edit'] or not vids):raise ValueError('Editing requires a supported model and a source video as the first video reference.')
+        if mode=='edit' and model=='gemini-omni-1.2-flash' and (imgs or voices or len(vids)!=1):raise ValueError('Gemini Omni editing takes only the source video.')
+        if voices and (model.startswith('seedance-2.0') or model=='wan-3-prime') and not (imgs or vids):raise ValueError('This model requires an image or video with audio references.')
+        if len(imgs)>c['reference_images'] or len(voices)>c['reference_audios'] or len(vids)>c['reference_videos'] or len(imgs)+len(voices)+len(vids)>c['total']:raise ValueError(f"{model} permits {c['reference_images']} images, {c['reference_videos']} videos, {c['reference_audios']} WAV audio and {c['total']} total reference assets. Frame mode is separate.")
+    else:raise ValueError('Unsupported input mode.')
+    if model=='grok-imagine-video-1.5' and res=='1080p' and (mode=='frames' or (imgs and mode=='reference')):raise ValueError('Grok frame pairs and reference-image mode require 480p or 720p.')
     return MODELS[model][res]*seconds
 
 
@@ -207,17 +235,15 @@ def extract_voice(path,start,end,out,clean=False):
 
 def validate_voice_refs(model,paths,refs,mode):
     if not paths: return
-    if mode!='reference': raise ValueError('Voice references require Character / scene reference mode, not exact first-frame mode.')
-    limit=30 if model in {'seedance-2.5','magi-2'} else 15
-    count=5 if model=='magi-2' else 10 if model=='seedance-2.5' else 3
-    if len(paths)>count: raise ValueError(f'This model accepts at most {count} audio samples.')
-    if model not in {'seedance-2.5','magi-2'} and not refs: raise ValueError('Seedance 2.0 requires an image reference with audio in this app.')
+    if mode not in ('reference','edit'): raise ValueError('Voice references require Character / scene reference mode, not exact first-frame mode.')
+    c=VIDEO_CAPABILITIES[model];limit=c['reference_max'];count=c['reference_audios']
+    if len(paths)>count:raise ValueError(f'This model accepts at most {count} WAV audio samples.')
     ds=[]
     for path in paths:
         path=Path(path)
         if path.suffix.lower()!='.wav' or path.stat().st_size>15_000_000: raise ValueError('Use WAV samples smaller than 15 MB.')
         d=voice_duration(path)
-        if not 2<=d<=limit: raise ValueError(f'{path.name}: audio must be 2–{limit} seconds.')
+        if not c['reference_min']<=d<=limit: raise ValueError(f'{path.name}: audio must be 2–{limit} seconds.')
         ds.append(d)
     if sum(ds)>limit: raise ValueError(f'Combined audio length must not exceed {limit} seconds.')
 
@@ -243,21 +269,23 @@ def argo_upload(path,key,model):
 
 def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs=()):
     validate_video_settings(model,seconds,res,ratio,refs,audio_refs,video_refs,mode)
-    if not prompt.strip():raise ValueError('Enter a prompt.')
-    if mode=='first' and len(refs)!=1:raise ValueError('First-frame mode requires exactly one image.')
+    c=VIDEO_CAPABILITIES[model]
+    if not prompt.strip() or len(prompt)>c['prompt_max']:raise ValueError('Enter a prompt within the model prompt limit.')
     validate_voice_refs(model,audio_refs,refs,mode)
-    if video_refs:
-        if model not in {'seedance-2.5','magi-2'} or mode!='reference':raise ValueError('Video references require Seedance 2.5 or MAGI-2 reference mode.')
-        video_reference_estimate(video_refs,seconds,res,model)
+    if video_refs:video_reference_estimate(video_refs,seconds,res,model,mode)
     body={'model':model,'prompt':prompt,'duration':int(seconds),'resolution':res,'aspect_ratio':ratio}
+    if mode=='edit':
+        body['omni_reference_task_type']='edit';body.pop('duration');body.pop('aspect_ratio')
     if model=='kling-4.5-preview' and res=='480p':body['draft']=True
     if refs:
         uploaded=[{'url':image_data(p)} for p in refs] if model=='grok-imagine-video-1.5' else [argo_upload(p,key,model) for p in refs]
-        if mode=='first':
-            body['image' if model=='grok-imagine-video-1.5' else 'start_image']=uploaded[0]
+        if mode in ('first','frames'):
+            grok=model=='grok-imagine-video-1.5'
+            body['image' if grok else 'start_image']=uploaded[0]
+            if mode=='frames':body['last_frame' if grok else 'end_image']=uploaded[1]
             if model not in {'grok-imagine-video-1.5','kling-4.5-preview'}:body['aspect_ratio']='adaptive'
-        else: body['reference_images']=uploaded
-    if audio_refs: body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
+        else:body['reference_images']=uploaded
+    if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
     if video_refs:body['reference_videos']=[argo_video_upload(p,key,model) for p in video_refs]
     return api(ARGO,'/videos/generations',key,body)['request_id']
 
@@ -330,33 +358,40 @@ def execute(plan,assets,folder):
     raise ValueError('Unsupported action. No changes made.')
 
 # Native Seedance 2.5 extension (ArgoLink, documented December 2026).
-EXT_RATES={'480p':.0523,'720p':.1172,'1080p':.2888,'4k':.4794}
+EXT_RATES=VIDEO_INPUT_RATES['seedance-2.5'].copy()
 
 def extension_estimate(input_seconds, output_seconds, resolution):
     if not 2<=input_seconds<=30 or not 4<=output_seconds<=30 or resolution not in EXT_RATES:
         raise ValueError('Extension requires 2–30 seconds of source and 4–30 seconds of new footage.')
-    billed=max(math.ceil(output_seconds*5/3),output_seconds+math.floor(input_seconds))
+    billed=max(math.ceil(output_seconds*5/3),output_seconds+math.ceil(input_seconds))
     return billed,billed*EXT_RATES[resolution]
 
-def video_reference_estimate(paths,seconds,res,model='seedance-2.5'):
-    if model not in {'seedance-2.5','magi-2'} or not paths or len(paths)>(5 if model=='magi-2' else 9) or not 4<=seconds<=30 or res not in (MODELS[model] if model=='magi-2' else EXT_RATES):raise ValueError('Invalid video reference settings.')
+def video_reference_estimate(paths,seconds,res,model='seedance-2.5',mode='reference'):
+    c=VIDEO_CAPABILITIES[model]
+    if not paths or len(paths)>c['reference_videos'] or not DURATIONS[model][0]<=seconds<=DURATIONS[model][1] or res not in MODELS[model]:raise ValueError('Invalid video reference settings.')
     durations=[]
     for path in paths:
         path=Path(path)
         if path.suffix.lower() not in {'.mp4','.mov'} or not 0<path.stat().st_size<=100*1024*1024:raise ValueError('Use MP4 or MOV video references up to 100 MiB.')
-        d=info(path)['duration']
-        if not 2<=d<=30:raise ValueError('Each video reference must be 2–30 seconds.')
+        d=info(path)['duration'];maximum=DURATIONS[model][1] if mode=='edit' and not durations else c['reference_max'];minimum=DURATIONS[model][0] if mode=='edit' and not durations else c['reference_min']
+        if not minimum<=d<=maximum:raise ValueError(f'{model}: reference must be {minimum}–{maximum} seconds.')
         durations.append(d)
-    if sum(durations)>30:raise ValueError('This studio limits combined reference video duration to 30 seconds.')
-    if model=='magi-2':return MODELS[model][res]*seconds
-    # Round up for an estimate rather than understate the likely provider charge.
-    return max(math.ceil(seconds*5/3),seconds+math.ceil(sum(durations)))*EXT_RATES[res]
+    total=sum(durations)
+    if total>(max(c['reference_max'],DURATIONS[model][1]) if mode=='edit' else c['reference_max']):raise ValueError('Combined reference video duration exceeds the configured model limit.')
+    if mode!='edit' and c['combined_output'] and total+seconds>DURATIONS[model][1]:raise ValueError('Output and input video duration must fit within 30 seconds combined.')
+    if mode=='edit' and seconds!=math.ceil(durations[0]):raise ValueError('Set duration to the source video length, rounded up to whole seconds. Edits retain source length.')
+    kind=c['billing'];rate=MODELS[model][res]
+    if kind=='output':return rate*seconds*(2 if mode=='edit' and model=='gemini-omni-1.2-flash' else 1)
+    if kind=='seedance':return (seconds+max(math.ceil(seconds*2/3),total))*VIDEO_INPUT_RATES[model][res]
+    if kind=='kling':return max(2*seconds,seconds+total)*rate
+    return (seconds+total)*rate
 
 def argo_video_upload(path,key,model='seedance-2.5'):
     path=Path(path); size=path.stat().st_size
     if path.suffix.lower() not in {'.mp4','.mov'} or size>100*1024*1024 or size<=0:
         raise ValueError('Use MP4 or MOV up to 100 MiB.')
-    if not 2<=info(path)['duration']<=30: raise ValueError('Reference video must be 2–30 seconds.')
+    c=VIDEO_CAPABILITIES[model]
+    if not c['reference_min']<=info(path)['duration']<=max(c['reference_max'],DURATIONS[model][1]):raise ValueError('Video reference duration is not supported.')
     mime='video/quicktime' if path.suffix.lower()=='.mov' else 'video/mp4'
     ticket=api(ARGO,'/media/uploads',key,{'model':model,'type':'video','content_type':mime,'size_bytes':size})
     url,media=ticket['upload_url'],ticket['media_url']
