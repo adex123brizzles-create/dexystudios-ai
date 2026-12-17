@@ -1,16 +1,18 @@
-Dexy Studio 5.3.7 — Numbered clip memory & targeted retakes
+Dexy Studio 5.3.8 — Approved Take Manager
+Install over 5.3.7: replace studio.html and studio_web.py. engine.py included unchanged; if using an older release, replace all three. Keep existing Docker/Render configuration and environment variables.
 
-Install: from 5.3.6 replace studio_web.py and studio.html. engine.py is unchanged and included for completeness. If older than 5.3.6, replace all three to receive prior upgrades. Keep your existing Render environment, persistent disk, Docker configuration and keys. No migration or destructive startup changes. Back up important assets.
+New Takes button in project chat header. Approve or reject saved numbered videos; one approved take per clip. Previous approval is marked superseded when switched; no media is deleted. Imported or locally stitched videos can be registered using Label saved video in Takes. Older jobs are unreviewed by default; no approval is inferred from payment approval, generation completion or conversational praise. Register unnumbered files explicitly. Historical inputs for imported or older takes may be unavailable for automatic regeneration.
 
-Director mode examples:
-- Regenerate Clip 11 in landscape. Use the original vertical video as the motion reference. Everything should remain the same except Dexy must turn toward the security man before speaking.
-- Regenerate Clip 11 using the latest take.
-- Regenerate Clip 11 (attach the intended saved take if several exist).
+Director examples:
+- Approve Clip 11 first take (or attach the exact numbered file and say This is the right take)
+- Reject this take (attach the intended take)
+- Use previous take instead for Clip 11 (relative to current approved take, or latest saved if none; exact chronology required)
+- Show all approved clips in order
+- Join approved Clips 6–15 into one video (review then approve local assembly; only approved files; no gaps; supports 2–100 clips; blocks stale approval if selection changes; stream-copy requires compatible codecs/settings; no automatic re-encoding)
+- Regenerate Clip 11 (defaults to approved take where available; explicit alternate selector overrides)
+- Extend from approved Clip 12 into Clip 13: [next scene instructions] (native Seedance 2.5 extension, requires recorded original settings and references; review cost before paid generation)
+- Register this video as Clip 6 (attach one saved video)
 
-The Director looks up exact numbered saved takes in the active project, retains the original production prompt, references, engine, input mode, duration, resolution and ratio unless explicitly changed using supported request wording. It appends the requested correction to the editable prompt with priority over conflicting original details. Review the prompt and approve the estimate. The optional Revise with AI control can rewrite the prompt, retaining settings and references for a retake. To change other settings, use a new reviewed generation. Paid jobs never start from a retake request alone. The Director cannot guarantee that the video generator will obey every detail.
+Review metadata is stored atomically in project-local take_reviews.json on the existing persistent disk. Existing files are not moved/deleted by this update; old records are not automatically migrated. Keep backups. Take management is project-local, not a cross-project import system. New registrations append local job records with no invented production settings. Natural-language matching supports the listed patterns; use UI buttons for ambiguous instructions.
 
-New successful submissions retain their original production inputs, exact submitted prompt and retake lineage in existing job journals. Older takes are recovered only when their original approved settings can be linked unambiguously to the task. Old jobs with incomplete metadata, multiple ambiguous takes or missing source files require manual selection or a fresh proposal. No old media or job records are migrated/deleted. Existing references are reused from the same project; no automatic cross-project lookup. Native extension retains source orientation. All input and duration constraints continue to apply.
-
-The approval card displays estimated cost, including motion reference billing per existing price catalog. When a completed video is saved and its provider response includes documented usage, the chat displays provider-reported billed duration. Exact per-job USD charges are not claimed; current wallet balance remains separate. Prices may change; verify against ArgoLink. Existing saved videos are not retroactively queried for billing data.
-
-Tests: Python compilation and Node JavaScript syntax check; real local MP4, WAV and PNG references; verified orientation, cost, unchanged references and settings, explicit/latest take selection, ambiguity and missing-reference handling, legacy approval recovery, no paid calls during proposal; original file hash unchanged. Mocked worker submission verified persistent production snapshot and retake lineage. No live ArgoLink generations were submitted. Live rendering fidelity, server deployment and browser interaction still need testing.
+Checks: Python compile, Node syntax, real FFmpeg sample files, ordered stream-copy join, approval switching, rejection without replacement, new take isolation, missing file blocking, explicit source selection, persistent review metadata, registration and original hashes. Live deployment, browser UI and paid generation/extension still require verification. No paid calls made.

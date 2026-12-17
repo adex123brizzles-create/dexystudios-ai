@@ -231,6 +231,9 @@ def clip_jobs(p):
         if n:row['clip_number']=n
         name=saved_clip(p,tid,row)
         if name:row['saved']=name
+    review=take_reviews(p)
+    for tid,row in result.items():
+        if clip_job_number(row):row['review_status']=review_status(p,tid,row,review)
     return result
 
 def saved_clip(p,tid,row):
@@ -309,6 +312,12 @@ def retake_proposal(p,command,chosen,number,fixed=None):
     elif re.search(r'\b(?:original|previous|old)\s+(?:landscape|horizontal|16:9)\b',command,re.I):
         candidates=[x for x in candidates if (x[3] or {}).get('ratio',x[1].get('ratio'))=='16:9']
     if not candidates:return explain(f'Clip {number}: no saved take matches the requested source orientation.')
+    if not explicit and not re.search(r'\b(?:latest|most recent|last|first|original|earliest|previous|old)\s+(?:saved\s+)?(?:take|version|video|vertical|portrait|landscape|horizontal|9:16|16:9)\b',command,re.I):
+        approved=take_reviews(p)['approved'].get(str(number))
+        if approved:
+            candidates=[x for x in candidates if x[0]==approved]
+            if not candidates:return explain('The approved take is missing. Restore it or explicitly choose another saved take.')
+        elif re.search(r'\bapproved\s+(?:take|version|video)\b',command,re.I):return explain(f'Clip {number} has no approved take.')
     if len(candidates)>1:
         if re.search(r'\b(?:latest|most recent|last)\s+(?:saved\s+)?(?:take|version|video)\b',command,re.I):
             if all(isinstance(x[1].get('submitted_at'),(int,float)) for x in candidates):candidates=[max(candidates,key=lambda x:x[1]['submitted_at'])]
@@ -365,31 +374,154 @@ def retake_proposal(p,command,chosen,number,fixed=None):
     plan['message']=f'**Clip {number} — retake ready for review**\n\nOriginal take: {saved}\n\nI retained its recorded prompt, original references and production settings, except for your explicit changes. Your correction is appended to the editable prompt with priority over the original details. '+('The original video is also attached as a motion reference. ' if motion else '')+f'\n\n**{plan["model"]} · {plan["seconds"]}s · {plan["resolution"]} · {plan["ratio"]}**\n\nEstimated media cost: **${plan["estimate"]:.4f}** (not an actual provider charge). Review the full prompt and references before approving. The original take will remain in your Library.'
     return proposal_item(p,plan)
 
+# Review decisions are independent of permission to spend credits and of job completion.
+# Atomic, project-local sidecar: older projects start unreviewed, never inferred approved.
+def take_reviews(p):
+    path=p/'take_reviews.json'
+    if not path.exists():return {'approved':{},'status':{},'history':[]}
+    data=json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data,dict) or not isinstance(data.get('approved'),dict) or not isinstance(data.get('status'),dict) or not isinstance(data.get('history'),list):raise ValueError('Take review record is invalid. No decision was changed.')
+    return data
+
+def review_status(p,tid,row,review=None):
+    review=review if review is not None else take_reviews(p)
+    n=clip_job_number(row)
+    if n and review['approved'].get(str(n))==tid:return 'approved'
+    return review['status'].get(tid,'unreviewed')
+
+def take_options(p,number=None):
+    jobs=clip_jobs(p);review=take_reviews(p);out=[]
+    for tid,row in jobs.items():
+        n=clip_job_number(row)
+        if not n or (number is not None and n!=number):continue
+        name=saved_clip(p,tid,row)
+        out.append({'task_id':tid,'clip_number':n,'file':name,'recorded_file':row.get('saved') or row.get('extension'),'review_status':review_status(p,tid,row,review),'submitted_at':row.get('submitted_at'),'prompt':str(row.get('prompt',''))[:240],'model':row.get('model'),'ratio':row.get('ratio')})
+    return sorted(out,key=lambda x:(x['clip_number'],x['submitted_at'] if isinstance(x['submitted_at'],(int,float)) else 0,x['task_id']))
+
+def set_take_review(p,tid,decision):
+    if decision not in ('approved','rejected'):raise ValueError('Choose approve or reject.')
+    jobs=clip_jobs(p);row=jobs.get(tid)
+    if not row or not clip_job_number(row) or not saved_clip(p,tid,row):raise ValueError('Select a saved, numbered video take in this project.')
+    n=clip_job_number(row);review=take_reviews(p);previous=review['approved'].get(str(n))
+    if decision=='approved':
+        if previous and previous!=tid:review['status'][previous]='superseded'
+        review['approved'][str(n)]=tid
+    elif previous==tid:review['approved'].pop(str(n))
+    review['status'][tid]=decision
+    review['history'].append({'clip_number':n,'task_id':tid,'decision':decision,'previous_approved':previous,'at':time.time()})
+    tmp=p/('take_reviews_'+secrets.token_hex(8)+'.tmp')
+    try:
+        tmp.write_text(json.dumps(review,ensure_ascii=False),encoding='utf-8');tmp.replace(p/'take_reviews.json')
+    finally:tmp.unlink(missing_ok=True)
+    return f'**Clip {n} — {decision}.** {saved_clip(p,tid,row)}'+(' is now the selected take for assembly and continuity. Earlier takes remain in the Library.' if decision=='approved' else '. The video is retained. No replacement was automatically approved.')
+
+def approved_summary(p,first=None,last=None):
+    opts=take_options(p);approved={x['clip_number']:x for x in opts if x['review_status']=='approved'}
+    review=take_reviews(p)
+    numbers=range(first,last+1) if first is not None else sorted(set(x['clip_number'] for x in opts)|{int(k) for k in review['approved'] if k.isdigit()})
+    lines=[]
+    for n in numbers:
+        x=approved.get(n)
+        if x and x['file']:lines.append(f'- **Clip {n}:** {x["file"]} — approved'+(f' · {x["ratio"]}' if x.get('ratio') else ''))
+        else:lines.append(f'- **Clip {n}:** '+('approved file unavailable' if str(n) in review['approved'] else 'not approved'))
+    return {'role':'assistant','text':'**Approved takes — in script order**\n\n'+('\n'.join(lines) if lines else 'No numbered takes recorded yet. Approve a saved take first.'),'take_review_list':True}
+
 def numbered_join_request(command):
     q=re.sub(r'\s+',' ',command.strip().lower()).strip(' .?!')
-    m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stitch|combine|merge)\s+(?:the\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+together)?(?:\s+please)?',q)
+    m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stitch|combine|merge|assemble)\s+(?:the\s+)?(?:approved\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+(?:together|into one video|into a single video|into one movie))?(?:\s+please)?',q)
     if not m:return None
     a,b=map(clip_int,m.groups())
     if not 1<=a<b<=9999 or b-a>=100:raise ValueError('Choose an ascending range of 2–100 numbered clips.')
     return a,b
 
+def approved_selection(p,first,last):
+    review=take_reviews(p);jobs=clip_jobs(p);ordered=[];issues=[]
+    for n in range(first,last+1):
+        tid=review['approved'].get(str(n));row=jobs.get(tid,{})
+        name=saved_clip(p,tid,row) if tid and row and clip_job_number(row)==n else None
+        if not name:issues.append(f'Clip {n}: '+('approved file is missing' if tid else 'no approved take'))
+        else:ordered.append(name)
+    return ordered,issues
+
 def clip_join_proposal(p,first,last):
-    found={i:[] for i in range(first,last+1)}
-    for tid,row in clip_jobs(p).items():
-        n=row.get('clip_number')
-        if n not in found or row.get('deleted_output'):continue
-        name=saved_clip(p,tid,row)
-        found[n].append((tid,name))
-    issues=[];ordered=[]
-    for n,takes in found.items():
-        if not takes:issues.append(f'Clip {n}: no matching saved generation.');continue
-        if len(takes)>1:issues.append(f'Clip {n}: multiple takes — '+', '.join(name or ('pending '+tid) for tid,name in takes)+'. Attach the intended take(s) manually for this assembly; no need to delete anything.');continue
-        if not takes[0][1]:issues.append(f'Clip {n}: video not saved yet.');continue
-        ordered.append(takes[0][1])
-    if issues:return {'role':'assistant','text':'I cannot safely assemble that range yet:\n'+'\n'.join(issues)+'\nNo videos were changed. I use clip labels from this project, not library position.'}
+    ordered,issues=approved_selection(p,first,last)
+    if issues:return {'role':'assistant','text':'I cannot safely assemble that range yet:\n'+'\n'.join('- '+i for i in issues)+'\nApprove the missing takes first. No unapproved or rejected videos will be inserted.','take_review_list':True}
     token=secrets.token_urlsafe(24)
-    PENDING[token]=(p.name,{'action':'join_copy','clip_numbers':list(range(first,last+1))},ordered,time.time())
-    return {'role':'assistant','text':f'Found Clip {first} through Clip {last} from your numbered production prompts, in order. Review the selected files below. Approve to join without recompression if compatible; original files stay untouched.\n'+'\n'.join(f'Clip {n}: {name}' for n,name in zip(range(first,last+1),ordered)),'approval':token,'join_review':ordered}
+    PENDING[token]=(p.name,{'action':'join_copy','approved_range':[first,last]},ordered,time.time())
+    return {'role':'assistant','text':f'**Approved Clips {first}–{last} — assembly review**\n\nVerified against your saved approval decisions, in numerical order. Newer unapproved and rejected takes are excluded. Review below, then approve the local join without recompression if compatible. Originals stay untouched.\n\n'+'\n'.join(f'- Clip {n}: {name}' for n,name in zip(range(first,last+1),ordered)),'approval':token,'join_review':ordered}
+
+def register_local_take(p,number,name):
+    if type(number) is not int or not 1<=number<=9999:raise ValueError('Enter a clip number from 1 to 9999.')
+    path=target(p,name)
+    if path.suffix.lower() not in e.VIDEO:raise ValueError('Select a saved video.')
+    for tid,row in clip_jobs(p).items():
+        if saved_clip(p,tid,row)==name:
+            if clip_job_number(row)==number:return tid
+            if clip_job_number(row):raise ValueError('This video already belongs to Clip '+str(clip_job_number(row))+'. No label was changed.')
+    tid='local_'+secrets.token_hex(16)
+    row={'task_id':tid,'kind':'local_take','clip_number':number,'saved':name,'submitted_at':time.time(),'prompt':f'Clip {number}: registered saved video','model':'Local / imported'}
+    with (p/'jobs.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(row,ensure_ascii=False)+'\n')
+    return tid
+
+def take_chat(p,command,chosen,h):
+    q=re.sub(r'\s+',' ',command.strip()).strip(' .!?')
+    low=q.lower()
+    reg=re.fullmatch(r'(?:please )?(?:register|label|save) (?:this|the attached) (?:video|take|clip) as clip #?('+_CLIP_NUMBER+r')(?: please)?',low)
+    if reg:
+        vids=[x for x in chosen if x.suffix.lower() in e.VIDEO]
+        if len(vids)!=1:return {'role':'assistant','text':'Attach exactly one saved video to register it as a numbered take. No decision changed.','take_review_list':True}
+        n=clip_int(reg[1]);register_local_take(p,n,vids[0].name)
+        return {'role':'assistant','text':f'**Clip {n}:** {vids[0].name} registered. Review it in Take manager to approve it; original video unchanged.','take_review_list':True}
+    if re.fullmatch(r'(?:please )?(?:show(?: me)?|list|verify|display) (?:all |the )?approved (?:clips|takes)(?: in order)?(?: please)?',low):return approved_summary(p)
+    # Review instructions are explicit; never treat praise or permission to generate as a take approval.
+    switch=re.fullmatch(r'(?:please )?(?:use|approve|select) (?:the )?previous take(?: instead)?(?: (?:of|for) clip #?('+_CLIP_NUMBER+r'))?(?: please)?',low)
+    action=re.match(r'^(?:please )?(approve|reject|mark as approved|mark as rejected|select) (?:the )?(?:saved )?(?:take (?:of |for )?)?clip #?('+_CLIP_NUMBER+r')(?:\b|$)',low)
+    simple=re.fullmatch(r'(?:please )?(?:this is the right take|this is the correct take|approve (?:this|that) (?:take|version)|take this as the right take|reject (?:this|that) (?:take|version))',low)
+    if not (action or simple or switch):return None
+    if re.search(r'\b(?:if|unless|maybe|should i|do not|don.t)\b',low):return {'role':'assistant','text':'No review decision changed. Use an explicit approval or rejection command, or Take manager.','take_review_list':True}
+    decision='rejected' if ('reject' in low) else 'approved'
+    n=clip_int(action[2]) if action else (clip_int(switch[1]) if switch and switch[1] else None)
+    options=[x for x in take_options(p,n) if x['file']]
+    selected=[x for x in options if x['file'] in {v.name for v in chosen} or re.search(r'(?<![\w.-])'+re.escape(x['file'].lower())+r'(?![\w.-])',low) or re.search(r'\btask\s*[:=]?\s*'+re.escape(x['task_id'].lower())+r'(?![\w-])',low)]
+    if not selected and not chosen and n is None:
+        # Only the last assistant message showing a single saved numbered video qualifies as "this".
+        last=next((x for x in reversed(h) if x.get('role')=='assistant'),{})
+        matches=[x for x in options if x['task_id']==last.get('task_id') or x['file'] in last.get('outputs',[])]
+        if len(matches)==1:
+            n=matches[0]['clip_number'];options=[x for x in options if x['clip_number']==n]
+            if not switch:selected=matches
+    if switch and not selected and n is not None:
+        active=next((i for i,x in enumerate(options) if x['review_status']=='approved'),None)
+        anchor=active if active is not None else len(options)-1
+        if anchor>0 and all(isinstance(x['submitted_at'],(int,float)) for x in options) and len({x['submitted_at'] for x in options})==len(options):selected=[options[anchor-1]]
+    if not selected and not switch and not chosen and n is not None:
+        if re.search(r'\b(?:latest|last|most recent) take\b',low) and options and all(isinstance(x['submitted_at'],(int,float)) for x in options) and len({x['submitted_at'] for x in options})==len(options):selected=[options[-1]]
+        elif re.search(r'\b(?:first|original|earliest) take\b',low) and options and all(isinstance(x['submitted_at'],(int,float)) for x in options) and len({x['submitted_at'] for x in options})==len(options):selected=[options[0]]
+        elif len(options)==1 and not re.search(r'\btake\s+\d+|\b(?:latest|last|first|original|earliest) take\b',low):selected=options
+    if len(selected)!=1:return {'role':'assistant','text':'Choose the exact saved take in Take manager, or attach one numbered video and repeat your approval/rejection. I have not changed any decision.','take_review_list':True}
+    return {'role':'assistant','text':set_take_review(p,selected[0]['task_id'],decision),'take_review_list':True}
+
+def approved_extend(p,command):
+    m=re.match(r'^\s*(?:please\s+)?(?:extend|continue)\s+(?:from\s+)?(?:the\s+)?approved\s+(?:(?:take|version)\s+of\s+)?clip\s*#?('+_CLIP_NUMBER+r')',command,re.I)
+    if not m:return None
+    n=clip_int(m[1]);ordered,issues=approved_selection(p,n,n)
+    if issues:return {'role':'assistant','text':'Cannot extend: '+issues[0]+'. No paid generation started.','take_review_list':True}
+    rest=command[m.end():].strip(' .')
+    # Require explicit continuation content; avoid generating from just a request to choose a source.
+    body=rest.split(':',1)[1].strip() if ':' in rest else ''
+    if not body:return {'role':'assistant','text':f'**Approved Clip {n} selected:** {ordered[0]}. Tell me what happens next using “Extend from approved Clip {n}: [next scene instructions]”. No paid generation started.','outputs':ordered}
+    tid=take_reviews(p)['approved'][str(n)];old=recovered_take_plans(p).get(tid)
+    if not old or old.get('ratio') not in ('16:9','9:16','1:1') or not isinstance(old.get('references'),list):return {'role':'assistant','text':'The approved video is available, but its original ratio or references were not recorded. Attach it and review a manual extension. No paid generation started.','outputs':ordered}
+    refs=[x for x in old['references'] if Path(x).suffix.lower() in e.IMAGE|{'.wav'}]
+    sec_match=re.search(r'\b(?:for|duration\s*[:=])\s*(\d{1,2})\s*(?:seconds?|s)\b',rest.split(':',1)[0],re.I)
+    sec=int(sec_match[1]) if sec_match else 30
+    new_num=re.search(r'\b(?:into|as)\s+clip\s*#?('+_CLIP_NUMBER+r')',rest.split(':',1)[0],re.I)
+    plan={'action':'extend','model':'seedance-2.5','source':ordered[0],'references':refs,'seconds':sec,'resolution':old.get('resolution','480p'),'ratio':old['ratio'],'context':10,'direction':'forward','images':[],'prompt':body,'message':''}
+    if new_num:plan['clip_number']=clip_int(new_num[1])
+    try:plan=clean_director(p,plan,[],body,auto_voice=False)
+    except (ValueError,TypeError,KeyError) as ex:return {'role':'assistant','text':'Approved source found, but extension settings need attention: '+error_text(ex)+'. No paid generation started.'}
+    plan['message']=f'**Extension from approved Clip {n} — review**\n\nSource: {ordered[0]}. Original picture and voice references retained where recorded; native extension preserves the source format. Estimated cost: **${plan["estimate"]:.4f}**. Review the continuation prompt before approving.'
+    return proposal_item(p,plan)
 
 def append(p,item):
     e.save_chat(p,e.read_chat(p)+[item])
@@ -1029,6 +1161,8 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
         if numbers:
             snapshots=recovered_take_plans(p)
             context['requested_clip_takes']=[dict({k:v for k,v in row.items() if k in ('task_id','clip_number','saved','model','seconds','resolution','ratio','retake_of','prompt')},production=snapshots.get(tid)) for tid,row in clip_jobs(p).items() if row.get('clip_number') in numbers and not row.get('deleted_output')][-12:]
+    if deep:
+        context['approved_take_memory']=[{k:x[k] for k in ('clip_number','task_id','file','review_status')} for x in take_options(p) if x['review_status']=='approved'][-100:]
     if previous is not None:context['previous_proposal']=previous
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     # Inspect attached images and sampled frames; if a continuation explicitly refers to the previous clip, inspect that too.
@@ -1070,7 +1204,7 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
     if inspect and not report['inspected']:
         return {'action':'chat','message':'I could not read the selected visual media. No image or video was inspected.'+visual_notice(report),'references':[]}
     # One request per turn; do not make a second paid request just to classify intent.
-    request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' '+VISION_CONTEXT_RULES+' Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. Avoid repeated questions and generic praise.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
+    request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' '+VISION_CONTEXT_RULES+' Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. The approved_take_memory is authoritative for selected footage; job completion and permission to generate do not approve a take. Never claim to change take decisions via prose. Use explicit approved clip commands or Take manager. Avoid repeated questions and generic praise.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
     if deep:request['reasoning_effort']='low'
     raw=director_request(request,KEYS['argo'],180 if inspect else (90 if deep or script_message(command) else 45),emit)
     raw=re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip());plan=json.loads(raw)
@@ -1411,7 +1545,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.3.4'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.3.8'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -1531,10 +1665,26 @@ class Handler(BaseHTTPRequestHandler):
                     append(p,{'role':'user','text':b['text'].strip(),'attachments':b.get('files',[]),'manual':True})
                     append(p,item)
                     return self.reply({'ok':True})
+                if u.path=='/studio-api/register-take':
+                    if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                    if b.get('confirm') is not True:raise ValueError('Confirm the clip label.')
+                    tid=register_local_take(p,b.get('clip_number'),b.get('file'));return self.reply({'ok':True,'task':tid})
+                if u.path=='/studio-api/take-review':
+                    if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                    if b.get('confirm') is not True:raise ValueError('Confirm the take decision.')
+                    tid=b.get('task');decision=b.get('decision')
+                    if not isinstance(tid,str):raise ValueError('Select a saved take.')
+                    message=set_take_review(p,tid,decision);append(p,{'role':'assistant','text':message});return self.reply({'ok':True})
                 if u.path=='/studio-api/chat':
                     command,names=validate_chat_message(b);mode=b.get('mode','local')
                     screenplay=script_message(command)
                     chosen=[target(p,n) for n in names]
+                    if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('production_mode') and not b.get('attachments_only'):
+                        if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                        h=e.read_chat(p);item=take_chat(p,command,chosen,h)
+                        if item is None:item=approved_extend(p,command)
+                        if item is not None:
+                            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') and not item.get('outputs') and not item.get('take_review_list') else {})})
                     number=retake_number(command) if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') else None
                     if number:
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
@@ -1691,6 +1841,12 @@ class Handler(BaseHTTPRequestHandler):
                         if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
                         approved=edited_proposal(p,get_proposal(p,t),b)
                         PENDING.pop(t);append(p,{'role':'assistant','text':'Approved production prompt and references.','approved_proposal':dict(approved,mapping=reference_mapping(approved),submitted_prompt=proposal_prompt(approved))});start_director(p,approved);return self.reply({'ok':True})
+                    if item[1].get('approved_range'):
+                        if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                        first,last=item[1]['approved_range'];current,issues=approved_selection(p,first,last)
+                        if issues or current!=item[2]:raise ValueError('Approved takes changed since review. Request a fresh assembly before joining.')
+                        out=e.chat_execute(item[1],current,p/'Media',p/'Voices');PENDING.pop(t)
+                        append(p,{'role':'assistant','text':f'Approved Clips {first}–{last} joined in numerical order without recompression. All original takes remain in the Library.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
                     PENDING.pop(t);out=e.chat_execute(item[1],item[2],p/'Media',p/'Voices');append(p,{'role':'assistant','text':'Saved to your library.','outputs':[x.name for x in out]});return self.reply({'ok':True,'references':[x.name for x in out] if item[1]['action']=='set_reference' else []})
                 if u.path=='/studio-api/generate':
                     if b.get('approve') is not True:raise ValueError('Approve the paid request first.')
