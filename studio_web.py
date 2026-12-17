@@ -248,6 +248,123 @@ def saved_clip(p,tid,row):
     # Truncated task IDs cannot safely identify a file absent an explicit saved record.
     return candidates[0].name if len(candidates)==1 and stem==prefix+tid else None
 
+
+# Durable take metadata is written with the provider task ID in the existing job journal.
+# Older projects are never rewritten: recover only exact, linked approvals on demand.
+TAKE_FIELDS=('action','model','seconds','resolution','ratio','input_mode','references','source','direction','context','image_model','image_ratio')
+def provider_usage(response):
+    usage=response.get('usage')
+    if not isinstance(usage,dict):return {}
+    return {k:usage[k] for k in ('output_seconds','reference_video_seconds','billed_seconds','billed_seconds_exact') if type(usage.get(k)) in (int,float) and math.isfinite(usage[k]) and usage[k]>=0}
+
+def production_snapshot(plan, refs, submitted_prompt):
+    out={k:plan[k] for k in TAKE_FIELDS if k in plan}
+    out.update(references=list(refs),prompt=plan['prompt'],submitted_prompt=submitted_prompt,images=[])
+    if plan.get('retake_of'):out['retake_of']=plan['retake_of']
+    if plan.get('correction'):out['correction']=plan['correction']
+    return out
+
+def recovered_take_plans(p):
+    jobs=clip_jobs(p);out={}
+    for tid,row in jobs.items():
+        if isinstance(row.get('production'),dict):out[tid]=row['production']
+    pending=None;generated=[]
+    for msg in e.read_chat(p):
+        if msg['role']=='user':
+            pending=None;generated=[]
+        approval=msg.get('approved_proposal')
+        if isinstance(approval,dict):pending=approval;generated=[]
+        if pending and msg.get('text')=='Reference created and saved.' and isinstance(msg.get('outputs'),list):generated.extend(msg['outputs'])
+        tid=msg.get('task_id')
+        if tid not in jobs:continue
+        row=jobs[tid]
+        if tid not in out and pending and pending.get('prompt')==row.get('prompt') and isinstance(pending.get('references'),list) and len(generated)==len(pending.get('images',[])):
+            out[tid]=production_snapshot(pending,pending['references']+generated,pending.get('submitted_prompt') or pending['prompt'])
+        # Do not infer input mode or ratio for older direct submissions without exact metadata.
+        pending=None;generated=[]
+    return out
+
+_RETAKE_RE=re.compile(r'^\s*(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:regenerate|redo|re[- ]?render|re[- ]?shoot|retake|remake)\s+(?:the\s+)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')',re.I)
+def retake_number(command):
+    m=_RETAKE_RE.match(command)
+    if not m:return None
+    n=clip_int(m[1]);return n if 1<=n<=9999 else None
+
+def retake_proposal(p,command,chosen,number,fixed=None):
+    def explain(message):return {'role':'assistant','text':message+' No paid generation was started.'}
+    m=_RETAKE_RE.match(command)
+    if m and re.match(r'\s*(?:to|through|and|[-–—])\s*(?:clip\s*#?\s*)?'+_CLIP_NUMBER,command[m.end():],re.I):return explain('Prepare one numbered retake at a time.')
+    jobs=clip_jobs(p);snapshots=recovered_take_plans(p)
+    candidates=[]
+    for tid,row in jobs.items():
+        if clip_job_number(row)!=number or row.get('deleted_output'):continue
+        saved=saved_clip(p,tid,row)
+        if saved:candidates.append((tid,row,saved,snapshots.get(tid)))
+    if not candidates:return explain(f'Clip {number}: I cannot find a saved take in this project. Save the original generation first or prepare a new proposal with the original prompt and references.')
+    selected={x.name for x in chosen if x.suffix.lower() in e.VIDEO}
+    explicit=[x for x in candidates if x[2] in selected or re.search(r'(?<![\w.-])'+re.escape(x[2])+r'(?![\w.-])',command,re.I)]
+    if explicit:candidates=explicit
+    elif re.search(r'\b(?:original|previous|old)\s+(?:vertical|portrait|9:16)\b',command,re.I):
+        candidates=[x for x in candidates if (x[3] or {}).get('ratio',x[1].get('ratio'))=='9:16']
+    elif re.search(r'\b(?:original|previous|old)\s+(?:landscape|horizontal|16:9)\b',command,re.I):
+        candidates=[x for x in candidates if (x[3] or {}).get('ratio',x[1].get('ratio'))=='16:9']
+    if not candidates:return explain(f'Clip {number}: no saved take matches the requested source orientation.')
+    if len(candidates)>1:
+        if re.search(r'\b(?:latest|most recent|last)\s+(?:saved\s+)?(?:take|version|video)\b',command,re.I):
+            if all(isinstance(x[1].get('submitted_at'),(int,float)) for x in candidates):candidates=[max(candidates,key=lambda x:x[1]['submitted_at'])]
+        elif re.search(r'\b(?:first|original|earliest)\s+(?:saved\s+)?(?:take|version|vertical|portrait|landscape|horizontal|video)\b',command,re.I):
+            if all(isinstance(x[1].get('submitted_at'),(int,float)) for x in candidates):candidates=[min(candidates,key=lambda x:x[1]['submitted_at'])]
+    if len(candidates)!=1:
+        return explain(f'Clip {number} has multiple saved takes. Attach the intended take, or say “regenerate Clip {number} using the latest take”.\n'+'\n'.join('- '+x[2] for x in candidates[:20]))
+    tid,row,saved,old=candidates[0]
+    if not old or not all(k in old for k in ('action','model','seconds','resolution','ratio','input_mode','references','prompt')) or old['action'] not in ('video','extend'):
+        return explain(f'I found Clip {number} ({saved}), but its original production settings or reference list were not recorded completely. I will not invent missing information. Attach the original references and prepare a new reviewed proposal.')
+    base=dict(old);base.pop('submitted_prompt',None);base.pop('retake_of',None);base.pop('correction',None);base['images']=[]
+    if not isinstance(base['references'],list):return explain('The saved reference record is invalid. Prepare a new reviewed proposal.')
+    refs=list(base['references']);missing=[]
+    for name in refs+([base['source']] if base.get('source') else []):
+        try:target(p,name)
+        except ValueError:missing.append(str(name))
+    if missing:return explain('The original take has missing references: '+', '.join(missing)+'. Restore those files before retrying.')
+    # Only explicit output-setting changes are accepted. A source orientation is not an output setting.
+    ratio_matches=re.findall(r'\b(?:in|to|as|at|into|output\s*[:=]|aspect ratio\s*[:=])\s*(?:a\s+)?(16:9|9:16|1:1|landscape|horizontal|vertical|portrait|square)\b',command,re.I)
+    ratios={'landscape':'16:9','horizontal':'16:9','vertical':'9:16','portrait':'9:16','square':'1:1'}
+    vals={ratios.get(x.lower(),x) for x in ratio_matches}
+    if len(vals)>1:return explain('I found conflicting requested output aspect ratios. Specify one output ratio.')
+    if vals:
+        if base['action']=='extend' and next(iter(vals))!=base['ratio']:return explain('Native extension preserves the source aspect ratio. Prepare a new video generation to change its orientation.')
+        base['ratio']=next(iter(vals))
+    for key,pattern in [('resolution',r'\b(?:in|at|to|resolution\s*[:=])\s*(480p|720p|1080p|1440p|2160p)\b'),('seconds',r'\b(?:duration\s*[:=]|for|to|make it)\s*(\d{1,2})\s*(?:seconds?|s)\b')]:
+        matches=set(re.findall(pattern,command,re.I))
+        if len(matches)>1:return explain('Conflicting output '+key+' values. Specify one.')
+        if matches:base[key]=int(next(iter(matches))) if key=='seconds' else next(iter(matches)).lower()
+    model_matches=[m for m in e.MODELS if re.search(r'\b(?:using|with|switch to|model\s*[:=])\s*'+re.escape(m)+r'(?![\w.-])',command,re.I)]
+    if len(model_matches)>1:return explain('Specify one output video model.')
+    if model_matches:
+        if base['action']=='extend' and model_matches[0]!=base['model']:return explain('Changing the engine is not supported for native extension. Prepare a new video instead.')
+        base['model']=model_matches[0]
+    if fixed:
+        # Manual UI settings can be stale. Require Director mode for deterministic retakes.
+        return explain('Switch to Director mode for a numbered retake, so your original settings are preserved rather than replaced by the manual form.')
+    motion=bool(re.search(r'\b(?:motion reference|movement reference|video reference|reference video|mirror(?:ing)? (?:the |its )?(?:motion|movement))\b',command,re.I))
+    if re.search(r'\b(?:without|no|do not use|don.t use)\s+(?:a\s+|any\s+|the\s+)?(?:motion|video|movement) references?\b',command,re.I):
+        return explain('Removing existing video references changes the recorded inputs. Prepare a new proposal or edit the references explicitly; I will not silently remove them.')
+    if motion:
+        if base['action']=='extend':return explain('This take is a native extension; a separate motion reference requires a new generation.')
+        if base['input_mode']!='reference':return explain('The original take uses a different input mode. Motion-reference retakes require a new reference-mode proposal.')
+        if saved not in refs:refs.append(saved)
+    # A selected saved take is a selector only unless motion-reference use is requested.
+    for item in chosen:
+        if item.name!=saved and item.name not in refs:refs.append(item.name)
+    base['references']=refs;base['clip_number']=number;base['retake_of']=tid;base['correction']=command
+    base['prompt']=old['prompt']+'\n\nRETAKE INSTRUCTIONS (override only conflicting details of the original prompt):\n'+command+'\nPreserve every other character identity, wardrobe, voice, dialogue, location, blocking, timing and visual detail unless the correction explicitly changes it. Match the approved references. Output format: '+base['ratio']+'.'+((' Use the saved original take '+saved+' as a motion reference, not as a request to extend it.') if motion else '')
+    base['message']=''
+    try:plan=clean_director(p,base,[],command,auto_voice=False)
+    except (ValueError,TypeError,KeyError) as ex:return explain('I retrieved the original take, but these settings or references are not supported together: '+error_text(ex))
+    if plan.get('action') not in ('video','extend'):return explain(plan.get('message','The retake could not be prepared.'))
+    plan['message']=f'**Clip {number} — retake ready for review**\n\nOriginal take: {saved}\n\nI retained its recorded prompt, original references and production settings, except for your explicit changes. Your correction is appended to the editable prompt with priority over the original details. '+('The original video is also attached as a motion reference. ' if motion else '')+f'\n\n**{plan["model"]} · {plan["seconds"]}s · {plan["resolution"]} · {plan["ratio"]}**\n\nEstimated media cost: **${plan["estimate"]:.4f}** (not an actual provider charge). Review the full prompt and references before approving. The original take will remain in your Library.'
+    return proposal_item(p,plan)
+
 def numbered_join_request(command):
     q=re.sub(r'\s+',' ',command.strip().lower()).strip(' .?!')
     m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stitch|combine|merge)\s+(?:the\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+together)?(?:\s+please)?',q)
@@ -907,6 +1024,11 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
         # Ordinary chat needs recent story context, not a full inventory and verbose job records.
         context['library']=context['library'][:30]
         context['recent_jobs']=[dict(job,prompt=str(job.get('prompt',''))[:1500]) for job in last]
+    if not script_message(command):
+        numbers={clip_int(m[1]) for m in re.finditer(r'\bclip\s*#?('+_CLIP_NUMBER+r')',command,re.I)}
+        if numbers:
+            snapshots=recovered_take_plans(p)
+            context['requested_clip_takes']=[dict({k:v for k,v in row.items() if k in ('task_id','clip_number','saved','model','seconds','resolution','ratio','retake_of','prompt')},production=snapshots.get(tid)) for tid,row in clip_jobs(p).items() if row.get('clip_number') in numbers and not row.get('deleted_output')][-12:]
     if previous is not None:context['previous_proposal']=previous
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     # Inspect attached images and sampled frames; if a continuation explicitly refers to the previous clip, inspect that too.
@@ -1097,6 +1219,8 @@ def clean_director(p,plan,chosen,command,auto_voice=True):
     number=plan.get('clip_number') or prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
     if type(number) is not int or not 1<=number<=9999:number=None
     if number:result['clip_number']=number
+    if plan.get('retake_of'):
+        result['retake_of']=plan['retake_of'];result['correction']=str(plan.get('correction',''))[:MAX_PRODUCTION_CHARS]
     return result
 
 def manual_plan(p,b):
@@ -1215,6 +1339,8 @@ def director_worker(p,plan,run,key):
         if ext:tid=e.submit_extension(key,target(p,plan['source']),prompt,plan['seconds'],plan['resolution'],plan.get('direction','forward'),plan['context'],imgs,voices,True)
         else:tid=e.submit(key,plan['model'],prompt,plan['seconds'],plan['resolution'],plan['ratio'],imgs,plan.get('input_mode','reference'),voices,video_refs=vids)
         e.job_path(tid);row={'task_id':tid,'submitted_at':time.time(),'model':plan['model'],'seconds':plan['seconds'],'resolution':plan['resolution'],'ratio':plan['ratio'],'estimated_usd':plan['estimate'],'prompt':plan['prompt'],'kind':'extension' if ext else 'generation'}
+        row['production']=production_snapshot(plan,refs,prompt)
+        if plan.get('retake_of'):row['retake_of']=plan['retake_of']
         if plan.get('clip_number'):row['clip_number']=plan['clip_number']
         if ext:row.update(source=plan['source'],direction=plan.get('direction','forward'),context_seconds=plan['context'],new_seconds=plan['seconds'])
         with LOCK:
@@ -1254,7 +1380,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.3.0';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.3.7';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         self.wfile.write(('data: '+json.dumps(obj,ensure_ascii=True)+'\n\n').encode());self.wfile.flush()
@@ -1409,6 +1535,11 @@ class Handler(BaseHTTPRequestHandler):
                     command,names=validate_chat_message(b);mode=b.get('mode','local')
                     screenplay=script_message(command)
                     chosen=[target(p,n) for n in names]
+                    number=retake_number(command) if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') else None
+                    if number:
+                        if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                        item=retake_proposal(p,command,chosen,number,b.get('production_mode'))
+                        e.save_chat(p,e.read_chat(p)+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') else {})})
                     if b.get('reply_only') is True:
                         if mode!='director' or b.get('production_mode') is not None or b.get('creative_workflow') is not None:raise ValueError('Text retry requires Director mode.')
                         if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
@@ -1536,7 +1667,10 @@ class Handler(BaseHTTPRequestHandler):
                     h=e.read_chat(p);names=list(dict.fromkeys(draft['references']+([draft['source']] if draft.get('source') else [])))
                     instruction='Revise the previous production proposal according to this instruction only: '+correction.strip()
                     revision=director_plan(p,instruction,[target(p,x) for x in names],h,previous=draft)
-                    merged=dict(draft,**revision)
+                    if draft.get('retake_of'):
+                        if not isinstance(revision.get('prompt'),str) or not revision['prompt'].strip():raise ValueError('Director did not return a revised prompt. Existing proposal retained.')
+                        merged=dict(draft,prompt=revision['prompt'],message='Retake prompt revised. Engine, timing, format and references remain unchanged. Review before generating.',correction=draft.get('correction','')+'\n'+correction.strip())
+                    else:merged=dict(draft,**revision)
                     merged.pop('clip_number',None)
                     if draft.get('clip_number'):merged['clip_number']=draft['clip_number']
                     for k in ('model','image_model','image_ratio'): 
@@ -1579,6 +1713,10 @@ class Handler(BaseHTTPRequestHandler):
                     if ext:tid=e.submit_extension(KEYS['argo'],vids[0],prompt,sec,res,'forward',context,imgs,voices,True)
                     else:tid=e.submit(KEYS['argo'],model,prompt,sec,res,ratio,imgs,b.get('input_mode','reference'),voices,video_refs=vids)
                     e.job_path(tid);row={'task_id':tid,'submitted_at':time.time(),'model':'seedance-2.5' if ext else model,'seconds':sec,'resolution':res,'estimated_usd':estimate,'time':time.strftime('%Y-%m-%d %H:%M:%S'),'kind':'extension' if ext else 'generation','prompt':prompt}
+                    row['ratio']=ratio
+                    direct={'action':'extend' if ext else 'video','model':row['model'],'seconds':sec,'resolution':res,'ratio':ratio,'input_mode':'reference' if ext else b.get('input_mode','reference'),'prompt':prompt}
+                    if ext:direct.update(source=vids[0].name,direction='forward',context=context)
+                    row['production']=production_snapshot(direct,[x.name for x in chosen if not ext or x!=vids[0]],prompt)
                     number=prompt_clip_number(prompt)
                     if number:row['clip_number']=number
                     if ext:row.update({'source':vids[0].name,'direction':'forward','context_seconds':context,'new_seconds':sec})
@@ -1591,9 +1729,11 @@ class Handler(BaseHTTPRequestHandler):
                     prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
                     old=next((x for x in (p/'Media').glob(prefix+tid+'*.mp4') if x.is_file() and not x.is_symlink() and (x.stem==prefix+tid or re.fullmatch(re.escape(prefix+tid)+r'_[0-9a-f]{8}',x.stem))),None)
                     if old:return self.reply({'name':old.name})
-                    if str(e.status(KEYS['argo'],tid).get('status')).lower()!='done':raise ValueError('Generation is not ready.')
+                    completed=e.status(KEYS['argo'],tid)
+                    if str(completed.get('status')).lower()!='done':raise ValueError('Generation is not ready.')
                     dest=e.download(KEYS['argo'],tid,e.unique(p/'Media',prefix+tid,'.mp4'))
-                    with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a') as f:f.write(json.dumps({'task_id':tid,'saved':dest.name,**({'extension':dest.name} if prefix=='extension_' else {})})+'\n')
+                    receipt=provider_usage(completed)
+                    with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a') as f:f.write(json.dumps({'task_id':tid,'saved':dest.name,**({'extension':dest.name} if prefix=='extension_' else {}),**({'provider_usage':receipt} if receipt else {})})+'\n')
                     return self.reply({'name':dest.name})
                 return self.reply({'error':'Not found'},404)
         except PermissionError as ex:self.reply({'error':error_text(ex)},403)
