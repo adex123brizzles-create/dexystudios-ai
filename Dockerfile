@@ -10,11 +10,13 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py engine.py start_web.py Caddyfile studio_web.py studio.html ./
-COPY studio-5.4.5.patch ./
+COPY studio-5.4.5.patch studio-5.4.6.patch ./
 # Apply only the reviewed delta to the already published 5.4.4 backend.
 RUN echo '56da5bca2a59f4219fd4ec8894529a343898187212287f61ed1b47a746870816  studio_web.py' | sha256sum -c - \
     && patch --batch --forward --fuzz=0 studio_web.py studio-5.4.5.patch \
-    && echo 'ce2def424bdda54451660aab2a9b19dccb0634ec043a136e708bd953555b6551  studio_web.py' | sha256sum -c -
+    && echo 'ce2def424bdda54451660aab2a9b19dccb0634ec043a136e708bd953555b6551  studio_web.py' | sha256sum -c - \
+    && patch --batch --forward --fuzz=0 studio_web.py studio-5.4.6.patch \
+    && echo 'a43d5be772ce2c9db7f0b8e5ecf0bfacb906ad11d456ac31460e0a9da5cb8f35  studio_web.py' | sha256sum -c -
 COPY streamlit-config.toml ./.streamlit/config.toml
 RUN python -m py_compile app.py engine.py start_web.py studio_web.py
 ENV PYTHONUNBUFFERED=1 DEXY_DATA_DIR=/var/data/projects
