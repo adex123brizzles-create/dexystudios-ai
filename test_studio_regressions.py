@@ -409,4 +409,68 @@ class StudioTests(unittest.TestCase):
             self.assertIn(item['approval'],s.PENDING)
         finally:server.shutdown();server.server_close()
 
+    def test_numbered_auto_save_is_idempotent_and_preserves_retakes(self):
+        rows=[
+            {'task_id':'clip18','kind':'generation','prompt':'CLIP 18\nA scene.'},
+            {'task_id':'clip19','kind':'extension','source':'gate.mp4','clip_number':19,'prompt':'CLIP 19\nContinue.'},
+            {'task_id':'retake19','kind':'extension','source':'gate.mp4','clip_number':19,'retake_of':'clip19','prompt':'A revised scene.'},
+            {'task_id':'unknown','kind':'generation','prompt':'A scene without a clip heading.'},
+            {'task_id':'clip20','kind':'generation','prompt':'CLIP 20\nA scene.'},
+        ]
+        for row in rows:
+            journal=self.p/('extensions.jsonl' if row['kind']=='extension' else 'jobs.jsonl')
+            with journal.open('a') as f:f.write(json.dumps(row)+'\n')
+        # A pre-existing video (e.g. imported) must never be replaced.
+        old=self.p/'Media'/'Clip 20.mp4';old.write_bytes(b'original')
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{server.server_port}/studio-api/'
+        def post(path,**data):
+            return requests.post(base+path,headers={'X-Dexy-Request':'1'},json={'project':'Film',**data},timeout=5)
+        def download(key,tid,path):
+            path.write_bytes(tid.encode());return path
+        try:
+            with patch.object(e,'status',return_value={'status':'done'}),patch.object(e,'download',side_effect=download) as get:
+                for task,expected in [('clip18','Clip 18.mp4'),('clip19','Clip 19.mp4'),('retake19','Clip 19 - Take 2.mp4'),('clip20','Clip 20 - Take 2.mp4')]:
+                    reply=post('save',task=task)
+                    self.assertEqual(reply.status_code,200,reply.text)
+                    self.assertEqual(reply.json()['name'],expected)
+                    self.assertEqual((self.p/'Media'/expected).read_bytes(),task.encode())
+                    self.assertEqual(post('save',task=task).json()['name'],expected)
+                self.assertEqual(get.call_count,4)
+                self.assertEqual(old.read_bytes(),b'original')
+                self.assertTrue(post('save',task='unknown').json()['name'].startswith('generated_unknown_'))
+                jobs=s.clip_jobs(self.p)
+                self.assertEqual(jobs['clip18']['clip_number'],18)
+                self.assertEqual(jobs['retake19']['saved'],'Clip 19 - Take 2.mp4')
+                assets={f['name']:f['kind'] for f in s.files(self.p)}
+                self.assertEqual(assets['Clip 18.mp4'],'Generated videos')
+                self.assertEqual(assets['Clip 19.mp4'],'Extensions')
+                self.assertEqual(assets['Clip 20.mp4'],'Imported / other videos')
+                self.assertEqual(post('delete',file='Clip 19.mp4',confirm=True).status_code,200)
+                self.assertEqual(post('save',task='clip19').status_code,400)
+                self.assertEqual(get.call_count,5)
+                self.assertEqual((self.p/'Media'/'Clip 19 - Take 2.mp4').read_bytes(),b'retake19')
+        finally:server.shutdown();server.server_close()
+
+    def test_numbered_save_recovers_reservation_and_existing_legacy_file(self):
+        row={'task_id':'newtask','kind':'generation','clip_number':19}
+        journal=self.p/'jobs.jsonl'
+        journal.write_text(json.dumps(row)+'\n')
+        dest=s.reserve_numbered_output(self.p,'newtask',row,19)
+        self.assertEqual(dest.name,'Clip 19.mp4')
+        saved=s.records(self.p)['newtask']
+        self.assertEqual(saved['save_target'],dest.name)
+        self.assertEqual(s.reserve_numbered_output(self.p,'newtask',saved,19),dest)
+        self.assertIsNone(s.saved_clip(self.p,'newtask',saved))
+        # Simulate crash after atomic download but before saved journal entry.
+        dest.write_bytes(b'already downloaded')
+        self.assertEqual(s.saved_clip(self.p,'newtask',saved),dest.name)
+        self.assertEqual(s.clip_jobs(self.p)['newtask']['saved'],dest.name)
+        legacy=self.p/'Media'/'generated_legacy_abcdef12.mp4';legacy.write_bytes(b'old')
+        old={'task_id':'legacy','kind':'generation','clip_number':18}
+        with journal.open('a') as f:f.write(json.dumps(old)+'\n')
+        self.assertEqual(s.saved_clip(self.p,'legacy',old),legacy.name)
+        self.assertTrue(legacy.exists())
+
 if __name__=='__main__':unittest.main()

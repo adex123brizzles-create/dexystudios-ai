@@ -149,7 +149,8 @@ def import_library_asset(p,source,name):
     folder=p/('Voices' if src.suffix.lower()=='.wav' else 'Media')
     # Preserve the source and avoid redundant copies when an identical asset already exists.
     dest=folder/src.name
-    if dest.exists():
+    reserved={row.get('save_target') for row in records(p).values()}
+    if dest.exists() or dest.name in reserved:
         import hashlib
         def digest(path):
             with path.open('rb') as f:return hashlib.file_digest(f,'sha256').digest()
@@ -164,10 +165,15 @@ def import_library_asset(p,source,name):
 
 def files(p,locator=None):
     result=[]
+    output_kinds={}
+    for row in records(p).values():
+        if row.get('deleted_output') or row.get('kind')=='local_take':continue
+        name=row.get('saved') or row.get('extension') or row.get('save_target')
+        if name:output_kinds[name]='Extensions' if row.get('kind')=='extension' or row.get('source') else 'Generated videos' 
     for sub in ('Media','Voices'):
         for f in (p/sub).iterdir() if (p/sub).is_dir() and not (p/sub).is_symlink() else []:
             if f.is_symlink() or not f.is_file() or f.suffix.lower() not in e.VIDEO|e.IMAGE|{'.wav'}:continue
-            result.append({'name':f.name,'kind':e.media_category(f),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(locator or p.name)+'&file='+quote(f.name)})
+            result.append({'name':f.name,'kind':output_kinds.get(f.name,e.media_category(f)),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(locator or p.name)+'&file='+quote(f.name)})
     return sorted(result,key=lambda x:x['date'],reverse=True)
 
 def global_library(names):
@@ -301,7 +307,7 @@ def clip_jobs(p):
 
 def saved_clip(p,tid,row):
     if row.get('deleted_output'):return None
-    name=row.get('saved') or row.get('extension')
+    name=row.get('saved') or row.get('extension') or row.get('save_target')
     if name:
         try:
             path=target(p,name)
@@ -313,6 +319,35 @@ def saved_clip(p,tid,row):
     candidates=[x for x in (p/'Media').glob(stem+'*.mp4') if x.is_file() and not x.is_symlink() and (x.stem==stem or re.fullmatch(re.escape(stem)+r'_[0-9a-f]{8}',x.stem))]
     # Truncated task IDs cannot safely identify a file absent an explicit saved record.
     return candidates[0].name if len(candidates)==1 and stem==prefix+tid else None
+
+
+def reserve_numbered_output(p,tid,row,number):
+    """Choose a filename without overwriting media or another task's reservation.
+
+    The caller holds LOCK. Reserve before download so repeated requests and
+    interruptions use the same name; download validates and atomically renames.
+    Existing saved files and prior chat references are never renamed.
+    """
+    if type(number) is not int or not 1<=number<=9999:raise ValueError('Invalid clip number.')
+    journal=p/('extensions.jsonl' if row.get('kind')=='extension' or row.get('source') else 'jobs.jsonl')
+    reserved=row.get('save_target')
+    base=f'Clip {number}'
+    if reserved:
+        if not isinstance(reserved,str) or not re.fullmatch(re.escape(base)+r'(?: - Take [1-9][0-9]*)?\.mp4',reserved):
+            raise ValueError('Invalid saved clip filename. No media changed.')
+        return p/'Media'/reserved
+    occupied={x.name.casefold() for x in (p/'Media').iterdir()}
+    for other in records(p).values():
+        occupied.update(n.casefold() for n in (other.get('save_target'),other.get('saved'),other.get('extension')) if isinstance(n,str))
+    n=1
+    while True:
+        name=base+('' if n==1 else f' - Take {n}')+'.mp4'
+        if name.casefold() not in occupied:break
+        n+=1
+    with journal.open('a',encoding='utf-8') as f:
+        f.write(json.dumps({'task_id':tid,'clip_number':number,'save_target':name})+'\n')
+        f.flush();os.fsync(f.fileno())
+    return p/'Media'/name
 
 
 # Durable take metadata is written with the provider task ID in the existing job journal.
@@ -2132,7 +2167,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.4.3';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.4.4';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -2173,7 +2208,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.3'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.4'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -2511,7 +2546,7 @@ class Handler(BaseHTTPRequestHandler):
                     matches=[]
                     for tid,r in records(p).items():
                         prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
-                        if t.name in (r.get('saved'),r.get('extension')) or t.name.startswith(prefix+tid+'_'):
+                        if t.name in (r.get('saved'),r.get('extension'),r.get('save_target')) or t.name.startswith(prefix+tid+'_'):
                             matches.append(tid)
                     if matches:
                         with (p/'jobs.jsonl').open('a') as f:
@@ -2638,13 +2673,22 @@ class Handler(BaseHTTPRequestHandler):
                     if not r:raise ValueError('Unknown task.')
                     if r.get('deleted_output'):raise ValueError('This output was deleted. Automatic retrieval is disabled.')
                     prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
-                    old=next((x for x in (p/'Media').glob(prefix+tid+'*.mp4') if x.is_file() and not x.is_symlink() and (x.stem==prefix+tid or re.fullmatch(re.escape(prefix+tid)+r'_[0-9a-f]{8}',x.stem))),None)
-                    if old:return self.reply({'name':old.name})
+                    old=saved_clip(p,tid,r)
+                    if old:return self.reply({'name':old})
                     completed=e.status(KEYS['argo'],tid)
                     if str(completed.get('status')).lower()!='done':raise ValueError('Generation is not ready.')
-                    dest=e.download(KEYS['argo'],tid,e.unique(p/'Media',prefix+tid,'.mp4'))
+                    number=clip_job_number(r)
+                    if not number:
+                        # Recover a numbered heading only from a linked prior
+                        # approval. No guessing a label for unrelated footage.
+                        try:number=clip_job_number(clip_jobs(p).get(tid,{}))
+                        except (OSError,ValueError,TypeError):number=None
+                    path=reserve_numbered_output(p,tid,r,number) if number else e.unique(p/'Media',prefix+tid,'.mp4')
+                    dest=e.download(KEYS['argo'],tid,path)
                     receipt=provider_usage(completed)
-                    with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a') as f:f.write(json.dumps({'task_id':tid,'saved':dest.name,**({'extension':dest.name} if prefix=='extension_' else {}),**({'provider_usage':receipt} if receipt else {})})+'\n')
+                    row={'task_id':tid,'saved':dest.name,**({'clip_number':number} if number else {}),**({'extension':dest.name} if prefix=='extension_' else {}),**({'provider_usage':receipt} if receipt else {})}
+                    with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
+                        f.write(json.dumps(row)+'\n');f.flush();os.fsync(f.fileno())
                     return self.reply({'name':dest.name})
                 return self.reply({'error':'Not found'},404)
         except PermissionError as ex:self.reply({'error':error_text(ex)},403)
