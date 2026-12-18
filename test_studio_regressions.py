@@ -190,4 +190,83 @@ class StudioTests(unittest.TestCase):
         with patch.object(e,'info',return_value={'duration':15,'audio':True}):
             with self.assertRaises(ValueError):s.role_selection(self.p,'Extend only the 15 second clip, other video is for voice reference',[a,b],[])
 
+    def test_many_video_roles_ignore_unselected_video(self):
+        names=['one.mp4','two.mp4','three.mp4','four.mp4']
+        vids=[]
+        for n in names:
+            v=self.p/'Media'/n;v.write_bytes(b'fake');vids.append(v)
+        with patch.object(e,'info',return_value={'duration':20,'audio':True}):
+            roles=s.role_selection(self.p,'Extend the third video',vids,[])
+            self.assertEqual(roles['extension_source'],'three.mp4')
+            self.assertEqual(roles['voice_sources'],[])
+            item=s.prepare_voice_extension(self.p,roles,'CLIP 4\nDURATION: 15 seconds.\nHe walks away.',[])
+            self.assertEqual(item['proposal']['source'],'three.mp4')
+            self.assertEqual(item['proposal']['references'],[])
+            self.assertEqual(item['proposal']['seconds'],15)
+            self.assertIn(item['approval'],s.PENDING)
+        self.assertFalse(s.ACTIVE)
+
+    def test_separate_attachment_batches_recovered(self):
+        ext=self.p/'Media'/'scene.mp4';ext.write_bytes(b'x')
+        voice=self.p/'Media'/'speech.mp4';voice.write_bytes(b'x')
+        h=[{'role':'user','text':'Attached reference media.','attachments':[ext.name]},
+           {'role':'assistant','text':'Saved'},
+           {'role':'user','text':'Attached reference media.','attachments':[voice.name]},
+           {'role':'assistant','text':'Saved'}]
+        with patch.object(e,'info',side_effect=lambda p:{'duration':15 if p==ext else 30,'audio':True}):
+            roles=s.role_selection(self.p,'Extend only the 15 second clip, other video is for voice reference',[],h)
+        self.assertEqual(roles['extension_source'],ext.name)
+        self.assertEqual(roles['voice_sources'],[voice.name])
+
+    def test_explicit_audio_sources_and_saved_images(self):
+        names=['first.mp4','second.mp4','third.mp4','ignored.mp4']
+        for n in names:(self.p/'Media'/n).write_bytes(b'x')
+        roles=s.role_selection(self.p,'CLIP 5\nDEXY: Hello.\nBAYO: Hi.',[s.target(self.p,'dexy.jpg')],[],
+            {'extension_source':names[0],'voice_sources':names[1:3]})
+        import wave
+        def fake_extract(p,source,aliases,*args):
+            alias='Dexy' if source.name==names[1] else 'Bayo'
+            n=alias+'.wav'
+            with wave.open(str(self.p/'Voices'/n),'wb') as w:
+                w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(b'\x00\x00'*72000)
+            return ([{'name':n,'alias':alias,'source':source.name,'start':0,'end':3}], [{'alias':a,'reason':'Not found'} for a in aliases if a!=alias])
+        with patch.object(e,'info',return_value={'duration':15,'audio':True}),patch.object(s,'voice_candidates',side_effect=fake_extract) as extract:
+            item=s.prepare_voice_extension(self.p,roles,'CLIP 5\nDURATION: 15 seconds.\nDEXY: Hello.\nBAYO: Hi.',[])
+        self.assertEqual([x.args[1].name for x in extract.call_args_list],names[1:3])
+        self.assertEqual(item['proposal']['source'],names[0])
+        self.assertEqual(set(item['proposal']['references']),{'dexy.jpg','Dexy.wav','Bayo.wav'})
+        self.assertIn(item['approval'],s.PENDING)
+
+    def test_older_chat_missing_pair_recovers_as_picker_not_400(self):
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{server.server_port}'
+        e.save_chat(self.p,[{'role':'user','text':'Extend only the 15 second clip, other video is for voice reference','attachments':[]},{'role':'assistant','text':'Send the script.'}])
+        prompt='CLIP 19\nDURATION: 15 seconds.\nDEXY: Let us go.\nBAYO: Okay.'
+        try:
+            with patch.object(s,'director_plan',side_effect=AssertionError('role request reached planner')):
+                reply=requests.post(base+'/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':prompt,'files':[],'mode':'director'},timeout=3)
+            self.assertEqual(reply.status_code,200,reply.text)
+            item=e.read_chat(self.p)[-1]
+            self.assertTrue(item['voice_extension']['awaiting_selection'])
+            self.assertEqual(item['voice_extension']['scene_prompt'],prompt)
+            self.assertTrue(reply.json()['keep_references'])
+            self.assertFalse(s.PENDING)
+            # Select an already-saved video without reattaching it or uploading.
+            with patch.object(e,'info',return_value={'duration':15,'audio':True}):
+                reply=requests.post(base+'/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':prompt,'files':[],'mode':'director','reference_roles':{'extension_source':'gate.mp4','voice_sources':[]}},timeout=3)
+            self.assertEqual(reply.status_code,200,reply.text)
+            item=e.read_chat(self.p)[-1]
+            self.assertEqual(item['proposal']['source'],'gate.mp4')
+            self.assertEqual(item['proposal']['references'],[])
+            self.assertIn(item['approval'],s.PENDING)
+        finally:server.shutdown();server.server_close()
+    
+    def test_roles_persist_across_follow_up_and_preserve_sources(self):
+        for n in ['extend.mp4','unused.mp4','third.mp4']:(self.p/'Media'/n).write_bytes(b'x')
+        roles=s.role_selection(self.p,'Extend the first video',[s.target(self.p,n) for n in ['extend.mp4','unused.mp4','third.mp4']],[])
+        h=[{'role':'assistant','text':'Selected','voice_extension':roles},{'role':'user','text':'Attached media.','attachments':[]},{'role':'assistant','text':'Saved'}]
+        self.assertEqual(s.pending_voice_roles(h),roles)
+        self.assertIsNone(s.pending_voice_roles(h+[{'role':'assistant','text':'Review','proposal':{ 'action':'extend'}}]))
+    
 if __name__=='__main__':unittest.main()
