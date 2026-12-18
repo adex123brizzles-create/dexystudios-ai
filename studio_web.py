@@ -1039,76 +1039,190 @@ def role_video_candidates(p,chosen,history):
             if path not in singles:singles.append(path)
     return singles
 
+def is_extension_scene(command):
+    return bool(re.search(r'(?im)^\s*(?:duration|format|aspect ratio|clip|scene)\s*[:#0-9]',command) or len(command)>180)
+
+def role_thread(h):
+    """Only unresolved production context; never reuse an earlier finished scene."""
+    out=[]
+    for msg in reversed(h[-60:]):
+        if not isinstance(msg,dict):continue
+        if msg.get('role')=='assistant' and (msg.get('proposal') or msg.get('task_id') or msg.get('approved_proposal')):break
+        out.append(msg)
+    return list(reversed(out))
+
+def role_previous_request(h):
+    return next((m['text'] for m in reversed(role_thread(h)) if m.get('role')=='user' and extension_voice_roles(m.get('text',''))),None)
+
+def role_previous_scene(h,pending=None):
+    if pending and is_extension_scene(pending.get('scene_prompt','')):return pending['scene_prompt']
+    return next((m['text'] for m in reversed(role_thread(h)) if m.get('role')=='user' and is_extension_scene(m.get('text',''))),None)
+
 def character_labels(command,history):
-    # Explicit past extraction requests carry the labels; otherwise recognize
-    # speaker labels in the supplied screenplay. Avoid inventing identities.
-    chosen=[]
-    for msg in reversed(list(history)[-12:]):
+    # Explicit extraction requests carry the labels; otherwise recognize actual
+    # speaker labels rather than screenplay headings.
+    for msg in reversed(list(history)[-30:]):
         if not isinstance(msg,dict) or msg.get('role')!='user':continue
         req=voice_request(msg.get('text',''))
-        if req and req['aliases']:
-            chosen=req['aliases'];break
-    if chosen:return chosen
+        if req and req['aliases']:return req['aliases']
     labels=[]
     for m in re.finditer(r'(?m)^\s*([A-Z][A-Z .-]{1,39}):\s*',command):
         name=m[1].strip()
-        if name in ('DURATION','FORMAT','ASPECT RATIO','STYLE','CONTINUITY','AUDIO','LOCATION','CAMERA','ACTING','STRICT','PERFORMANCE','DIRECTING','SCENE'):continue
+        if re.search(r'\b(?:DURATION|FORMAT|ASPECT|RATIO|STYLE|CONTINUITY|AUDIO|LOCATION|CAMERA|ACTING|STRICT|PERFORMANCE|DIRECTING|DIRECTOR|SCENE|INSTRUCTIONS|SOUND|LIGHTING|ACTION|CHARACTERS|REFERENCE|SETTING|ENDING|SHOT|NOTES)\b',name):continue
         if name not in labels:labels.append(name.title())
     return labels[:6]
 
-def role_selection(p,command,chosen,h,explicit=None,settings=None):
-    """One extension source, any number of candidates; only designated audio
-    sources are analysed, and no other video can enter the provider submission."""
-    vids=role_video_candidates(p,chosen,h)
-    local=[target(p,f['name']) for f in files(p) if Path(f['name']).suffix.lower() in e.VIDEO]
-    q=command.casefold()
-    named=[v for v in local if v.name.casefold() in q]
-    vids=list(dict.fromkeys(vids+named))
+def role_normalize(value):
+    return re.sub(r'[^a-z0-9]+',' ',str(value).casefold()).strip()
+
+def role_descriptions(text,voice=False):
+    """Recognize human-friendly source titles, independently of upload suffixes."""
+    if voice:
+        patterns=[r'\b(?:use|from)\s+(?:the\s+)?([\w .’\'\-]{2,60}?)\s+(?:clip|video)\s+(?:for|as)\s+(?:the\s+)?(?:audio|voice)',
+                  r'\b(?:audio|voice)(?:[- ]only)?\s+reference(?:s)?\s*(?:is|from|:)\s*(?:the\s+)?([\w .’\'\-]{2,60}?)\s+(?:clip|video)\b']
+    else:
+        patterns=[r'\b(?:extend|continue(?: seamlessly)?(?: directly)?)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?([\w .’\'\-]{2,60}?)\s+(?:clip|video)\b',
+                  r'\b(?:final|last|end)\s+frame\s+of\s+(?:the\s+)?([\w .’\'\-]{2,60}?)\s+(?:clip|video)\b']
+    out=[]
+    for pattern in patterns:
+        for m in re.finditer(pattern,text,re.I):
+            value=role_normalize(re.sub(r"[’']s$",'',m[1].strip()))
+            if value and not re.search(r'\b(?:\d+|seconds?|sec|first|second|third|fourth|fifth|last|latest|previous|other|attached|this|that|designated|selected|saved|final frame|last frame|end frame)\b',value):
+                if value not in out:out.append(value)
+    return out
+
+def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',voice_intent=''):
+    """Resolve saved media from exact names, clip numbers, measured durations,
+    user-selected references and explicit context. Never analyse unrelated video."""
+    selected=list(dict.fromkeys(v for v in chosen if v.suffix.lower() in e.VIDEO))
+    recent=role_video_candidates(p,chosen,role_thread(h))
+    local=[]
+    for f in files(p):
+        if Path(f['name']).suffix.lower() not in e.VIDEO:continue
+        try:local.append(target(p,f['name']))
+        except ValueError:continue
+    q=command.casefold();voice_text=voice_intent or command
+    vids=list(dict.fromkeys(selected+recent+[v for v in local if v.name.casefold() in q]))
     settings=settings or {}
     refs=list(dict.fromkeys(v.name for v in chosen if v.suffix.lower() in e.IMAGE|{'.wav'}))
     def make(source,voices):
         if source.suffix.lower() not in e.VIDEO or any(v.suffix.lower() not in e.VIDEO or v==source for v in voices):raise ValueError('Choose distinct saved videos for extension and audio reference.')
         return {'extension_source':source.name,'voice_sources':[v.name for v in voices],
                 'voice_source':voices[0].name if len(voices)==1 else None,
-                'aliases':character_labels(command,h),'references':refs,'candidate_videos':[v.name for v in vids],
-                'settings':settings}
+                'aliases':character_labels(scene_text or command,h),'references':refs,'candidate_videos':[v.name for v in list(dict.fromkeys(vids+[source]+voices))],
+                'settings':settings,'role_request':command,'voice_request_text':voice_text if extension_voice_roles(voice_text) else ''}
     if explicit is not None:
         if not isinstance(explicit,dict):raise ValueError('Invalid reference roles.')
         names=explicit.get('voice_sources',[])
         if not isinstance(names,list) or len(names)>70 or any(not isinstance(n,str) for n in names):raise ValueError('Invalid audio-source selection.')
         source=target(p,explicit.get('extension_source'))
         return make(source,[target(p,n) for n in dict.fromkeys(names)])
-    # Exact filename adjacent to the extend verb wins, then an explicitly
-    # specified input duration. No guessing between equally long clips.
-    m=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(\d{1,3})(?:[- ]second|\s*s(?:ec(?:ond)?s?)?\b)',q,re.I)
-    matches=[]
-    for v in vids:
-        index=q.find(v.name.casefold())
-        if index>=0 and re.search(r'\b(?:extend|continue)\b',q[max(0,index-75):index]) and not re.search(r'\b(?:voice|audio)\b',q[max(0,index-45):index]):matches.append(v)
-    if len(matches)!=1 and m:
-        length=int(m[1]);matches=[]
-        for v in vids:
-            try:
-                if abs(e.info(v)['duration']-length)<1:matches.append(v)
-            except (OSError,ValueError,RuntimeError):continue
-    if len(matches)!=1 and vids:
-        ordinal=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:the\s+)?(first|second|third|fourth|fifth|last)\b',q)
+    # Exact current filename declarations, then numbered takes, duration, and context.
+    before_audio=re.split(r'(?:[.;\n]|,)?\s*(?:the\s+)?(?:other|remaining|second|another)\s+(?:video|clip)\s+(?:is|for|as)',q,maxsplit=1)[0]
+    matches=[v for v in local if v.name.casefold() in before_audio and re.search(r'\b(?:extend|continue)\b',before_audio[:before_audio.find(v.name.casefold())])]
+    number=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',q,re.I)
+    duration=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(\d{1,3})(?:[- ]second|\s*s(?:ec(?:ond)?s?)?\b)',q,re.I)
+    descriptions=role_descriptions(command)+role_descriptions(scene_text)
+    next_number=prompt_clip_number(scene_text)
+    jobs=None
+    def numbered(n,pool):
+        nonlocal jobs
+        if jobs is None:jobs=clip_jobs(p)
+        found=[];approved=[]
+        for tid,row in jobs.items():
+            if clip_job_number(row)!=n:continue
+            name=saved_clip(p,tid,row)
+            if not name:continue
+            try:v=target(p,name)
+            except ValueError:continue
+            if v not in pool:continue
+            if v not in found:found.append(v)
+            if row.get('review_status')=='approved' and v not in approved:approved.append(v)
+        return approved if len(approved)==1 else found
+    if number and not matches:
+        matches=numbered(clip_int(number[1]),local)
+        if not matches:raise ValueError('I could not find a saved take for that clip number.')
+    measured={}
+    def duration_matches(pool):
+        out=[]
+        for v in pool:
+            if v not in measured:
+                try:measured[v]=e.info(v)['duration']
+                except (OSError,ValueError,RuntimeError):measured[v]=None
+            if measured[v] is not None and abs(measured[v]-int(duration[1]))<1:out.append(v)
+        return out
+    if not matches and duration:
+        # The crucial fallback: inspect saved project media even when the
+        # composer and old chat attachments are empty. No cloud analysis needed.
+        groups=(selected,local) if descriptions or next_number else (selected,vids,local)
+        for group in groups:
+            matches=duration_matches(group)
+            if matches:break
+        if not matches:raise ValueError('I could not find a readable saved video matching that duration.')
+    if not matches and not duration and not number:
+        ordinal=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:the\s+)?(first|second|third|fourth|fifth|last|latest|most recent)\b',q)
         if ordinal:
-            i={'first':0,'second':1,'third':2,'fourth':3,'fifth':4,'last':-1}[ordinal[1]]
-            if -len(vids)<=i<len(vids):matches=[vids[i]]
-    if len(matches)!=1 and len(vids)==1 and not m:matches=vids
-    if len(matches)!=1:raise ValueError('Choose which saved video to extend.')
-    source=matches[0];others=[v for v in vids if v!=source];voices=[]
-    if extension_voice_roles(command):
-        # Individual filename declarations, or an explicit "other(s)" role.
-        for v in others:
-            if v.name.casefold() in q:
-                i=q.find(v.name.casefold())
-                if re.search(r'\b(?:voice|audio)\b',q[max(0,i-65):i]+q[i+len(v.name):i+len(v.name)+65]):voices.append(v)
+            if ordinal[1] in ('last','latest','most recent') and not selected:
+                if local:matches=[local[0]]
+            else:
+                pool=selected or vids
+                i={'first':0,'second':1,'third':2,'fourth':3,'fifth':4,'last':-1,'latest':-1,'most recent':-1}[ordinal[1]]
+                if -len(pool)<=i<len(pool):matches=[pool[i]]
+    # Scene continuity is meaningful when duration alone yields multiple takes.
+    pool=matches or selected or vids or local
+    if len(matches)!=1 and descriptions:
+        # Match human-friendly source titles against filenames first, then
+        # recorded take prompts. A unique strong match is enough for review.
+        for desc in descriptions:
+            hits=[v for v in pool if ' '+desc+' ' in ' '+role_normalize(v.stem)+' ']
+            if len(hits)==1:matches=hits;break
+            if len(hits)>1:pool=hits;matches=hits;continue
+            if jobs is None:jobs=clip_jobs(p)
+            hits=[]
+            for tid,row in jobs.items():
+                name=saved_clip(p,tid,row)
+                if name and ' '+desc+' ' in ' '+role_normalize(row.get('prompt',''))+' ':
+                    hits.extend(v for v in pool if v.name==name and v not in hits)
+            if len(hits)==1:matches=hits;break
+            if len(hits)>1:pool=hits;matches=hits
+    if len(matches)!=1 and next_number and next_number>1:
+        prior=numbered(next_number-1,pool)
+        if len(prior)==1:matches=prior
+    if len(matches)>1 and not selected and not descriptions and not number and not next_number:
+        recent_hits=[v for v in matches if v in recent]
+        if len(recent_hits)==1:matches=recent_hits
+    if not matches and not duration and not number and not descriptions and len(pool)==1:matches=pool
+    if len(matches)!=1:
+        if len(matches)>1:raise ValueError('I found multiple saved videos matching the source instruction: '+', '.join(v.name for v in matches[:5])+'.')
+        raise ValueError('I could not uniquely determine the saved video to extend.')
+    source=matches[0];voices=[]
+    # Audio-only roles persist across a short follow-up instruction like
+    # "Extend the 15 sec clip". Do not treat other saved files as audio by default.
+    if extension_voice_roles(voice_text) and not re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q):
+        others=[v for v in (selected or vids) if v!=source]
+        if not others:others=[v for v in local if v!=source]
+        vt=voice_text.casefold()
+        for v in local:
+            if v==source or v.name.casefold() not in vt:continue
+            i=vt.find(v.name.casefold())
+            if re.search(r'\b(?:voice|audio)\b',vt[max(0,i-65):i]+vt[i+len(v.name):i+len(v.name)+65]):voices.append(v)
+        if not voices:
+            for desc in role_descriptions(voice_text,True):
+                hits=[v for v in local if v!=source and ' '+desc+' ' in ' '+role_normalize(v.stem)+' ']
+                if len(hits)==1:voices.extend(hits)
+        # Reuse an explicit earlier extraction target, not a random latest video.
+        if not voices:
+            for msg in reversed(role_thread(h)):
+                if msg.get('role')!='user' or not voice_request(msg.get('text','')):continue
+                names=[v for v in local if v!=source and v.name.casefold() in msg['text'].casefold()]
+                attached=[v for v in local if v!=source and v.name in msg.get('attachments',[])]
+                if len(names)==1:voices=names;break
+                if len(attached)==1:voices=attached;break
         if not voices and len(others)==1:voices=others
-        if not voices and re.search(r'\b(?:all (?:the )?other|remaining|other videos|others)\b',q):voices=others
-        if not voices and not (any(n.lower().endswith('.wav') for n in refs) and not re.search(r'\b(?:other|second|another|remaining)\s+(?:video|clip)\b',q)):raise ValueError('Choose which saved videos are audio-only references.')
-    return make(source,voices)
+        if not voices and (selected or vids) and re.search(r'\b(?:all (?:the )?other|remaining|other videos|others)\b',vt):voices=others
+        if not voices and not (any(n.lower().endswith('.wav') for n in refs) and not re.search(r'\b(?:other|second|another|remaining)\s+(?:video|clip)\b',vt)):
+            raise ValueError('I identified '+source.name+' for extension but could not uniquely determine which separate video supplies the voice reference.')
+    return make(source,list(dict.fromkeys(voices)))
 
 def pending_voice_roles(h):
     if not h:return None
@@ -1127,7 +1241,7 @@ def role_picker(p,chosen,h,command,reason,prior=None,settings=None):
     # random Library file is the intended clip.
     candidate=list(dict.fromkeys([v.name for v in videos]+prior.get('candidate_videos',[])))
     return {'role':'assistant','text':reason+' Select the extension source and any optional audio-only videos from the saved media below. No reupload or generation is needed.',
-            'voice_extension':dict(prior,awaiting_selection=True,candidate_videos=candidate,references=refs,scene_prompt=command,settings=settings or prior.get('settings',{}))}
+            'voice_extension':dict(prior,awaiting_selection=True,candidate_videos=candidate,references=refs,scene_prompt=command if is_extension_scene(command) else role_previous_scene(h,prior) or command,role_request=command if extension_intent(command) and not is_extension_scene(command) else prior.get('role_request',''),voice_request_text=command if extension_voice_roles(command) else prior.get('voice_request_text') or role_previous_request(h) or '',settings=settings or prior.get('settings',{}))}
 
 def prepare_voice_extension(p,roles,command,h,emit=None):
     source=target(p,roles['extension_source'])
@@ -1935,7 +2049,7 @@ def start_director(p,plan):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.4.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.4.2';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -1976,7 +2090,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/studio-api/balance':
@@ -2034,47 +2148,58 @@ class Handler(BaseHTTPRequestHandler):
         if mode=='director' and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('attachments_only'):
             h=e.read_chat(p);cfg=b.get('production_mode') or {};explicit=b.get('reference_roles')
             pending=pending_voice_roles(h)
-            scene=bool(re.search(r'(?im)^\s*(?:duration|format|aspect ratio|clip|scene)\s*[:#0-9]',command) or len(command)>180)
+            scene=is_extension_scene(command)
+            direct=bool(re.match(r'^\s*(?:(?:please|can you|could you|i want you to)\s+)*(?:extend|continue\s+(?:from|the|only))\b',command,re.I))
             selected_videos=[x for x in chosen if x.suffix.lower() in e.VIDEO]
-            # Older conversations predate structured role state. Recover an
-            # explicit user request, not the assistant's unverified promise.
-            older=None
-            if scene and not pending and not explicit and not cfg and not voice_request(command):
-                for msg in reversed(h[-30:]):
-                    if msg.get('role')=='assistant' and (msg.get('proposal') or msg.get('task_id')):break
-                    if msg.get('role')=='user' and extension_voice_roles(msg.get('text','')):
-                        older=msg['text'];break
+            older=role_previous_request(h)
+            # Keep approved-take commands on their existing dedicated route.
+            approved=bool(re.match(r'^\s*(?:please\s+)?(?:extend|continue)\s+(?:from\s+)?(?:the\s+)?approved\b',command,re.I))
             fresh=bool(re.search(r'\b(?:new generation|new video|start over|cancel (?:the )?extension|do not extend)\b',command,re.I) and not extension_intent(command.replace('do not extend','').replace('cancel the extension','').replace('cancel extension','')))
-            role_flow=(explicit is not None or cfg.get('action')=='extend' and len(selected_videos)!=1
+            role_flow=(explicit is not None or cfg.get('action')=='extend'
                        or extension_voice_roles(command)
+                       or direct and not approved
                        or extension_intent(command) and len(selected_videos)>1
-                       or pending and (scene or extension_intent(command) or pending.get('awaiting_aliases'))
-                       or older)
+                       or pending and (scene or direct or pending.get('awaiting_aliases'))
+                       or older and scene and not voice_request(command))
             if role_flow and not fresh and cfg.get('action') not in ('image','video'):
-                roles=None;intent=older or command
-                if pending and not explicit and not pending.get('awaiting_selection') and (scene or not extension_voice_roles(command)):
+                original_command=command;roles=None
+                # A short source clarification should reuse the recent scene,
+                # not discard it or force the user to paste the script again.
+                actual_scene=command if scene else role_previous_scene(h,pending) if pending or older else None
+                if b.get('reference_roles_only') is True:actual_scene=None
+                intent=command if direct or extension_voice_roles(command) else (pending or {}).get('role_request') or older or command
+                prior_voice=command if extension_voice_roles(command) else (pending or {}).get('voice_request_text') or older or ''
+                if pending and not explicit and not pending.get('awaiting_selection') and not direct and not extension_voice_roles(command) and not cfg:
                     roles=dict(pending)
                     if pending.get('awaiting_aliases'):
                         parsed=voice_request('Extract voice samples for '+command)
                         if parsed and parsed['aliases']:roles['aliases']=parsed['aliases']
-                        command=pending.get('scene_prompt') or command
+                        actual_scene=pending.get('scene_prompt') or actual_scene
                 if roles is None:
                     try:
-                        roles=role_selection(p,intent,chosen,h,explicit,cfg or (pending or {}).get('settings'))
+                        roles=role_selection(p,intent,chosen,h,explicit,cfg or (pending or {}).get('settings'),actual_scene or '',prior_voice)
+                        if pending:
+                            for n in pending.get('references',[]):
+                                try:target(p,n)
+                                except ValueError:continue
+                                if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and n not in roles['references']:roles['references'].append(n)
                     except ValueError as ex:
-                        item=role_picker(p,chosen,h,command,str(ex),pending,cfg)
-                        e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+                        item=role_picker(p,chosen,h,original_command,str(ex),pending,cfg)
+                        e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':names},item])
                         return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
-                # Preserve actual selected assets and exact roles across turns.
                 roles['awaiting_selection']=False
                 resolved_names=list(dict.fromkeys(names+[roles['extension_source']]+roles.get('voice_sources',[])))
-                if b.get('reference_roles_only') is True or (not scene and explicit is None and not cfg and not (pending and pending.get('awaiting_aliases'))):
+                if not actual_scene and not cfg:
                     voice_text=', '.join(roles.get('voice_sources',[])) or 'none'
-                    item={'role':'assistant','text':f"Extension source: {roles['extension_source']}. Audio-only videos: {voice_text}. Other videos will be excluded. Send the next scene instructions, or change the roles below.",'voice_extension':roles}
-                    e.save_chat(p,h+[{'role':'user','text':command,'attachments':resolved_names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+                    item={'role':'assistant','text':f"Automatically selected {roles['extension_source']} for extension. Audio-only videos: {voice_text}. Other videos will be excluded. Tell me what happens next; or change the roles if needed.",'voice_extension':roles}
+                    e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+                # Explicit role-only confirmation can include UI settings.
+                if b.get('reference_roles_only') is True:
+                    item={'role':'assistant','text':'Selected '+roles['extension_source']+' for extension. Tell me what happens next.','voice_extension':roles}
+                    e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
                 emit=self.stream_emitter() if b.get('stream') is True else None
-                item=prepare_voice_extension(p,roles,command,h,emit)
-                e.save_chat(p,h+[{'role':'user','text':command,'attachments':resolved_names},item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
+                item=prepare_voice_extension(p,roles,actual_scene or original_command,h,emit)
+                e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
             if not cfg:
                 item=reuse_production(p,command,h)
                 if item is not None:

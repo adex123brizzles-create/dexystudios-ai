@@ -269,4 +269,72 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(s.pending_voice_roles(h),roles)
         self.assertIsNone(s.pending_voice_roles(h+[{'role':'assistant','text':'Review','proposal':{ 'action':'extend'}}]))
     
+    def test_auto_saved_video_duration_with_empty_attachment_history(self):
+        for name in ['chosen_scene.mp4','another_scene.mp4','third_scene.mp4']:(self.p/'Media'/name).write_bytes(b'test video')
+        def meta(path):return {'duration':15 if Path(path).name=='chosen_scene.mp4' else 30,'audio':True}
+        with patch.object(e,'info',side_effect=meta):
+            roles=s.role_selection(self.p,'Extend the 15 sec clip',[],[])
+        self.assertEqual(roles['extension_source'],'chosen_scene.mp4')
+        self.assertEqual(roles['voice_sources'],[])
+        self.assertEqual(s.PENDING,{})
+
+    def test_duration_and_human_source_title_resolve_ties(self):
+        for name in ['room_scene_1234abcd.mp4','gatekeeper_chases_visitor_a1b2c3d4.mp4','arrival_5678abcd.mp4']:(self.p/'Media'/name).write_bytes(b'fake')
+        prompt="CLIP 4\nDURATION: 30 seconds.\nContinue seamlessly from the final frame of the gatekeeper's clip."
+        with patch.object(e,'info',return_value={'duration':15,'audio':True}):
+            roles=s.role_selection(self.p,'Extend the 15 sec clip',[],[],scene_text=prompt)
+            self.assertEqual(roles['extension_source'],'gatekeeper_chases_visitor_a1b2c3d4.mp4')
+            # Identically long unrelated saved videos must not silently win.
+            with self.assertRaises(ValueError):s.role_selection(self.p,'Extend the 15 sec clip',[],[])
+
+    def test_followup_uses_saved_prompt_and_explicit_voice_source_without_selector(self):
+        source=self.p/'Media'/'scene_ending.mp4';source.write_bytes(b'fake')
+        voice=self.p/'Media'/'conversation.mp4';voice.write_bytes(b'fake')
+        (self.p/'Media'/'unrelated.mp4').write_bytes(b'fake')
+        history=[{'role':'user','text':'Extract voice samples for Alex and Ben from conversation.mp4','attachments':[]},
+            {'role':'assistant','text':'Ready.'},{'role':'user','text':'Extend only the 15 second clip, other video is for voice reference','attachments':[]},
+            {'role':'assistant','text':'Send the script.'}]
+        prompt='CLIP 4\nDURATION: 15 seconds.\nALEX: Let us go.\nBEN: Okay.\nACTING AND CAMERA: Natural.\nSTRICT CONTINUITY: Same clothes.'
+        history.extend([{'role':'user','text':prompt,'attachments':[]},
+            {'role':'assistant','text':'Choose a saved video.','voice_extension':{'awaiting_selection':True,'scene_prompt':prompt,'candidate_videos':[],'references':[]}}])
+        e.save_chat(self.p,history)
+        import wave
+        def fake_extract(p,source,aliases,*args):
+            self.assertEqual(source.name,'conversation.mp4')
+            self.assertEqual(aliases,['Alex','Ben'])
+            samples=[]
+            for alias in aliases:
+                n=alias+'.wav'
+                with wave.open(str(self.p/'Voices'/n),'wb') as w:
+                    w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(b'\x00\x00'*72000)
+                samples.append({'name':n,'alias':alias,'source':source.name,'start':0,'end':3})
+            return samples,[]
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{server.server_port}'
+        try:
+            with patch.object(e,'info',side_effect=lambda path:{'duration':15 if Path(path).name=='scene_ending.mp4' else 30,'audio':True}),patch.object(s,'voice_candidates',side_effect=fake_extract) as extract,patch.object(s,'director_plan',side_effect=AssertionError('unexpected planner')):
+                reply=requests.post(base+'/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':'Extend the 15 sec clip','files':[],'mode':'director'},timeout=5)
+            self.assertEqual(reply.status_code,200,reply.text)
+            item=e.read_chat(self.p)[-1]
+            self.assertEqual(extract.call_count,1)
+            self.assertEqual(item['proposal']['source'],source.name)
+            self.assertEqual(item['proposal']['prompt'],prompt)
+            self.assertEqual(item['proposal']['references'],['Alex.wav','Ben.wav'])
+            self.assertEqual(item['proposal']['seconds'],15)
+            self.assertIn(item['approval'],s.PENDING)
+            self.assertFalse(s.ACTIVE)
+        finally:server.shutdown();server.server_close()
+
+    def test_automatic_source_number_prior_registered_take(self):
+        for name in ['previous_take.mp4','other_take.mp4']:(self.p/'Media'/name).write_bytes(b'fake')
+        jobs={'job1':{'saved':'previous_take.mp4','clip_number':3,'review_status':'approved'},'job2':{'saved':'other_take.mp4','clip_number':2,'review_status':'approved'}}
+        with patch.object(e,'info',return_value={'duration':15,'audio':True}),patch.object(s,'clip_jobs',return_value=jobs):
+            roles=s.role_selection(self.p,'Extend the 15 second clip',[],[],scene_text='CLIP 4\nDURATION: 30 seconds.\nThe next scene begins.')
+        self.assertEqual(roles['extension_source'],'previous_take.mp4')
+
+    def test_scene_headers_are_not_voice_characters(self):
+        prompt='DURATION: 30 seconds.\nALEX: Hi.\nBEN: Hello.\nACTING AND CAMERA: Natural.\nSTRICT CONTINUITY: Same costume.'
+        self.assertEqual(s.character_labels(prompt,[]),['Alex','Ben'])
+
 if __name__=='__main__':unittest.main()
