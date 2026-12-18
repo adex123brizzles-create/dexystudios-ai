@@ -101,4 +101,93 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(e.read_chat(self.p)[-1]['text'],'Finished')
         finally:
             release.set();server.shutdown();server.server_close()
+    def test_multi_voice_intent_explicit_filename(self):
+        q="Extract voice samples for Dexy and Bayo from the source video Gate_Scene_a1b2c3d4.mp4 without generating any new images."
+        self.assertEqual(s.voice_request(q)['aliases'],['Dexy','Bayo'])
+        self.assertEqual(s.voice_request("Extract Dexy and Bayo's voices from the source video gate.mp4")['aliases'],['Dexy','Bayo'])
+        self.assertEqual(s.voice_request("Can you extract Dexy's voice from the previous clip?")['aliases'],['Dexy'])
+        self.assertIsNone(s.voice_request('Generate the next scene using Dexy and Bayo voices'))
+        self.assertEqual(s.voice_source(self.p,[],q.replace('Gate_Scene_a1b2c3d4.mp4','gate.mp4')).name,'gate.mp4')
+        with self.assertRaises(ValueError):s.voice_source(self.p,[],q)
+
+    def test_multi_voice_analysis_and_real_wav_extraction(self):
+        source=self.p/'Media'/'scene.mp4'
+        e.ff(['-f','lavfi','-i','color=c=black:s=320x240:r=24:d=7','-f','lavfi','-i','sine=frequency=400:sample_rate=24000:duration=7','-shortest','-c:v','libx264','-c:a','aac',source],30)
+        segments=[{'alias':'Dexy','start':0.2,'end':3.2,'reason':'Mocked first line'},{'alias':'Bayo','start':3.5,'end':6.5,'reason':'Mocked second line'}]
+        class Reply:
+            status_code=200;ok=True
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def json(self):return {'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps({'segments':segments})}]}}]}
+        with patch.dict(s.KEYS,{'gemini':'test','argo':'test'}),patch.object(e.requests,'post',return_value=Reply()) as post:
+            samples,missing=s.voice_candidates(self.p,source,['Dexy','Bayo'],'Extract voice samples for Dexy and Bayo from scene.mp4','test')
+        self.assertEqual(post.call_count,1)
+        self.assertEqual(post.call_args.kwargs['json']['contents'][0]['parts'][1]['inlineData']['mimeType'],'video/mp4')
+        self.assertFalse(missing)
+        self.assertEqual([x['alias'] for x in samples],['Dexy','Bayo'])
+        for sample in samples:
+            wav=s.target(self.p,sample['name'])
+            self.assertAlmostEqual(e.voice_duration(wav),3,places=1)
+            self.assertIn(wav.name,s.memory(self.p)[sample['alias']])
+
+    def test_voice_http_dispatch_not_chat_planner(self):
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{server.server_port}'
+        fake=[{'name':'dexy.wav','source':'gate.mp4','alias':'Dexy','start':1,'end':4,'reason':'test'},{'name':'bayo.wav','source':'gate.mp4','alias':'Bayo','start':5,'end':8,'reason':'test'}]
+        try:
+            with patch.object(s,'voice_candidates',return_value=(fake,[])) as extract,patch.object(s,'director_plan',side_effect=AssertionError('voice request reached text planner')):
+                reply=requests.post(base+'/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':'Extract voice samples for Dexy and Bayo from the source video gate.mp4 without generating any new images.','files':[],'mode':'director'},timeout=3)
+            self.assertEqual(reply.status_code,200,reply.text)
+            self.assertEqual(reply.json()['references'],['dexy.wav','bayo.wav'])
+            self.assertEqual(extract.call_args.args[2],['Dexy','Bayo'])
+            self.assertEqual(len(e.read_chat(self.p)[-1]['voice_samples']),2)
+        finally:server.shutdown();server.server_close()
+    
+    def test_uncertain_and_overlapping_segments_not_saved(self):
+        segments=[{'alias':'Dexy','start':1,'end':4,'reason':'first'},{'alias':'Bayo','start':2,'end':5,'reason':'second'},{'alias':'Richard','start':None,'end':None,'reason':'uncertain'}]
+        def make_wav(source,start,end,out,clean):out.write_bytes(b'fake WAV')
+        with patch.object(s,'identify_voice_segments',return_value=(segments,10)),patch.object(e,'extract_voice',side_effect=make_wav) as extract:
+            saved,missing=s.voice_candidates(self.p,s.target(self.p,'gate.mp4'),['Dexy','Bayo','Richard'],'extract voices','test')
+        self.assertEqual([x['alias'] for x in saved],['Dexy'])
+        self.assertEqual([x['alias'] for x in missing],['Bayo','Richard'])
+        self.assertEqual(extract.call_count,1)
+
+    def test_two_video_extension_voice_source_is_never_submitted_as_video(self):
+        ext=self.p/'Media'/'housekeeper.mp4';ext.write_bytes(b'extension clip')
+        voice=self.p/'Media'/'arrival.mp4';voice.write_bytes(b'voice clip')
+        h=[{'role':'user','text':'Extract voice samples for Dexy and Bayo from arrival.mp4','attachments':['housekeeper.mp4','arrival.mp4']}]
+        def meta(path):return {'duration':15 if Path(path).name=='housekeeper.mp4' else 30,'audio':True}
+        q='Extend only the 15 second clip, other video is for voice reference'
+        with patch.object(e,'info',side_effect=meta):
+            roles=s.role_selection(self.p,q,[],h)
+        self.assertEqual(roles['extension_source'],'housekeeper.mp4')
+        self.assertEqual(roles['voice_source'],'arrival.mp4')
+        self.assertEqual(roles['aliases'],['Dexy','Bayo'])
+        fake=[]
+        import wave
+        for alias in roles['aliases']:
+            name=alias+'.wav'
+            with wave.open(str(self.p/'Voices'/name),'wb') as w:
+                w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(b'\x00\x00'*72000)
+            s.remember(self.p,alias,[name])
+            fake.append({'name':name,'alias':alias,'source':'arrival.mp4','start':0,'end':3})
+        prompt='CLIP 19\nDURATION: 30 seconds.\nDEXY: Let us go.\nBAYO: Okay.'
+        with patch.object(e,'info',side_effect=meta),patch.object(s,'voice_candidates',return_value=(fake,[])) as extract:
+            item=s.prepare_voice_extension(self.p,roles,prompt,h)
+        self.assertEqual(extract.call_args.args[1].name,'arrival.mp4')
+        plan=item['proposal']
+        self.assertEqual(plan['source'],'housekeeper.mp4')
+        self.assertEqual(plan['seconds'],30)
+        self.assertEqual(plan['references'],['Dexy.wav','Bayo.wav'])
+        self.assertNotIn('arrival.mp4',plan['references'])
+        self.assertIn(item['approval'],s.PENDING)
+        self.assertFalse(s.ACTIVE)
+
+    def test_two_video_extension_ambiguous_duration_does_not_guess(self):
+        a=self.p/'Media'/'a.mp4';a.write_bytes(b'a')
+        b=self.p/'Media'/'b.mp4';b.write_bytes(b'b')
+        with patch.object(e,'info',return_value={'duration':15,'audio':True}):
+            with self.assertRaises(ValueError):s.role_selection(self.p,'Extend only the 15 second clip, other video is for voice reference',[a,b],[])
+
 if __name__=='__main__':unittest.main()
