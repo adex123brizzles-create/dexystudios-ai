@@ -267,7 +267,7 @@ def argo_upload(path,key,model):
     if not 200<=r.status_code<300: raise RuntimeError(f'Reference upload failed: HTTP {r.status_code}')
     return {'url':media}
 
-def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs=()):
+def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs=(),receipt=None):
     validate_video_settings(model,seconds,res,ratio,refs,audio_refs,video_refs,mode)
     c=VIDEO_CAPABILITIES[model]
     if not prompt.strip() or len(prompt)>c['prompt_max']:raise ValueError('Enter a prompt within the model prompt limit.')
@@ -287,7 +287,11 @@ def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs
         else:body['reference_images']=uploaded
     if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
     if video_refs:body['reference_videos']=[argo_video_upload(p,key,model) for p in video_refs]
-    return api(ARGO,'/videos/generations',key,body)['request_id']
+    source_seconds=[info(x)['duration'] for x in video_refs] if receipt is not None else []
+    task=api(ARGO,'/videos/generations',key,body)['request_id']
+    if receipt is not None:
+        receipt.update(endpoint='/videos/generations',model=body['model'],input_mode=mode,output_duration=body.get('duration'),resolution=res,aspect_ratio=body.get('aspect_ratio'),image_count=len(body.get('reference_images',[]))+sum(k in body for k in ('image','start_image','end_image','last_frame')),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=source_seconds)
+    return task
 
 def job_path(job):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}',job): raise ValueError('Invalid task ID.')
@@ -401,7 +405,7 @@ def argo_video_upload(path,key,model='seedance-2.5'):
     if not 200<=r.status_code<300: raise RuntimeError(f'Video upload failed: HTTP {r.status_code}')
     return {'url':media}
 
-def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True):
+def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True,receipt=None):
     if direction not in {'forward','backward'} or not prompt.strip() or int(seconds)!=seconds:
         raise ValueError('Choose a direction, whole-second duration and prompt.')
     path=Path(path); d=info(path)['duration']; context=d if context_seconds is None else float(context_seconds)
@@ -419,7 +423,11 @@ def submit_extension(key,path,prompt,seconds,res,direction='forward',context_sec
         body={'model':'seedance-2.5','omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key)]}
         if refs:body['reference_images']=[argo_upload(p,key,'seedance-2.5') for p in refs]
         if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,'seedance-2.5') for p in audio_refs]
-        return api(ARGO,'/videos/generations',key,body)['request_id']
+        actual_source_duration=info(source)['duration'] if receipt is not None else None
+        task=api(ARGO,'/videos/generations',key,body)['request_id']
+        if receipt is not None:
+            receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration],original_source_seconds=d,trimmed=source!=path)
+        return task
 
 def combine_extension(original,extension,out,direction='forward',allow_reencode=False):
     # Match the original display dimensions and fps. Keep originals; no artificial dissolve.
