@@ -405,12 +405,30 @@ def argo_video_upload(path,key,model='seedance-2.5'):
     if not 200<=r.status_code<300: raise RuntimeError(f'Video upload failed: HTTP {r.status_code}')
     return {'url':media}
 
-def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True,receipt=None):
+def extension_visual_durations(source, context, video_refs):
+    source=Path(source).resolve(); paths=[Path(v).resolve() for v in video_refs]
+    if len(paths)>9 or len(set(paths))!=len(paths) or source in paths:
+        raise ValueError('Choose one extension source and up to nine distinct visual reference videos.')
+    durations=[]
+    for v in paths:
+        if v.suffix.lower() not in {'.mp4','.mov'} or not 0<v.stat().st_size<=100*1024*1024:
+            raise ValueError('Visual video references must be MP4 or MOV up to 100 MiB.')
+        d=info(v)['duration']
+        if not math.isfinite(d) or not 2<=d<=30:
+            raise ValueError('Each visual video reference must be 2–30 seconds.')
+        durations.append(d)
+    if context+sum(durations)>30:
+        raise ValueError('Extension source context plus visual video references must total 30 seconds or less. Reduce source context or trim visual references. Voice-only videos do not count toward this limit.')
+    return durations
+
+def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True,receipt=None,video_refs=()):
     if direction not in {'forward','backward'} or not prompt.strip() or int(seconds)!=seconds:
         raise ValueError('Choose a direction, whole-second duration and prompt.')
     path=Path(path); d=info(path)['duration']; context=d if context_seconds is None else float(context_seconds)
     if context>d+.01: raise ValueError('Context cannot exceed original duration.')
-    extension_estimate(context,seconds,res)
+    visual_durations=extension_visual_durations(path,context,video_refs)
+    extension_estimate(context+sum(visual_durations),seconds,res)
+    if len(refs)+len(audio_refs)+len(video_refs)+1>50:raise ValueError('At most 50 total extension references.')
     if len(refs)>30: raise ValueError('At most 30 image references.')
     validate_voice_refs('seedance-2.5',audio_refs,refs,'reference')
     with tempfile.TemporaryDirectory() as td:
@@ -420,13 +438,14 @@ def submit_extension(key,path,prompt,seconds,res,direction='forward',context_sec
             start=max(0,d-context) if direction=='forward' else 0
             # Avoid rounding above the provider's 30-second ceiling.
             ff(['-ss',start,'-i',path,'-t',min(context,29.9),'-map','0:v:0','-map','0:a:0?','-vf','scale=trunc(iw/2)*2:trunc(ih/2)*2',*encode_args(),source])
-        body={'model':'seedance-2.5','omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key)]}
+        actual_source_duration=info(source)['duration'] if source!=path else context
+        extension_visual_durations(path,actual_source_duration,video_refs)
+        body={'model':'seedance-2.5','omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key)]+[argo_video_upload(v,key) for v in video_refs]}
         if refs:body['reference_images']=[argo_upload(p,key,'seedance-2.5') for p in refs]
         if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,'seedance-2.5') for p in audio_refs]
-        actual_source_duration=info(source)['duration'] if receipt is not None else None
         task=api(ARGO,'/videos/generations',key,body)['request_id']
         if receipt is not None:
-            receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration],original_source_seconds=d,trimmed=source!=path)
+            receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration]+visual_durations,original_source_seconds=d,trimmed=source!=path)
         return task
 
 def combine_extension(original,extension,out,direction='forward',allow_reencode=False):

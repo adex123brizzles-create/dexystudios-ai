@@ -337,4 +337,76 @@ class StudioTests(unittest.TestCase):
         prompt='DURATION: 30 seconds.\nALEX: Hi.\nBEN: Hello.\nACTING AND CAMERA: Natural.\nSTRICT CONTINUITY: Same costume.'
         self.assertEqual(s.character_labels(prompt,[]),['Alex','Ben'])
 
+    def test_explicit_visual_and_voice_roles_provider_payload_and_cost(self):
+        import wave
+        names=['source.mp4','visual_a.mp4','visual_b.mp4','speech.mp4','unselected.mp4']
+        for n in names:(self.p/'Media'/n).write_bytes(b'fake')
+        source,va,vb,speech,unused=[s.target(self.p,n) for n in names]
+        durations={source.name:10,va.name:7,vb.name:8,speech.name:25,unused.name:27}
+        def meta(path):return {'duration':durations[Path(path).name],'audio':True}
+        voice=self.p/'Voices'/'Alex.wav'
+        with wave.open(str(voice),'wb') as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(b'\x00\x00'*72000)
+        sample={'name':voice.name,'alias':'Alex','source':speech.name,'start':0,'end':3}
+        prompt='CLIP 4\nDURATION: 15 seconds.\nALEX: Let us go.'
+        selection={'extension_source':source.name,'voice_sources':[speech.name],'visual_sources':[va.name,vb.name]}
+        with patch.object(e,'info',side_effect=meta),patch.object(s,'voice_candidates',return_value=([sample],[])) as extract:
+            roles=s.role_selection(self.p,prompt,[source,va,vb,speech,unused,s.target(self.p,'dexy.jpg')],[],selection,{'context':10,'seconds':15})
+            item=s.prepare_voice_extension(self.p,roles,prompt,[])
+            plan=item['proposal']
+            self.assertEqual(extract.call_args.args[1],speech)
+            self.assertEqual(plan['source'],source.name)
+            self.assertEqual(plan['visual_sources'],[va.name,vb.name])
+            self.assertEqual(set(plan['references']),{va.name,vb.name,voice.name,'dexy.jpg'})
+            self.assertEqual(plan['reference_video_seconds'],25)
+            self.assertAlmostEqual(plan['estimate'],40*e.EXT_RATES['480p'],places=4)
+            self.assertEqual([x['name'] for x in plan['mapping'] if x['kind']=='video'],[source.name,va.name,vb.name])
+            rechecked=s.edited_proposal(self.p,plan,{'prompt':prompt})
+            self.assertEqual(rechecked['visual_sources'],[va.name,vb.name])
+            snapshot=s.production_snapshot(plan,plan['references'],prompt)
+            self.assertEqual(snapshot['visual_sources'],[va.name,vb.name])
+            receipt={}
+            with patch.object(e,'argo_video_upload',side_effect=lambda v,k:{'url':'https://example.test/'+Path(v).name}) as upload,patch.object(e,'argo_upload',return_value={'url':'https://example.test/still'}),patch.object(e,'argo_audio_upload',return_value={'url':'https://example.test/voice'}) as audio,patch.object(e,'api',return_value={'request_id':'job1'}) as api:
+                e.submit_extension('fake',source,prompt,15,'480p',context_seconds=10,refs=[s.target(self.p,'dexy.jpg')],audio_refs=[voice],receipt=receipt,video_refs=[va,vb])
+                self.assertEqual([c.args[0] for c in upload.call_args_list],[source,va,vb])
+                self.assertEqual(audio.call_args.args[0],voice)
+                body=api.call_args.args[3]
+                self.assertEqual(body['omni_reference_task_type'],'extend')
+                self.assertEqual([x['url'] for x in body['reference_videos']],['https://example.test/'+n for n in names[:3]])
+                self.assertEqual(receipt['source_video_seconds'],[10,7,8])
+                self.assertEqual(receipt['video_count'],3)
+                self.assertEqual(receipt['audio_count'],1)
+            with self.assertRaisesRegex(ValueError,'distinct'):
+                s.role_selection(self.p,prompt,[source,va],[],{'extension_source':source.name,'voice_sources':[va.name],'visual_sources':[va.name]})
+            with self.assertRaisesRegex(ValueError,'30 seconds or less'):
+                e.extension_visual_durations(source,20,[va,vb])
+            with self.assertRaisesRegex(ValueError,'additional video'):
+                s.clean_director(self.p,dict(plan,visual_sources=[]),[],prompt)
+        self.assertFalse(s.ACTIVE)
+
+    def test_voice_only_correction_same_duration_as_extension(self):
+        source=self.p/'Media'/'scene_ending.mp4';source.write_bytes(b'fake')
+        voice=self.p/'Media'/'earlier_arrival.mp4';voice.write_bytes(b'fake')
+        prompt='CLIP 4\nDURATION: 15 seconds.\nALEX: Let us go.'
+        e.save_chat(self.p,[{'role':'user','text':'Extend the 15 sec clip','attachments':[source.name]},{'role':'assistant','text':'Send the script.'},{'role':'user','text':prompt,'attachments':[]},{'role':'assistant','text':'Choose a saved video.','voice_extension':{'awaiting_selection':True,'scene_prompt':prompt,'role_request':'Extend the 15 sec clip','candidate_videos':[source.name,voice.name]}}])
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            def meta(path):return {'duration':15 if Path(path).name in (source.name,voice.name) else 30,'audio':True}
+            import wave
+            out=self.p/'Voices'/'Alex.wav'
+            with wave.open(str(out),'wb') as w:
+                w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(b'\x00\x00'*72000)
+            sample={'name':out.name,'alias':'Alex','source':voice.name,'start':0,'end':3}
+            with patch.object(e,'info',side_effect=meta),patch.object(s,'voice_candidates',return_value=([sample],[])) as extract,patch.object(s,'director_plan',side_effect=AssertionError('unexpected planner')):
+                reply=requests.post(f'http://127.0.0.1:{server.server_port}/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':'Earlier arrival file is the source for voice','files':[voice.name],'mode':'director'},timeout=5)
+            self.assertEqual(reply.status_code,200,reply.text)
+            item=e.read_chat(self.p)[-1]
+            self.assertEqual(item['proposal']['source'],source.name)
+            self.assertEqual(item['proposal']['prompt'],prompt)
+            self.assertEqual(item['proposal']['references'],[out.name])
+            self.assertEqual(extract.call_args.args[1],voice)
+            self.assertIn(item['approval'],s.PENDING)
+        finally:server.shutdown();server.server_close()
+
 if __name__=='__main__':unittest.main()
