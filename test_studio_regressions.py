@@ -473,4 +473,142 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(s.saved_clip(self.p,'legacy',old),legacy.name)
         self.assertTrue(legacy.exists())
 
+    def test_project_script_recall_survives_long_history_and_single_scene_updates(self):
+        older='CLIP 18\nDURATION: 15 seconds.\nALEX: I am leaving now.\nBAYO: Please stay with me.\nACTION: They stand at a gate.'
+        next_scene='CLIP 19\nDURATION: 15 seconds.\nALEX: I will return tomorrow.\nACTION: Alex puts on his glasses and walks away.'
+        history=[{'role':'user','text':older+'\n\n'+next_scene}]
+        history.extend({'role':'user' if i%2==0 else 'assistant','text':'Routine conversation '+str(i)} for i in range(40))
+        history.append({'role':'user','text':'CLIP 20\nDURATION: 15 seconds.\nACTION: '+('Scene detail. '*450)})
+        history.append({'role':'assistant','text':'CLIP 19\nDURATION: 15 seconds.\nALEX: Incorrect draft.\nACTION: Alex stays by the gate.'})
+        history.append({'role':'user','text':'Clip 19 prompt again'})
+        index=s.project_script_index(history)['clips']
+        self.assertEqual(index[18]['text'],older)
+        self.assertEqual(index[19]['text'],next_scene)
+        self.assertIn(20,index)
+        self.assertTrue(any(older in x['text'] for x in s.director_history(history,'next clip',True)))
+        ctx=s.script_context(history,'next clip',{'job':{'clip_number':18,'saved':'Clip 18.mp4'}})
+        self.assertEqual(ctx['known_clip_numbers'],[18,19,20])
+        self.assertEqual(ctx['saved_clip_numbers'],[18])
+        self.assertEqual(next(x for x in ctx['sections'] if x['number']==19)['text'],next_scene)
+        revised='CLIP 19\nDURATION: 15 seconds.\nALEX: I am going home.\nACTION: Alex puts on sunglasses and walks away.'
+        history.append({'role':'user','text':revised})
+        self.assertEqual(s.exact_script_recall('Drop clip 19 prompt again',history)['text'],revised)
+        self.assertEqual(s.project_script_index(history)['clips'][18]['text'],older)
+        self.assertIsNone(s.exact_script_recall('Generate clip 19',history))
+        self.assertIn('do not have',s.exact_script_recall('Give me clip 25 script',history)['text'])
+
+    def test_director_exact_script_recall_is_local_and_no_generation(self):
+        scene='CLIP 19\nDURATION: 15 seconds.\nALEX: Here is the original dialogue.\nACTION: Alex leaves with Sam.'
+        e.save_chat(self.p,[{'role':'user','text':scene}]+[{'role':'assistant','text':'Other conversation '+str(i)} for i in range(25)])
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            with patch.object(s,'director_plan',side_effect=AssertionError('unexpected model call')):
+                reply=requests.post(f'http://127.0.0.1:{server.server_port}/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':'Drop clip 19 prompt again','files':[],'mode':'director'},timeout=5)
+            self.assertEqual(reply.status_code,200,reply.text)
+            self.assertEqual(reply.json()['chat_reply']['text'],scene)
+            self.assertEqual(e.read_chat(self.p)[-1]['script_recalled'],19)
+            self.assertFalse(s.PENDING)
+            self.assertFalse(s.ACTIVE)
+        finally:server.shutdown();server.server_close()
+
+    def test_saved_numbered_scene_used_with_extension_roles(self):
+        scene='CLIP 19\nDURATION: 15 seconds.\nALEX: Original dialogue retained.\nACTION: Alex puts on his glasses and leaves.'
+        e.save_chat(self.p,[{'role':'user','text':scene}]+[{'role':'assistant','text':'Other conversation '+str(i)} for i in range(20)])
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            with patch.object(e,'info',return_value={'duration':15,'audio':True}),patch.object(s,'director_plan',side_effect=AssertionError('unexpected model call')):
+                reply=requests.post(f'http://127.0.0.1:{server.server_port}/studio-api/chat',headers={'X-Dexy-Request':'1'},json={'project':'Film','text':'Clip 19','files':['gate.mp4'],'mode':'director','production_mode':{'action':'extend','seconds':15,'context':10,'resolution':'480p','direction':'forward'},'reference_roles':{'extension_source':'gate.mp4','voice_sources':[],'visual_sources':[]}},timeout=5)
+            self.assertEqual(reply.status_code,200,reply.text)
+            item=e.read_chat(self.p)[-1]
+            self.assertEqual(item['proposal']['prompt'],scene)
+            self.assertEqual(item['proposal']['clip_number'],19)
+            self.assertEqual(item['proposal']['source'],'gate.mp4')
+            self.assertFalse(s.ACTIVE)
+        finally:server.shutdown();server.server_close()
+
+    def test_role_extension_performance_pass_preserves_script_and_inputs(self):
+        scene='CLIP 7\nDURATION: 15 seconds.\nALEX: Did you see that?\nMORGAN: Yes.\nAlex turns and leaves.'
+        roles={'extension_source':'gate.mp4','voice_sources':[],'visual_sources':[],'references':['dexy.jpg'],'settings':{'seconds':15,'context':10,'direction':'forward','resolution':'480p'}}
+        notes='Alex turns his attention toward Morgan before speaking. Morgan meets Alex’s gaze and reacts after the question, then answers; Alex turns away only after that reply.'
+        with patch.dict(s.KEYS,{'argo':'test'}),patch.object(e,'info',return_value={'duration':15,'audio':True}),patch.object(e,'frame',return_value=14.9) as frame,patch.object(e,'image_data',return_value='data:image/jpeg;base64,FAKE'),patch.object(s,'director_request',return_value=json.dumps({'message':'Acting notes prepared','direction':notes})) as request,patch.object(e,'submit_extension',side_effect=AssertionError('No paid video generation before approval')):
+            item=s.prepare_voice_extension(self.p,roles,scene,[])
+            plan=item['proposal']
+            self.assertTrue(plan['prompt'].startswith(scene+'\n\nPERFORMANCE AND BLOCKING'))
+            self.assertIn(notes,plan['prompt'])
+            self.assertEqual(plan['source'],'gate.mp4')
+            self.assertEqual(plan['references'],['dexy.jpg'])
+            self.assertEqual(plan['seconds'],15)
+            self.assertEqual(plan['context'],10)
+            self.assertEqual(plan['clip_number'],7)
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(frame.call_count,1)
+            self.assertEqual(frame.call_args.args[0],s.target(self.p,'gate.mp4'))
+            self.assertEqual(frame.call_args.args[1],15)
+            self.assertIn('intended listener',request.call_args.args[0]['messages'][0]['content'])
+            self.assertIn('continue from its ending',plan['submitted_prompt'])
+            self.assertTrue(item.get('approval'))
+            self.assertFalse(s.ACTIVE)
+            # Approval receives exactly the editable refined prompt, without another planning call.
+            checked=s.edited_proposal(self.p,plan,{'prompt':plan['prompt']})
+            self.assertEqual(checked['prompt'],plan['prompt'])
+            self.assertEqual(s.proposal_prompt(checked),plan['submitted_prompt'])
+            self.assertEqual(request.call_count,1)
+            reused=s.prepare_voice_extension(self.p,roles,scene,[item])
+            self.assertEqual(reused['proposal']['prompt'],plan['prompt'])
+            self.assertIn('no new planning request',reused['text'])
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(frame.call_count,1)
+            revised=s.prepare_voice_extension(self.p,roles,scene+'\nAlex also looks at Morgan before leaving.',[item])
+            self.assertEqual(request.call_count,2)
+            self.assertNotEqual(revised['proposal']['acting_pass_key'],plan['acting_pass_key'])
+
+    def test_performance_pass_fallback_and_exact_prompt_opt_out(self):
+        scene='CLIP 3\nDURATION: 15 seconds.\nALEX: Hello.'
+        roles={'extension_source':'gate.mp4','voice_sources':[],'visual_sources':[],'references':[],'settings':{'seconds':15,'context':10,'direction':'backward','resolution':'480p'}}
+        with patch.dict(s.KEYS,{'argo':'test'}),patch.object(e,'info',return_value={'duration':15,'audio':True}),patch.object(e,'frame',side_effect=ValueError('No boundary frame')) as frame,patch.object(s,'director_request',side_effect=RuntimeError('test model unavailable')) as request:
+            item=s.prepare_voice_extension(self.p,roles,scene,[])
+            self.assertIn('basic natural-performance',item['text'].lower())
+            self.assertTrue(item['proposal']['prompt'].startswith(scene))
+            self.assertIn('Lead into the opening image',item['proposal']['prompt'])
+            self.assertIn('new footage ends at its opening',item['proposal']['submitted_prompt'])
+            self.assertEqual(frame.call_args.args[1],0)
+            self.assertEqual(request.call_count,1)
+            exact=scene+'\nUse my prompt exactly.'
+            item=s.prepare_voice_extension(self.p,roles,exact,[])
+            self.assertEqual(item['proposal']['prompt'],exact)
+            self.assertEqual(request.call_count,1)
+            # Normal director already refined the prompt; do not make a second model call.
+            item=s.prepare_voice_extension(self.p,roles,scene,[],refine=False)
+            self.assertEqual(item['proposal']['prompt'],scene)
+            self.assertEqual(request.call_count,1)
+
+    def test_normal_director_receives_performance_rules(self):
+        with patch.object(s,'director_request',return_value='{"message":"Ready","action":"chat","references":[]}') as request:
+            s.director_plan(self.p,'Please plan a dialogue scene',[],[])
+            rules=request.call_args.args[0]['messages'][0]['content']
+            self.assertIn('reaction cannot precede what triggers it',rules)
+            self.assertIn('assigned character mouths that line',rules)
+            self.assertIn('character-specific staging',rules)
+
+    def test_independent_catalog_available_even_when_selected_chat_is_unreadable(self):
+        chat=self.p/'studio_chat.json'
+        chat.write_text('broken test JSON')
+        original=chat.read_bytes()
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            base=f'http://127.0.0.1:{server.server_port}/studio-api/'
+            self.assertEqual(requests.get(base+'state?project=Film',timeout=5).status_code,400)
+            catalog=requests.get(base+'catalog',timeout=5)
+            self.assertEqual(catalog.status_code,200)
+            self.assertIn('Film',catalog.json()['projects'])
+            film=next(p for p in catalog.json()['spaces'] if p['name']=='Film')
+            self.assertEqual(film['count'],2)
+            library=requests.get(base+'library',timeout=5).json()
+            self.assertTrue(any(f['project']=='Film' and f['name']=='gate.mp4' for f in library['files']))
+            self.assertEqual(chat.read_bytes(),original)
+        finally:server.shutdown();server.server_close()
+
 if __name__=='__main__':unittest.main()
