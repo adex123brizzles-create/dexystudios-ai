@@ -2568,7 +2568,7 @@ class Handler(BaseHTTPRequestHandler):
                     item=proposal_item(p,plan)
                     append(p,{'role':'user','text':b['text'].strip(),'attachments':b.get('files',[]),'manual':True})
                     append(p,item)
-                    return self.reply({'ok':True})
+                    return self.reply({'ok':True,'token':item['approval'],'estimate':plan['estimate']})
                 if u.path=='/studio-api/register-take':
                     if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                     if b.get('confirm') is not True:raise ValueError('Confirm the clip label.')
