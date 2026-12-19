@@ -2561,6 +2561,44 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:out.unlink(missing_ok=True);raise
                     append(p,{'role':'assistant','text':'Full original and continuation joined without recompression. Both originals are preserved.','outputs':[out.name]})
                     return self.reply({'name':out.name})
+                if u.path=='/studio-api/recreate-take':
+                    if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
+                    if p.name in ACTIVE:raise ValueError('A production workflow is running in this project.')
+                    tid=b.get('task')
+                    if not isinstance(tid,str):raise ValueError('Select a recorded generation.')
+                    row=clip_jobs(p).get(tid)
+                    if not row or row.get('deleted_output') or not saved_clip(p,tid,row):raise ValueError('The selected saved take is unavailable.')
+                    old=recovered_take_plans(p).get(tid)
+                    required=('action','model','seconds','resolution','ratio','input_mode','references','prompt')
+                    if not isinstance(old,dict) or not all(k in old for k in required) or old['action'] not in ('video','extend') or not isinstance(old['references'],list) or not isinstance(old['prompt'],str) or not old['prompt'].strip():raise ValueError('Original production settings or reference list were not recorded completely. Recreate manually instead.')
+                    if old['action']=='extend' and not all(k in old for k in ('source','direction','context')):raise ValueError('Original extension settings are incomplete. Recreate manually instead.')
+                    original_refs=list(dict.fromkeys(([old['source']] if old.get('source') else [])+old['references']))
+                    missing=[]
+                    for name in original_refs:
+                        try:target(p,name)
+                        except (ValueError,TypeError):missing.append(str(name))
+                    if missing:raise ValueError('Restore the original references before recreating: '+', '.join(missing))
+                    base=dict(old);base.pop('submitted_prompt',None);base.pop('correction',None);base['images']=[];base['retake_of']=tid
+                    number=clip_job_number(row)
+                    if number:base['clip_number']=number
+                    command='Recreate '+saved_clip(p,tid,row)
+                    base['message']='Recreate selected take with original prompt, settings and references.'
+                    plan=clean_director(p,base,[],command,auto_voice=False)
+                    if plan.get('action') not in ('video','extend'):raise ValueError('The original settings could not be prepared.')
+                    # Never silently change a recorded input while preparing an exact retry.
+                    for key in ('model','seconds','resolution','ratio','input_mode','prompt'):
+                        if plan.get(key)!=old.get(key):raise ValueError('Original '+key+' is no longer available unchanged. Recreate manually instead.')
+                    if old['action']=='extend':
+                        for key in ('source','direction','context'):
+                            if plan.get(key)!=old.get(key):raise ValueError('Original extension '+key+' is no longer available unchanged.')
+                        if plan.get('visual_sources',[])!=old.get('visual_sources',[]):raise ValueError('Original visual references changed.')
+                    final_refs=list(dict.fromkeys(([plan['source']] if plan.get('source') else [])+plan['references']))
+                    if final_refs!=original_refs:raise ValueError('Original references could not be restored unchanged.')
+                    plan['message']='Recreate ready for review. All recorded references, engine settings and the original prompt have been restored. The previous take will remain in your Library. You may edit the prompt or approve to generate a new take.'
+                    item=proposal_item(p,plan)
+                    append(p,{'role':'user','text':command,'attachments':final_refs})
+                    append(p,item)
+                    return self.reply({'ok':True,'references':final_refs})
                 if u.path=='/studio-api/manual-proposal':
                     if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
                     if p.name in ACTIVE:raise ValueError('A production workflow is running in this project.')
