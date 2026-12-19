@@ -2763,12 +2763,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path.startswith('/studio-api/autopublisher/'):
                 action=u.path.rsplit('/',1)[1]
+                if action=='hybrid-media':
+                    p=PUBLISHER.folder(q.get('id'));job=PUBLISHER.read(p)
+                    return self.media(PUBLISHER.hybrid_media(p,job,q.get('file')),q.get('download')=='1')
                 if action=='media':
                     p=PUBLISHER.folder(q.get('id'));job=PUBLISHER.read(p)
                     if q.get('file') not in ('movie.mp4','thumbnail.jpg') or job['state'] not in ('ready','uploading','private','publishing','published','upload_uncertain'):raise ValueError('Movie not ready.')
                     return self.media(p/q['file'],q.get('download')=='1')
                 self.guard()
                 if action=='jobs':return self.reply({'jobs':PUBLISHER.jobs(),'facebook':all(os.getenv(x) for x in ('DEXY_FB_PAGE_TOKEN','DEXY_FB_PAGE_ID','DEXY_FB_GRAPH_VERSION')),'youtube':all(os.getenv(x) for x in ('DEXY_YT_CLIENT_ID','DEXY_YT_CLIENT_SECRET','DEXY_YT_REFRESH_TOKEN','DEXY_YT_CHANNEL_ID'))})
+                if action=='hybrid-source':
+                    p=PUBLISHER.folder(q.get('id'));job=PUBLISHER.read(p)
+                    if job['state']!='ready':raise ValueError('Assemble the source movie first.')
+                    return self.reply({'job_id':job['id'],'title':job['title'],'source_duration':ap.probe(p/'movie.mp4')[2]})
                 if action=='job':return self.reply(PUBLISHER.read(PUBLISHER.folder(q.get('id'))))
                 return self.reply({'error':'Not found'},404)
             if u.path=='/studio-api/chat-run':
