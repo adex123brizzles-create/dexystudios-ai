@@ -26,7 +26,26 @@ function show(j){const prior=current;current=j;$('work').hidden=false;$('jobTitl
 if(!$('plan').hidden&&(!prior||prior.id!==j.id||prior.state!==j.state)){const box=$('episodes');box.replaceChildren();let groups={};for(const [i,x] of j.candidates.entries())if(x.number)(groups[x.number]??=[]).push(i);for(const [i,x] of j.candidates.entries()){const row=document.createElement('div');row.className='episode';const check=document.createElement('input');check.type='checkbox';check.dataset.index=i;check.setAttribute('aria-label','Select '+x.label);const group=groups[x.number]||[], originals=group.filter(k=>j.candidates[k].source==='library');check.checked=originals.length===1?originals[0]===i:originals.length===0&&group.length===1;const num=document.createElement('input');num.type='number';num.min=1;num.max=999;num.value=x.number||'';num.setAttribute('aria-label','Episode number');const label=document.createElement('span');const kind=document.createElement('small');kind.className='source';kind.textContent=x.source+' ';label.append(kind,document.createTextNode(x.label||'Untitled Facebook video'));row.append(check,num,label);box.append(row)}$('expected').value=Math.max(0,...j.candidates.map(c=>c.number||0))||'';if(!j.candidates.length)box.textContent='No matching episodes. Try another title or name original Library files by episode.'}
 if(j.state==='ready'&&(!prior||prior.id!==j.id||prior.state!==j.state)){const m='/studio-api/autopublisher/media?id='+encodeURIComponent(j.id);$('movie').src=m+'&file=movie.mp4';$('thumbnail').src=m+'&file=thumbnail.jpg';$('download').href=m+'&file=movie.mp4&download=1';$('quality').textContent=j.quality+' · '+Math.round(j.duration/60*10)/10+' minutes';$('ytTitle').value=j.metadata.title;$('description').value=j.metadata.description;$('tags').value=j.metadata.tags.join(', ');$('kids').value='';$('synthetic').value=''}
 if(j.youtube_id){$('ytLink').href='https://studio.youtube.com/video/'+encodeURIComponent(j.youtube_id)+'/edit';$('publish').hidden=j.state==='published'}
-clearTimeout(timer);if(activeStates.includes(j.state))timer=setTimeout(async()=>{try{show(await api('job?id='+encodeURIComponent(j.id)));await refresh()}catch(e){$('error').textContent=e.message}},2500)}
+clearTimeout(timer);if(activeStates.includes(j.state))schedulePoll(j.id);else clearPollError()}
+function clearPollError(){if($('error').dataset.poll==='1'){$('error').textContent='';delete $('error').dataset.poll}}
+function pollError(message){$('error').dataset.poll='1';$('error').textContent=message}
+function schedulePoll(id,failures=0){
+  clearTimeout(timer);
+  timer=setTimeout(async()=>{
+    if(!current||current.id!==id||!activeStates.includes(current.state))return;
+    try{
+      const latest=await api('job?id='+encodeURIComponent(id));
+      if(!current||current.id!==id||!activeStates.includes(current.state))return;
+      clearPollError();show(latest);
+      // A history refresh failure must not stop the job's progress polling.
+      try{await refresh()}catch(e){}
+    }catch(e){
+      if(!current||current.id!==id||!activeStates.includes(current.state))return;
+      pollError('Connection interrupted. Your job may still be running; reconnecting automatically. Do not start another assembly.');
+      schedulePoll(id,failures+1);
+    }
+  },Math.min(30000,2500*Math.pow(2,Math.min(failures,4))));
+}
 async function perform(fn){if(busy)return;busy=true;$('error').textContent='';document.querySelectorAll('button').forEach(b=>b.disabled=true);try{const j=await fn();show(j);await refresh()}catch(e){$('error').textContent=e.message}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
 $('scan').onsubmit=e=>{e.preventDefault();perform(()=>api('scan',{title:$('title').value,facebook:$('facebook').checked}))};
 $('assemble').onclick=()=>{const selection=[...$('episodes').querySelectorAll('.episode')].filter(r=>r.children[0].checked).map(r=>({index:Number(r.children[0].dataset.index),number:Number(r.children[1].value)}));const expected_count=Number($('expected').value);if(expected_count<2||expected_count>150){$('error').textContent='Enter the total number of episodes.';return}if(confirm('Assemble all '+expected_count+' episodes in numbered order?'))perform(()=>api('assemble',{id:current.id,selection,expected_count,confirm:true}))};
