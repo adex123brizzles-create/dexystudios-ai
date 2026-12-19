@@ -1,0 +1,125 @@
+--- studio_web.py
++++ studio_web.py
+@@ -1739,7 +1739,7 @@
+     err=err if isinstance(err,dict) else {}
+     detail=' '.join(str(err.get(k,'')) for k in ('code','type','message','scope'))
+     delay=headers.get('Retry-After') or err.get('retry_after') or err.get('retry_after_seconds')
+-    shared=bool(re.search(r'account|organization|organisation|global|workspace|api.key|quota|billing|balance|credit|daily.limit',detail,re.I))
++    shared=not bool(re.search(r'model.scope|model.specific|per.model|model.rate.limit',detail,re.I)) or bool(re.search(r'account|organization|organisation|global|workspace|api.key|quota|billing|balance|credit|daily.limit',detail,re.I))
+     hint='ArgoLink is rate-limiting the Director. '
+     if delay:
+         try:
+@@ -2534,8 +2534,80 @@
+     threading.Thread(target=director_worker,args=(p,plan,run,KEYS['argo']),daemon=True).start()
+ 
+ 
++# Detached chat: a short submission receipt plus reconnectable status polling.
++# Store only request fingerprints and receipts on the existing project disk.
++CHAT_RUNS={}
++def chat_run_file(p,ident):
++    if not isinstance(ident,str) or not re.fullmatch(r'[a-f0-9]{32}',ident):raise ValueError('Invalid chat request identifier.')
++    folder=p/'.chat_requests'
++    if folder.is_symlink():raise ValueError('Invalid chat receipt directory.')
++    folder.mkdir(exist_ok=True)
++    return folder/(ident+'.json')
++
++def chat_run_write(path,data):
++    tmp=path.with_name(path.name+'.'+secrets.token_hex(6)+'.tmp')
++    try:
++        tmp.write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8')
++        tmp.replace(path)
++    finally:tmp.unlink(missing_ok=True)
++
++def chat_run_status(p,ident):
++    path=chat_run_file(p,ident)
++    if path.is_file():
++        saved=json.loads(path.read_text(encoding='utf-8'))
++        live=CHAT_RUNS.get((p.name,ident))
++        if live is not None:return {k:v for k,v in live.items() if k!='fingerprint'}
++        if saved.get('state')=='running':
++            return {'state':'interrupted','error':'Studio restarted during this request. Refresh saved chat before retrying; it will not be automatically submitted again.'}
++        return {k:v for k,v in saved.items() if k!='fingerprint'}
++    return {'state':'missing'}
++
++class DetachedChat:
++    def __init__(self,run):self.run=run
++    def reply(self,obj,status=200):
++        self.run['result']=obj
++        self.run['status']=status
++    def stream_emitter(self):
++        def emit(text):
++            with LOCK:self.run['text']=text
++        def stage(step,label,detail,assets):
++            with LOCK:self.run['stage']={'type':'stage','step':step,'label':label,'detail':detail,'assets':assets}
++        emit.stage=stage
++        return emit
++
++def start_chat_run(p,b):
++    import hashlib
++    ident=b.get('request_id')
++    path=chat_run_file(p,ident)
++    fingerprint=hashlib.sha256(json.dumps(b,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
++    if path.exists():
++        saved=json.loads(path.read_text(encoding='utf-8'))
++        if saved.get('fingerprint')!=fingerprint:raise ValueError('Request identifier was already used for a different message.')
++        return chat_run_status(p,ident)
++    if p.name in CHAT_ACTIVE or p.name in ACTIVE:raise ValueError('Director is still working in this project. Wait or refresh before retrying.')
++    validate_chat_message(b)
++    run={'state':'running','fingerprint':fingerprint,'stage':{'type':'stage','step':'request','label':'Director received your message','detail':'Preparing response','assets':[]},'text':''}
++    chat_run_write(path,{'state':'running','fingerprint':fingerprint})
++    CHAT_RUNS[(p.name,ident)]=run;CHAT_ACTIVE.add(p.name)
++    def worker():
++        try:
++            Handler.handle_chat(DetachedChat(run),p,dict(b,stream=True))
++        except Exception as ex:
++            run['result']={'error':error_text(ex)};run['status']=400
++        finally:
++            with LOCK:
++                try:
++                    final={'state':'final','fingerprint':fingerprint,'result':run.get('result',{'error':'Director did not complete.'}),'status':run.get('status',500)}
++                    chat_run_write(path,final)
++                finally:
++                    CHAT_RUNS.pop((p.name,ident),None);CHAT_ACTIVE.discard(p.name)
++    try:threading.Thread(target=worker,daemon=True).start()
++    except Exception:
++        CHAT_RUNS.pop((p.name,ident),None);CHAT_ACTIVE.discard(p.name);raise
++    return {'state':'running','stage':run['stage'],'text':''}
++
+ class Handler(BaseHTTPRequestHandler):
+-    server_version='DexyStudio/5.4.9';protocol_version='HTTP/1.0'
++    server_version='DexyStudio/5.4.10';protocol_version='HTTP/1.0'
+     def log_message(self,fmt,*args):pass
+     def event(self,obj):
+         with self.event_lock:
+@@ -2563,7 +2635,7 @@
+         data=json.dumps(obj,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(data)
+     def jsonbody(self):
+         n=int(self.headers.get('Content-Length','0'))
+-        limit=512*1024 if urlsplit(self.path).path=='/studio-api/chat' else 256*1024
++        limit=512*1024 if urlsplit(self.path).path in ('/studio-api/chat','/studio-api/chat-run') else 256*1024
+         if n<1 or n>limit or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Invalid request body or request too large.')
+         x=json.loads(self.rfile.read(n));
+         if not isinstance(x,dict):raise ValueError('Invalid request.')
+@@ -2576,9 +2648,12 @@
+     def do_GET(self):
+         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
+         try:
+-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.9'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
++            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.10'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+             if u.path=='/':
+                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
++            if u.path=='/studio-api/chat-run':
++                self.guard()
++                with LOCK:return self.reply(chat_run_status(project(q['project']),q.get('request_id')))
+             if u.path=='/studio-api/balance':
+                 self.guard()
+                 return self.reply(wallet_balance())
+@@ -2910,6 +2985,8 @@
+                     name=b.get('project');p=project(name,create=True);return self.reply({'project':p.name})
+                 if u.path=='/studio-api/restore-project':
+                     return self.reply({'project':restore_project(b.get('id'),b.get('name'))})
++                if u.path=='/studio-api/chat-run':
++                    return self.reply(start_chat_run(project(b.get('project')),b),202)
+                 if u.path=='/studio-api/import-library':
+                     p=project(b.get('project'))
+                     if p.name in CHAT_ACTIVE or p.name in ACTIVE:raise ValueError('Wait for the current Director request.')

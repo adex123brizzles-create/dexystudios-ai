@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py engine.py start_web.py Caddyfile studio_web.py studio.html ./
-COPY studio-5.4.5.patch studio-5.4.6.patch studio-5.4.7.patch studio-5.4.8.patch studio-5.4.9.patch ./
+COPY studio-5.4.5.patch studio-5.4.6.patch studio-5.4.7.patch studio-5.4.8.patch studio-5.4.9.patch studio-5.4.10.patch studio-ui-5.4.10.patch ./
 # Apply reviewed release deltas to the checksum-verified 5.4.4 backend.
 RUN echo '56da5bca2a59f4219fd4ec8894529a343898187212287f61ed1b47a746870816  studio_web.py' | sha256sum -c - \
     && patch --batch --forward --fuzz=0 studio_web.py studio-5.4.5.patch \
@@ -22,7 +22,10 @@ RUN echo '56da5bca2a59f4219fd4ec8894529a343898187212287f61ed1b47a746870816  stud
     && patch --batch --forward --fuzz=0 studio_web.py studio-5.4.8.patch \
     && echo '5140be9836e0d73c9cefc155ded4009c9c7e352480531f5279d030a3b3be3b14  studio_web.py' | sha256sum -c - \
     && patch --batch --forward --fuzz=0 studio_web.py studio-5.4.9.patch \
-    && echo '3ce718e862931ec1b649647e5ffe100dee80326c6eb9336dc16975b24634b687  studio_web.py' | sha256sum -c -
+    && echo '3ce718e862931ec1b649647e5ffe100dee80326c6eb9336dc16975b24634b687  studio_web.py' | sha256sum -c - \
+    && patch --batch --forward --fuzz=0 studio_web.py studio-5.4.10.patch \
+    && echo '148069665650ac1f2bb62e963cfdc5e4aee591a68446e18429239650e4388504  studio_web.py' | sha256sum -c -
+RUN echo 'c7a8a6bb1287a18fd1514430b6708e91504c6666f0f0cc98928e5efec7b5ad72  studio.html' | sha256sum -c - && patch --batch --forward --fuzz=0 studio.html studio-ui-5.4.10.patch && echo '0682d15186ad4cab6000d8293a38003efe637deafc5c71e88fae7f111ad1cdac  studio.html' | sha256sum -c -
 COPY streamlit-config.toml ./.streamlit/config.toml
 RUN python -m py_compile app.py engine.py start_web.py studio_web.py
 ENV PYTHONUNBUFFERED=1 DEXY_DATA_DIR=/var/data/projects

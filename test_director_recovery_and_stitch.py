@@ -43,7 +43,7 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'ended early'):s.director_request(request(),'test',5,lambda x:None)
             self.assertEqual(post.call_count,1)
     def test_empty_rate_limit_uses_one_alternate_model(self):
-        for first in (response([error('rate_limit_exceeded')]),response(body={'error':{'code':'rate_limit_exceeded'}})):
+        for first in (response([error('model_rate_limit_exceeded')]),response(body={'error':{'code':'model_rate_limit_exceeded'}})):
             if first.headers['Content-Type']=='application/json':
                 first.status_code=429;first.ok=False
             second=response(body={'choices':[{'message':{'content':REPLY}}]})
@@ -53,14 +53,14 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(post.call_args_list[0].kwargs['json']['model'],s.FAST_CHAT_MODEL)
                 self.assertEqual(post.call_args_list[1].kwargs['json']['model'],s.FALLBACK_CHAT_MODEL)
     def test_rate_limit_does_not_cycle_or_ignore_cooldown(self):
-        limited=response([error('rate_limit_exceeded')])
+        limited=response([error('model_rate_limit_exceeded')])
         with patch.object(e.requests,'post',side_effect=[limited,limited]) as post:
             with self.assertRaisesRegex(RuntimeError,'rate-limiting'):s.director_request(request(),'test',5,lambda x:None)
             self.assertEqual(post.call_count,2)
         cool=response([error('rate_limit_exceeded')]);cool.headers['Retry-After']='60'
         account=response([{'type':'error','error':{'code':'rate_limit_exceeded','message':'Account-wide rate limit'}}])
         partial=response([{'choices':[{'index':0,'delta':{'content':'{"message":"Partial'}}]},error('rate_limit_exceeded')])
-        for r in (cool,account,partial):
+        for r in (cool,account,partial,response([error('rate_limit_exceeded')])):
             with self.subTest(headers=r.headers),patch.object(e.requests,'post',return_value=r) as post:
                 with self.assertRaisesRegex(RuntimeError,'rate-limiting'):s.director_request(request(),'test',5,lambda x:None)
                 self.assertEqual(post.call_count,1)
@@ -99,6 +99,39 @@ class StitchTest(unittest.TestCase):
         self.assertTrue(packets[-1]['result']['ok'],packets)
         self.assertEqual(e.read_chat(self.p)[-1]['text'],'Ready')
         self.assertEqual(provider.call_count,2)
+    def test_detached_director_request_reconnect_and_idempotency(self):
+        import time
+        ident='a'*32
+        body={'project':self.p.name,'text':'Please discuss the story structure','files':[],'mode':'director','request_id':ident}
+        headers={'X-Dexy-Request':'1'}
+        entered=threading.Event();release=threading.Event()
+        def slow(*args,**kwargs):
+            entered.set();release.wait(8);return {'action':'chat','message':'Ready','references':[]}
+        with patch.dict(s.KEYS,{'argo':'test'}),patch.object(s,'director_plan',side_effect=slow) as director:
+            submit=self.base+'/studio-api/chat-run'
+            status=submit+'?project='+self.p.name.replace(' ','%20')+'&request_id='+ident
+            try:
+                first=requests.post(submit,json=body,headers=headers,timeout=2)
+                self.assertEqual(first.status_code,202);self.assertEqual(first.json()['state'],'running')
+                self.assertTrue(entered.wait(2))
+                duplicate=requests.post(submit,json=body,headers=headers,timeout=2)
+                self.assertEqual(duplicate.status_code,202);self.assertEqual(duplicate.json()['state'],'running')
+                conflict=requests.post(submit,json=dict(body,text='different message'),headers=headers,timeout=2)
+                self.assertEqual(conflict.status_code,400)
+                self.assertEqual(requests.get(status,headers=headers,timeout=2).json()['state'],'running')
+                release.set()
+                for _ in range(50):
+                    receipt=requests.get(status,headers=headers,timeout=2).json()
+                    if receipt['state']=='final':break
+                    time.sleep(.05)
+                self.assertEqual(receipt['state'],'final')
+                self.assertTrue(receipt['result']['ok'])
+                self.assertEqual(director.call_count,1)
+                self.assertEqual(e.read_chat(self.p)[-1]['text'],'Ready')
+                self.assertEqual(requests.post(submit,json=body,headers=headers,timeout=2).json()['state'],'final')
+                self.assertEqual(director.call_count,1)
+            finally:release.set()
+
     def test_stitch_right_takes_through_http_and_preserve_sources(self):
         clip_names=['a.mp4','b.mp4','retake.mp4']
         for name,color in zip(clip_names,['red','blue','green']):
