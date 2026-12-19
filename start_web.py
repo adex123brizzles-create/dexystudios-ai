@@ -18,7 +18,7 @@ def main():
     data.mkdir(parents=True,exist_ok=True)
     env['STREAMLIT_SERVER_COOKIE_SECRET']=secrets.token_urlsafe(48)
     # Keep provider keys out of reverse proxy environment.
-    proxy_env={k:v for k,v in env.items() if k not in ('ARGOLINK_API_KEY','OPENAI_API_KEY','STREAMLIT_SERVER_COOKIE_SECRET')}
+    proxy_env={k:v for k,v in env.items() if k not in ('ARGOLINK_API_KEY','OPENAI_API_KEY','STREAMLIT_SERVER_COOKIE_SECRET') and not k.startswith(('DEXY_FB_','DEXY_YT_'))}
     stream_env={k:v for k,v in env.items() if k!='DEXY_PASSWORD_HASH'}
     children=[]
     def stop(*_):

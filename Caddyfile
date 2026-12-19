@@ -18,7 +18,7 @@
                 X-Frame-Options DENY
                 Cache-Control "private, no-store"
             }
-            @native path / /studio-api/*
+            @native path / /autopublisher /studio-api/*
             reverse_proxy @native 127.0.0.1:8502 {
                 header_up -Authorization
             }
