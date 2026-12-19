@@ -31,13 +31,13 @@ class AutoPublisherTests(unittest.TestCase):
         j=self.pub.scan('My Movie',False)
         self.assertEqual([x['number'] for x in j['candidates']],[1,2])
         for selection in ([{'index':0,'number':1},{'index':1,'number':3}],[{'index':0,'number':1},{'index':0,'number':2}]):
-            with self.assertRaises(ValueError):self.pub.action('assemble',{'id':j['id'],'selection':selection,'confirm':True})
+            with self.assertRaises(ValueError):self.pub.action('assemble',{'id':j['id'],'selection':selection,'expected_count':2,'confirm':True})
         with self.assertRaises(ValueError):self.pub.action('publish',{'id':j['id'],'confirm':True})
     def test_actual_ffmpeg_and_private_approval(self):
         paths=[self.clip(a['name']) for a in self.assets]
         hashes=[p.read_bytes() for p in paths]
         j=self.pub.scan('My Movie',False); ident=j['id']
-        self.pub.action('assemble',{'id':ident,'selection':[{'index':1,'number':2},{'index':0,'number':1}],'confirm':True})
+        self.pub.action('assemble',{'id':ident,'selection':[{'index':1,'number':2},{'index':0,'number':1}],'expected_count':2,'confirm':True})
         j=self.wait(ident);self.assertEqual(j['state'],'ready',j)
         self.assertIn('stream copy',j['quality']); self.assertAlmostEqual(j['duration'],2,places=1)
         self.assertTrue((self.pub.folder(ident)/'thumbnail.jpg').is_file())
@@ -56,7 +56,7 @@ class AutoPublisherTests(unittest.TestCase):
     def test_mixed_formats(self):
         self.clip('Episode 1.mp4');self.clip('Episode 2.mp4','90x160',False)
         j=self.pub.scan('My Movie',False);ident=j['id']
-        self.pub.action('assemble',{'id':ident,'selection':[{'index':0,'number':1},{'index':1,'number':2}],'confirm':True})
+        self.pub.action('assemble',{'id':ident,'selection':[{'index':0,'number':1},{'index':1,'number':2}],'expected_count':2,'confirm':True})
         j=self.wait(ident);self.assertEqual(j['state'],'ready',j);self.assertIn('normalization',j['quality'])
         v,a,d=ap.probe(self.pub.folder(ident)/'movie.mp4')
         self.assertEqual((v['width'],v['height']),(160,90));self.assertIsNotNone(a);self.assertAlmostEqual(d,2,delta=.2)
@@ -66,6 +66,29 @@ class AutoPublisherTests(unittest.TestCase):
             self.assertEqual([x['id'] for x in j['candidates'] if x['source']=='facebook'],['200','201'])
         with patch.dict(os.environ,{'DEXY_FB_PAGE_ID':'123'}),patch.object(ap,'graph',return_value={'id':'200','from':{'id':'456'},'source':'https://example.com/evil'}):
             with self.assertRaises(ValueError):ap.download_video('200',self.root/'bad.mp4')
+    def test_reel_caption_preserved_when_duplicate_post_has_no_caption(self):
+        with patch.dict(os.environ,{'DEXY_FB_PAGE_ID':'123','DEXY_FB_PAGE_TOKEN':'test','DEXY_FB_GRAPH_VERSION':'v27.0'}),patch.object(ap,'graph',side_effect=[{'data':[{'attachments':{'data':[{'target':{'id':'200'},'type':'reel'}]}}]},{'data':[{'id':'200','description':'My Movie episode 2'}]}]):
+            j=self.pub.scan('My Movie',True)
+            self.assertEqual([(x['id'],x['number']) for x in j['candidates'] if x['source']=='facebook'],[('200',2)])
+    def test_assembly_requires_explicit_complete_count(self):
+        j=self.pub.scan('My Movie',False)
+        selection=[{'index':0,'number':1},{'index':1,'number':2}]
+        for bad in ({}, {'expected_count':3}, {'expected_count':10**10}):
+            with self.assertRaises(ValueError):self.pub.action('assemble',dict(id=j['id'],selection=selection,confirm=True,**bad))
+    def test_youtube_resumable_request_is_private(self):
+        from unittest.mock import Mock
+        movie=self.root/'movie.mp4';movie.write_bytes(b'12345678')
+        init=Mock(headers={'Location':'https://www.googleapis.com/upload/test'})
+        partial=Mock(status_code=308,headers={'Range':'bytes=0-3'})
+        finished=Mock(status_code=200);finished.json.return_value={'id':'test-video'}
+        receipt=Mock();progress=Mock()
+        with patch.object(ap,'CHUNK',4),patch.object(ap,'youtube_token',return_value={'Authorization':'Bearer test'}),patch.object(ap,'http',return_value=init) as request,patch.object(ap.requests,'put',side_effect=[partial,finished]) as put:
+            ident=ap.upload_private(movie,{'title':'My Movie','description':'Test','tags':[]},False,True,progress,receipt)
+            self.assertEqual(ident,'test-video')
+            self.assertEqual(request.call_args.kwargs['json']['status']['privacyStatus'],'private')
+            self.assertEqual(request.call_args.kwargs['params']['notifySubscribers'],'false')
+            self.assertEqual([x.kwargs['headers']['Content-Range'] for x in put.call_args_list],['bytes 0-3/8','bytes 4-7/8'])
+            receipt.assert_called_once_with('test-video')
     def test_restart_blocks_retry_of_unknown_upload(self):
         j=self.pub.scan('My Movie',False);p=self.pub.folder(j['id']);j['state']='uploading';self.pub.save(p,j)
         self.assertEqual(self.pub.read(p)['state'],'upload_uncertain')
