@@ -42,6 +42,28 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(e.requests,'post',return_value=response([])) as post:
             with self.assertRaisesRegex(RuntimeError,'ended early'):s.director_request(request(),'test',5,lambda x:None)
             self.assertEqual(post.call_count,1)
+    def test_empty_rate_limit_uses_one_alternate_model(self):
+        for first in (response([error('rate_limit_exceeded')]),response(body={'error':{'code':'rate_limit_exceeded'}})):
+            if first.headers['Content-Type']=='application/json':
+                first.status_code=429;first.ok=False
+            second=response(body={'choices':[{'message':{'content':REPLY}}]})
+            with self.subTest(first=first.headers),patch.object(e.requests,'post',side_effect=[first,second]) as post:
+                self.assertEqual(s.director_request(request(),'test',5,lambda x:None),REPLY)
+                self.assertEqual(post.call_count,2)
+                self.assertEqual(post.call_args_list[0].kwargs['json']['model'],s.FAST_CHAT_MODEL)
+                self.assertEqual(post.call_args_list[1].kwargs['json']['model'],s.FALLBACK_CHAT_MODEL)
+    def test_rate_limit_does_not_cycle_or_ignore_cooldown(self):
+        limited=response([error('rate_limit_exceeded')])
+        with patch.object(e.requests,'post',side_effect=[limited,limited]) as post:
+            with self.assertRaisesRegex(RuntimeError,'rate-limiting'):s.director_request(request(),'test',5,lambda x:None)
+            self.assertEqual(post.call_count,2)
+        cool=response([error('rate_limit_exceeded')]);cool.headers['Retry-After']='60'
+        account=response([{'type':'error','error':{'code':'rate_limit_exceeded','message':'Account-wide rate limit'}}])
+        partial=response([{'choices':[{'index':0,'delta':{'content':'{"message":"Partial'}}]},error('rate_limit_exceeded')])
+        for r in (cool,account,partial):
+            with self.subTest(headers=r.headers),patch.object(e.requests,'post',return_value=r) as post:
+                with self.assertRaisesRegex(RuntimeError,'rate-limiting'):s.director_request(request(),'test',5,lambda x:None)
+                self.assertEqual(post.call_count,1)
     def test_normal_stream(self):
         events=[{'choices':[{'index':0,'delta':{'content':REPLY},'finish_reason':None}]},{'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]
         with patch.object(e.requests,'post',return_value=response(events)) as post:

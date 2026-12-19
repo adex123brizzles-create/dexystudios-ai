@@ -1,0 +1,118 @@
+--- studio_web.py
++++ studio_web.py
+@@ -1734,17 +1734,38 @@
+     callback=getattr(emit,'stage',None)
+     if callback:callback(step,label,detail,assets or [])
+ 
++def director_rate_error(headers,err=None):
++    """Honor provider cooldowns and account-wide limits; do not cycle requests."""
++    err=err if isinstance(err,dict) else {}
++    detail=' '.join(str(err.get(k,'')) for k in ('code','type','message','scope'))
++    delay=headers.get('Retry-After') or err.get('retry_after') or err.get('retry_after_seconds')
++    shared=bool(re.search(r'account|organization|organisation|global|workspace|api.key|quota|billing|balance|credit|daily.limit',detail,re.I))
++    hint='ArgoLink is rate-limiting the Director. '
++    if delay:
++        try:
++            seconds=max(1,int(float(delay)))
++            hint+=f'Wait at least {seconds} seconds before retrying. '
++        except (ValueError,TypeError,OverflowError):
++            hint+='Wait until the provider cooldown expires before retrying. '
++    else:hint+='Wait briefly or check ArgoLink text-model limits and balance. '
++    return not (delay or shared),hint+'Your draft is retained. No media generation was started.'
++
+ def director_request(request,key,timeout,emit=None):
+     # Fail over on HTTP 404; recover once from an explicit empty upstream
+     # stream failure via a buffered text request. Never retry partial replies,
+-    # ambiguous disconnects, timeouts, auth, billing or rate-limit errors.
++    # ambiguous disconnects, timeouts, auth or billing errors. On a clean
++    # rate-limit rejection, try at most one alternate text model without
++    # bypassing provider cooldowns or account-wide limits.
+     # This function only plans text; no media is submitted here.
+     preferred=request['model']
+     if any(isinstance(msg.get('content'),list) and any(part.get('type')=='image_url' for part in msg['content']) for msg in request['messages']):preferred=DIRECTOR_MODEL
+     order=(DIRECTOR_MODEL,FALLBACK_CHAT_MODEL) if preferred==DIRECTOR_MODEL else (FAST_CHAT_MODEL,FALLBACK_CHAT_MODEL,DIRECTOR_MODEL)
+     routes={FAST_CHAT_MODEL:['/chat/completions'],FALLBACK_CHAT_MODEL:['/chat/completions','/responses'],DIRECTOR_MODEL:['/responses','/chat/completions']}
+-    attempts=[];started=time.monotonic()
++    attempts=[];started=time.monotonic();rate_limited=False;alternate=None;rate_hint=None
+     for model in order:
++        if rate_limited:
++            if alternate is not None:break
++            alternate=model
+         for path in routes[model]:
+             req=dict(request,model=model,reasoning_effort='low',stream=bool(emit))
+             body=response_request(req,bool(emit)) if path=='/responses' else req
+@@ -1757,6 +1778,17 @@
+                 if r.status_code==404:
+                     attempts.append(model+' '+path+' (404)');print(f'Director timing model={model} route={path} status=404 elapsed={time.monotonic()-started:.2f}s',flush=True);continue
+                 if 300<=r.status_code<400:raise RuntimeError('Unexpected API redirect. No media generation was started.')
++                if r.status_code==429:
++                    try:
++                        data=r.json();err=data.get('error',data) if isinstance(data,dict) else {}
++                    except (ValueError,TypeError):err={}
++                    allowed,rate_hint=director_rate_error(r.headers,err)
++                    if allowed and not rate_limited:
++                        rate_limited=True
++                        print(f'Director rate limited model={model} route={path}; trying one alternate text model',flush=True)
++                        director_stage(emit,'model','Switching Director text model','The previous model is temporarily rate-limited')
++                        break
++                    raise RuntimeError(rate_hint)
+                 if not r.ok:
+                     if r.status_code in (401,403):hint='Check your ArgoLink API key, available balance and text-model permissions.'
+                     elif r.status_code==402:hint='Check your ArgoLink balance.'
+@@ -1771,7 +1803,7 @@
+                         if message:emit(message)
+                     print(f'Director timing model={model} route={path} buffered_total={time.monotonic()-started:.2f}s',flush=True)
+                     return raw
+-                raw='';previous='';complete=False;stream_rejected=False
++                raw='';previous='';complete=False;stream_rejected=False;rate_rejected=False
+                 for line in r.iter_lines(chunk_size=1):
+                     if not line.startswith(b'data:'):continue
+                     data=line[5:].strip()
+@@ -1786,6 +1818,13 @@
+                         code=str(err.get('code') or err.get('type') or kind or 'unknown')
+                         safe_code=code if re.fullmatch(r'[A-Za-z0-9_.-]{1,60}',code) else 'unknown'
+                         print(f'Director upstream stream error model={model} route={path} code={safe_code} partial={bool(raw)}',flush=True)
++                        if re.search(r'rate.limit|too.many.requests|(^|[^0-9])429([^0-9]|$)',code+' '+str(err.get('message','')),re.I):
++                            allowed,rate_hint=director_rate_error(r.headers,err)
++                            if allowed and not raw and not complete and kind!='response.incomplete' and not rate_limited:
++                                rate_limited=True;rate_rejected=True
++                                director_stage(emit,'model','Switching Director text model','The previous model is temporarily rate-limited')
++                                break
++                            raise RuntimeError(rate_hint)
+                         permanent=re.search(r'auth|key|billing|balance|credit|quota|rate.limit|permission|forbidden|insufficient|content.filter|policy|safety|invalid.request|token.limit|context.length|\b(?:401|402|403|429)\b',code+' '+str(err.get('message','')),re.I)
+                         if not raw and not complete and kind!='response.incomplete' and not permanent:
+                             stream_rejected=True;break
+@@ -1806,6 +1845,7 @@
+                     if message and message!=previous:
+                         if not previous:print(f'Director timing model={model} route={path} first_visible={time.monotonic()-started:.2f}s',flush=True)
+                         emit(message);previous=message
++                if rate_rejected:break
+                 if stream_rejected:
+                     r.close()
+                     director_stage(emit,'model','Recovering Director response','Upstream stream rejected; switching to a buffered text reply')
+@@ -1824,6 +1864,7 @@
+                 if not complete or not raw:raise RuntimeError('Director stream ended early. No media generation was started.')
+                 print(f'Director timing model={model} route={path} total={time.monotonic()-started:.2f}s',flush=True)
+                 return raw
++    if rate_hint:raise RuntimeError(rate_hint)
+     raise RuntimeError('ArgoLink text models returned HTTP 404: '+ '; '.join(attempts)+'. Check text-model access in ArgoLink. Video generation is separate. No media generation was started.')
+ 
+ 
+@@ -2494,7 +2535,7 @@
+ 
+ 
+ class Handler(BaseHTTPRequestHandler):
+-    server_version='DexyStudio/5.4.8';protocol_version='HTTP/1.0'
++    server_version='DexyStudio/5.4.9';protocol_version='HTTP/1.0'
+     def log_message(self,fmt,*args):pass
+     def event(self,obj):
+         with self.event_lock:
+@@ -2535,7 +2576,7 @@
+     def do_GET(self):
+         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
+         try:
+-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.8'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
++            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.9'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+             if u.path=='/':
+                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
+             if u.path=='/studio-api/balance':
