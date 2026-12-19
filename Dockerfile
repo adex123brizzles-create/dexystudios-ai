@@ -9,10 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg patch &&
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py engine.py start_web.py Caddyfile studio_web.py studio.html ./
+COPY app.py engine.py start_web.py Caddyfile studio_web.py studio.html autopublisher.py autopublisher.html ./
 # Release patches are consolidated into studio_web.py and studio.html.
 COPY streamlit-config.toml ./.streamlit/config.toml
-RUN python -m py_compile app.py engine.py start_web.py studio_web.py
+RUN python -m py_compile app.py engine.py start_web.py studio_web.py autopublisher.py
 ENV PYTHONUNBUFFERED=1 DEXY_DATA_DIR=/var/data/projects
 EXPOSE 10000
 CMD ["python","start_web.py"]
