@@ -64,6 +64,22 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(headers=r.headers),patch.object(e.requests,'post',return_value=r) as post:
                 with self.assertRaisesRegex(RuntimeError,'rate-limiting'):s.director_request(request(),'test',5,lambda x:None)
                 self.assertEqual(post.call_count,1)
+    def test_empty_sse_event_is_ignored(self):
+        r=response([{'choices':[{'index':0,'delta':{'content':REPLY},'finish_reason':'stop'}]}])
+        r.iter_lines.return_value.insert(0,b'data: ')
+        with patch.object(e.requests,'post',return_value=r):
+            self.assertEqual(s.director_request(request(),'test',5,lambda x:None),REPLY)
+    def test_invalid_provider_json_reports_request_reference(self):
+        r=response(body=None);r.headers['X-Client-Request-ID']='req-test-123'
+        r.json.side_effect=ValueError('Expecting value: line 1 column 1 (char 0)')
+        with patch.object(e.requests,'post',return_value=r) as post:
+            with self.assertRaisesRegex(RuntimeError,'req-test-123'):s.director_request(request(),'test',5)
+            self.assertEqual(post.call_count,1)
+    def test_director_plain_text_becomes_chat_only(self):
+        self.assertEqual(s.parse_director_plan_output('Let Bayo finish his question first.')['action'],'chat')
+        self.assertEqual(s.parse_director_plan_output(REPLY)['message'],'Ready')
+        with self.assertRaisesRegex(RuntimeError,'invalid plan'):s.parse_director_plan_output('{"message":')
+        with self.assertRaises(RuntimeError):s.parse_director_plan_output('<html>proxy error</html>')
     def test_normal_stream(self):
         events=[{'choices':[{'index':0,'delta':{'content':REPLY},'finish_reason':None}]},{'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]
         with patch.object(e.requests,'post',return_value=response(events)) as post:
@@ -132,6 +148,27 @@ class StitchTest(unittest.TestCase):
                 self.assertEqual(director.call_count,1)
             finally:release.set()
 
+    def test_detached_director_buffered_plain_text_conversation(self):
+        import time
+        ident='b'*32
+        body={'project':self.p.name,'text':'Please discuss the story structure','files':[],'mode':'director','request_id':ident}
+        headers={'X-Dexy-Request':'1'}
+        provider=response(body={'choices':[{'message':{'content':'Let Bayo finish his question first.'},'finish_reason':'stop'}]})
+        client=requests.Session()
+        with patch.dict(s.KEYS,{'argo':'test'}),patch.object(e.requests,'post',return_value=provider) as post:
+            submit=self.base+'/studio-api/chat-run'
+            status=submit+'?project='+self.p.name.replace(' ','%20')+'&request_id='+ident
+            receipt=client.post(submit,json=body,headers=headers,timeout=2)
+            self.assertEqual(receipt.status_code,202)
+            for _ in range(50):
+                result=client.get(status,headers=headers,timeout=2).json()
+                if result['state']=='final':break
+                time.sleep(.05)
+            self.assertEqual(result['state'],'final')
+            self.assertTrue(result['result']['ok'],result)
+            self.assertEqual(e.read_chat(self.p)[-1]['text'],'Let Bayo finish his question first.')
+            self.assertEqual(post.call_count,1)
+            self.assertFalse(post.call_args.kwargs['json']['stream'])
     def test_stitch_right_takes_through_http_and_preserve_sources(self):
         clip_names=['a.mp4','b.mp4','retake.mp4']
         for name,color in zip(clip_names,['red','blue','green']):
