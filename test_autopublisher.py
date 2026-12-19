@@ -89,6 +89,32 @@ class AutoPublisherTests(unittest.TestCase):
             self.assertEqual(request.call_args.kwargs['params']['notifySubscribers'],'false')
             self.assertEqual([x.kwargs['headers']['Content-Range'] for x in put.call_args_list],['bytes 0-3/8','bytes 4-7/8'])
             receipt.assert_called_once_with('test-video')
+    def test_hybrid_validation_and_render_keeps_original(self):
+        paths=[self.clip(a['name']) for a in self.assets]
+        j=self.pub.scan('My Movie',False); ident=j['id']
+        self.pub.action('assemble',{'id':ident,'selection':[{'index':0,'number':1},{'index':1,'number':2}],'expected_count':2,'confirm':True})
+        j=self.wait(ident);self.assertEqual(j['state'],'ready',j)
+        folder=self.pub.folder(ident);source=folder/'movie.mp4';original=source.read_bytes()
+        duration=ap.probe(source)[2]
+        plan={'version':1,'job_id':ident,'source_duration':duration,'first_episode':5,
+              'omission_notes':'First 0.25 sec already published; remove 0.75–1.0 duplicate.',
+              'reels':[{'number':5,'segments':[{'start':.25,'end':.75},{'start':1.,'end':1.75}],
+                        'cover_time':.5,'caption':'Episode 5','reason':'Natural ending'}]}
+        checked=self.pub.action('hybrid-validate',{'id':ident,'plan':plan})
+        self.assertAlmostEqual(checked['reels'][0]['duration'],1.25)
+        for bad in [dict(plan,job_id='wrong'),dict(plan,omission_notes=''),dict(plan,source_duration=float('nan')),
+                    dict(plan,reels=[dict(plan['reels'][0],segments=[{'start':.25,'end':1.25},{'start':1.,'end':1.75}])]),
+                    dict(plan,reels=[dict(plan['reels'][0],number=7)])]:
+            with self.assertRaises(ValueError):self.pub.action('hybrid-validate',{'id':ident,'plan':bad})
+        with self.assertRaises(ValueError):self.pub.action('hybrid-render',{'id':ident,'plan':plan,'confirm':False})
+        self.pub.action('hybrid-render',{'id':ident,'plan':plan,'confirm':True})
+        j=self.wait(ident);self.assertEqual(j['state'],'ready',j);self.assertIn('hybrid',j)
+        r=j['hybrid']['plan']['reels'][0];video=self.pub.hybrid_media(folder,j,r['video']);cover=self.pub.hybrid_media(folder,j,r['cover'])
+        v,a,d=ap.probe(video); self.assertEqual((v['width'],v['height']),(1080,1920));self.assertIsNotNone(a);self.assertLess(d,180)
+        self.assertTrue(cover.exists()); self.assertEqual(source.read_bytes(),original)
+        with self.assertRaises(ValueError):self.pub.hybrid_media(folder,j,'../job.json')
+        self.assertTrue(all(x.exists() for x in paths))
+
     def test_restart_blocks_retry_of_unknown_upload(self):
         j=self.pub.scan('My Movie',False);p=self.pub.folder(j['id']);j['state']='uploading';self.pub.save(p,j)
         self.assertEqual(self.pub.read(p)['state'],'upload_uncertain')
