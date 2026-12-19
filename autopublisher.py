@@ -78,12 +78,19 @@ def facebook_catalog():
                         attachments = row.get('attachments', {}).get('data', [])
                         attachments += [a for item in attachments for a in item.get('subattachments', {}).get('data', [])]
                         candidates = [a.get('target', {}).get('id') for a in attachments
-                                      if 'video' in str(a.get('type', '')).lower()]
+                                      if any(kind in str(a.get('type', '')).lower() for kind in ('video', 'reel'))]
                     for ident in candidates:
                         if not str(ident).isdigit():
                             continue
                         label = ' '.join(str(row.get(k) or '') for k in ('title', 'description', 'message')).strip()
-                        results.setdefault(str(ident), {'id': str(ident), 'label': label[:4000]})
+                        # A post may have no caption while its Reel contains the episode title.
+                        # Retain both distinct labels instead of silently dropping the Reel.
+                        key = str(ident)
+                        existing = results.get(key, {}).get('label', '')
+                        if not existing:
+                            results[key] = {'id': key, 'label': label[:4000]}
+                        elif label and label != existing and label not in existing:
+                            results[key]['label'] = (existing + ' | ' + label)[:4000]
                 paging = data.get('paging', {})
                 if not paging.get('next'):
                     break
@@ -404,8 +411,8 @@ class Publisher:
                     selected.append(dict(job['candidates'][idx],number=n,index=idx))
                 selected.sort(key=lambda x:x['number'])
                 nums=[x['number'] for x in selected]
-                expected=body.get('expected_count',len(nums))
-                if type(expected)!=int or nums!=list(range(1,expected+1)) or len({x['index'] for x in selected})!=len(nums):
+                expected=body.get('expected_count')
+                if type(expected)!=int or not 2<=expected<=150 or nums!=list(range(1,expected+1)) or len({x['index'] for x in selected})!=len(nums):
                     raise ValueError('Select exactly one source per episode, numbered consecutively from 1.')
                 if body.get('confirm') is not True:raise ValueError('Confirm the episode list before assembling.')
                 job['selected']=selected
