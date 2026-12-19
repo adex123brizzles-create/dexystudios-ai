@@ -1,5 +1,6 @@
 """Owner-only, independent movie assembly and publishing workflow."""
 import json
+import math
 import os
 import re
 import shutil
@@ -206,6 +207,91 @@ def assemble(paths, folder, progress):
     return 'high-quality CRF 18 normalization (mixed formats)', [i[2] for i in infos]
 
 
+def validate_hybrid_plan(plan, job, source_duration):
+    """Strictly interpret an external creative plan as timecodes, never code or paths."""
+    if not isinstance(plan, dict) or plan.get('version') != 1 or plan.get('job_id') != job['id']:
+        raise ValueError('Use a version 1 edit plan for this exact publishing job.')
+    def seconds(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value > source_duration + .001:
+            raise ValueError('Edit timecodes must be finite seconds within the source movie.')
+        return round(min(value, source_duration), 3)
+    def words(value, limit, required=True):
+        if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+            raise ValueError('Include a short caption and editing rationale for every reel.')
+        return value.strip()
+    reported=plan.get('source_duration')
+    if type(reported) not in (int,float) or not math.isfinite(reported) or abs(reported-source_duration)>.25:
+        raise ValueError('The edit plan source duration no longer matches the movie.')
+    first = plan.get('first_episode'); reels = plan.get('reels')
+    if type(first) is not int or not 1 <= first <= 999 or not isinstance(reels, list) or not 1 <= len(reels) <= 150 or first+len(reels)-1 > 999:
+        raise ValueError('Choose 1–150 consecutively numbered reels.')
+    prev = 0.; result = []; gaps = []
+    for i, reel in enumerate(reels):
+        if not isinstance(reel, dict) or type(reel.get('number')) is not int or reel['number'] != first+i:
+            raise ValueError('Reel episode numbers must be consecutive.')
+        intervals = reel.get('segments')
+        if not isinstance(intervals, list) or not 1 <= len(intervals) <= 12:
+            raise ValueError('Each reel needs 1–12 chronological segments.')
+        segments = []; length = 0.
+        for segment in intervals:
+            if not isinstance(segment, dict):raise ValueError('Invalid edit segment.')
+            a,b = seconds(segment.get('start')), seconds(segment.get('end'))
+            if b-a < .25 or a < prev:
+                raise ValueError('Segments must be chronological, non-overlapping, and at least 0.25 seconds long.')
+            if a-prev > .05:gaps.append({'start':prev,'end':a})
+            length += b-a; prev=b; segments.append({'start':a,'end':b})
+        if not 1 <= length <= 179:
+            raise ValueError('Every reel must be 1–179 seconds long, leaving encoding headroom below three minutes.')
+        cover=seconds(reel.get('cover_time'))
+        if not any(seg['start'] <= cover < seg['end'] for seg in segments):
+            raise ValueError('Choose a cover frame inside its reel.')
+        result.append({'number':first+i,'segments':segments,'duration':round(length,3),'cover_time':cover,
+                       'caption':words(reel.get('caption'),2200),'reason':words(reel.get('reason'),1000)})
+    if source_duration-prev > .05:gaps.append({'start':prev,'end':source_duration})
+    notes=words(plan.get('omission_notes',''),4000,required=bool(gaps))
+    return {'version':1,'job_id':job['id'],'source_duration':source_duration,'first_episode':first,
+            'reels':result,'omission_notes':notes,'omitted_ranges':gaps}
+
+
+def hybrid_cover(movie, dest, title, number, at):
+    run(['ffmpeg','-nostdin','-v','error','-y','-ss',str(at),'-i',str(movie),'-frames:v','1',
+         '-vf','scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2', '-q:v','2',str(dest)],60)
+    with Image.open(dest) as source:im=source.convert('RGB')
+    draw=ImageDraw.Draw(im)
+    font=ImageFont.truetype('DejaVuSans-Bold.ttf', 54)
+    big=ImageFont.truetype('DejaVuSans-Bold.ttf', 220)
+    label=ImageFont.truetype('DejaVuSans-Bold.ttf', 46)
+    for size in range(54,19,-2):
+        font=ImageFont.truetype('DejaVuSans-Bold.ttf',size)
+        if draw.textlength(title.upper(),font=font)<=992:break
+    display=title.upper()
+    while draw.textlength(display,font=font)>992:display=display[:-2]+'…'
+    draw.rounded_rectangle((45,698,1035,1205),radius=28,fill='#210d0b',outline='#e8b959',width=9)
+    for txt,ft,y,colour in [(display,font,755,'#ffdea0'),('E P I S O D E',label,850,'#ffdea0'),(str(number),big,1030,'#fff0c1')]:
+        draw.text((540,y),txt,font=ft,anchor='mm',fill=colour)
+    im.save(dest,quality=93,optimize=True)
+
+
+def render_hybrid_reel(movie, dest, reel, has_audio):
+    cmd=['ffmpeg','-nostdin','-v','error','-y','-filter_complex_threads','1']
+    for seg in reel['segments']:
+        cmd += ['-ss',str(seg['start']),'-t',str(seg['end']-seg['start']),'-threads','1','-i',str(movie)]
+    filters=[]; inputs=[]
+    for i,seg in enumerate(reel['segments']):
+        length=seg['end']-seg['start']
+        filters.append(f'[{i}:v:0]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v{i}]')
+        if has_audio:filters.append(f'[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={length},asetpts=PTS-STARTPTS[a{i}]')
+        else:filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={length},asetpts=PTS-STARTPTS[a{i}]')
+        inputs.append(f'[v{i}][a{i}]')
+    filters.append(''.join(inputs)+f'concat=n={len(inputs)}:v=1:a=1[v][a]')
+    cmd += ['-filter_complex',';'.join(filters),'-map','[v]','-map','[a]','-c:v','libx264','-preset','veryfast','-crf','18','-threads','2','-c:a','aac','-b:a','192k','-movflags','+faststart',str(dest)]
+    run(cmd)
+    v,a,duration=probe(dest)
+    if not (a and v['width']==1080 and v['height']==1920 and duration<180 and abs(duration-reel['duration'])<=.5):
+        raise ValueError('Rendered reel did not pass duration or format checks.')
+    return round(duration,3)
+
+
 def metadata(title, rows, durations):
     elapsed, chapters = 0, []
     for row, duration in zip(rows, durations):
@@ -332,8 +418,8 @@ class Publisher:
     def read(self, p):
         with self.lock:
             job = json.loads((p/'job.json').read_text())
-            if job['state'] in ('assembling','uploading','publishing') and p.name not in self.active:
-                job['state'] = {'assembling':'failed','uploading':'upload_uncertain','publishing':'private'}[job['state']]
+            if job['state'] in ('assembling','uploading','publishing','hybrid_rendering') and p.name not in self.active:
+                job['state'] = {'assembling':'failed','uploading':'upload_uncertain','publishing':'private','hybrid_rendering':'ready'}[job['state']]
                 job['message'] = 'Job interrupted by server restart. Review the current result before continuing.'
                 self.save(p,job)
             return job
@@ -379,10 +465,11 @@ class Publisher:
                 fn(p,job)
             except Exception as exc:
                 # Avoid leaking source URLs or credentials in provider exceptions.
-                job['state'] = {'assembling':'failed','uploading':'upload_uncertain','publishing':'private'}[state]
+                job['state'] = {'assembling':'failed','uploading':'upload_uncertain','publishing':'private','hybrid_rendering':'ready'}[state]
                 job['message'] = {'assembling':'Assembly failed. Check media files, source permissions and disk space; originals are unchanged.',
                                   'uploading':'Upload or thumbnail failed. Check YouTube Studio before attempting another upload.',
-                                  'publishing':'Publishing failed or is still processing. Review the private upload in YouTube Studio.'}[state]
+                                  'publishing':'Publishing failed or is still processing. Review the private upload in YouTube Studio.',
+                                  'hybrid_rendering':'Hybrid render failed. The source movie and previous successful reel exports are unchanged.'}[state]
                 if isinstance(exc,ValueError) and str(exc).startswith(('Not enough disk space','Media processing failed','Assembly duration','Facebook did not','YouTube is still processing','YouTube authorization','Configure ')):
                     job['message']=str(exc)
                 if state=='uploading' and job.get('youtube_id'):
@@ -417,6 +504,14 @@ class Publisher:
                 if body.get('confirm') is not True:raise ValueError('Confirm the episode list before assembling.')
                 job['selected']=selected
                 return self.start(p,job,self.build,'assembling')
+            if action=='hybrid-validate':
+                if job['state']!='ready':raise ValueError('Assemble the source movie first.')
+                return validate_hybrid_plan(body.get('plan'),job,probe(p/'movie.mp4')[2])
+            if action=='hybrid-render':
+                if job['state']!='ready' or body.get('confirm') is not True:raise ValueError('Review and explicitly approve the edit plan before rendering.')
+                job['hybrid_pending']=validate_hybrid_plan(body.get('plan'),job,probe(p/'movie.mp4')[2])
+                job['message']='Preparing approved hybrid reel render.'
+                return self.start(p,job,self.build_hybrid,'hybrid_rendering')
             if action=='upload':
                 if job['state']!='ready' or body.get('confirm') is not True:raise ValueError('Review and approve the movie before private upload.')
                 if type(body.get('kids')) is not bool or type(body.get('synthetic')) is not bool:
@@ -462,6 +557,37 @@ class Publisher:
             for f in p.iterdir():
                 if f.name.startswith(('episode-','normalized-')) or f.name=='concat.txt':
                     f.unlink(missing_ok=True)
+
+    def build_hybrid(self,p,job):
+        plan=job['hybrid_pending']; movie=p/'movie.mp4'; _,audio,duration=probe(movie)
+        plan=validate_hybrid_plan(plan,job,duration)
+        name='hybrid-'+uuid.uuid4().hex; folder=p/name; folder.mkdir(mode=0o700)
+        try:
+            for i,reel in enumerate(plan['reels']):
+                self.progress(p,job,f'Rendering reel {i+1} of {len(plan["reels"])} (episode {reel["number"]})')
+                disk_check(folder,max(movie.stat().st_size,128*1024*1024))
+                base=f'episode-{reel["number"]:03d}'
+                reel['video']=base+'.mp4'; reel['cover']=base+'.jpg'
+                reel['rendered_duration']=render_hybrid_reel(movie,folder/reel['video'],reel,bool(audio))
+                hybrid_cover(movie,folder/reel['cover'],job['title'],reel['number'],reel['cover_time'])
+                (folder/(base+'.txt')).write_text(reel['caption'],encoding='utf-8')
+            (folder/'edit-plan.json').write_text(json.dumps(plan,ensure_ascii=False,indent=2))
+            job.update(state='ready',message='Hybrid reels ready for review. Nothing has been published.',hybrid={'folder':name,'plan':plan})
+            job.pop('hybrid_pending',None);self.save(p,job)
+        except Exception:
+            shutil.rmtree(folder,ignore_errors=True)
+            raise
+
+    def hybrid_media(self,p,job,file):
+        result=job.get('hybrid') or {}; folder=result.get('folder','')
+        allowed={'edit-plan.json'}
+        for reel in result.get('plan',{}).get('reels',[]):
+            allowed.update((reel['video'],reel['cover'],f'episode-{reel["number"]:03d}.txt'))
+        if not re.fullmatch(r'hybrid-[a-f0-9]{32}',folder) or file not in allowed:
+            raise ValueError('Hybrid export not found.')
+        path=p/folder/file
+        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():raise ValueError('Hybrid export not found.')
+        return path
 
     def upload(self,p,job):
         def receipt(ident):
