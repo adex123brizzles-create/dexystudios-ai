@@ -1,0 +1,91 @@
+--- studio_web.py
++++ studio_web.py
+@@ -715,7 +715,7 @@
+         r'(?:join|stitch|combine|merge|assemble)\s+'
+         r'(?:all\s+(?:of\s+)?)?(?:the\s+)?(?:right|correct|approved|selected)\s+'
+         r'(?:takes|clips|videos)(?:\s+in\s+(?:script\s+|numerical\s+)?order)?'
+-        r'(?:\s+(?:together|into one video|into a single video|into one movie|into a movie))?(?:\s+please)?',q))
++        r'(?:\s+(?:together|into one video|into a single video|into one movie|into a movie))?(?:\s+for me)?(?:\s+please)?',q))
+ 
+ def all_approved_join_proposal(p):
+     # A full assembly is the numbered project timeline, not a guess at which
+@@ -1735,8 +1735,10 @@
+     if callback:callback(step,label,detail,assets or [])
+ 
+ def director_request(request,key,timeout,emit=None):
+-    # Retry only HTTP 404 before accepting a reply. Never retry a timeout, a partial stream,
+-    # a billing error, or a request that may already have completed. Only text planning is here.
++    # Fail over on HTTP 404; recover once from an explicit empty upstream
++    # stream failure via a buffered text request. Never retry partial replies,
++    # ambiguous disconnects, timeouts, auth, billing or rate-limit errors.
++    # This function only plans text; no media is submitted here.
+     preferred=request['model']
+     if any(isinstance(msg.get('content'),list) and any(part.get('type')=='image_url' for part in msg['content']) for msg in request['messages']):preferred=DIRECTOR_MODEL
+     order=(DIRECTOR_MODEL,FALLBACK_CHAT_MODEL) if preferred==DIRECTOR_MODEL else (FAST_CHAT_MODEL,FALLBACK_CHAT_MODEL,DIRECTOR_MODEL)
+@@ -1769,7 +1771,7 @@
+                         if message:emit(message)
+                     print(f'Director timing model={model} route={path} buffered_total={time.monotonic()-started:.2f}s',flush=True)
+                     return raw
+-                raw='';previous='';complete=False
++                raw='';previous='';complete=False;stream_rejected=False
+                 for line in r.iter_lines(chunk_size=1):
+                     if not line.startswith(b'data:'):continue
+                     data=line[5:].strip()
+@@ -1778,7 +1780,16 @@
+                         break
+                     event=json.loads(data);kind=event.get('type','')
+                     if event.get('error') or kind in ('error','response.failed','response.incomplete'):
+-                        raise RuntimeError('Director stream failed. No media generation was started.')
++                        err=event.get('error') or (event.get('response') or {}).get('error') or (event if kind=='error' else {})
++                        if not isinstance(err,dict):err={'message':str(err)}
++                        # Never log raw provider messages: they can contain user text or secrets.
++                        code=str(err.get('code') or err.get('type') or kind or 'unknown')
++                        safe_code=code if re.fullmatch(r'[A-Za-z0-9_.-]{1,60}',code) else 'unknown'
++                        print(f'Director upstream stream error model={model} route={path} code={safe_code} partial={bool(raw)}',flush=True)
++                        permanent=re.search(r'auth|key|billing|balance|credit|quota|rate.limit|permission|forbidden|insufficient|content.filter|policy|safety|invalid.request|token.limit|context.length|\b(?:401|402|403|429)\b',code+' '+str(err.get('message','')),re.I)
++                        if not raw and not complete and kind!='response.incomplete' and not permanent:
++                            stream_rejected=True;break
++                        raise RuntimeError(f'Director upstream stream failed ({safe_code}). No media generation was started.')
+                     if path=='/responses':
+                         if kind=='response.output_text.delta' and isinstance(event.get('delta'),str):raw+=event['delta']
+                         elif kind=='response.completed':
+@@ -1795,6 +1806,21 @@
+                     if message and message!=previous:
+                         if not previous:print(f'Director timing model={model} route={path} first_visible={time.monotonic()-started:.2f}s',flush=True)
+                         emit(message);previous=message
++                if stream_rejected:
++                    r.close()
++                    director_stage(emit,'model','Recovering Director response','Upstream stream rejected; switching to a buffered text reply')
++                    buffered=dict(body,stream=False)
++                    with e.requests.post(e.ARGO+path,headers={'Authorization':'Bearer '+key.strip()},json=buffered,stream=False,timeout=(10,timeout),allow_redirects=False) as recovered:
++                        if not recovered.ok or 300<=recovered.status_code<400:
++                            raise RuntimeError(f'Director recovery failed: HTTP {recovered.status_code}. No media generation was started.')
++                        data=recovered.json()
++                        raw=completed_response(data) if path=='/responses' else data['choices'][0]['message']['content']
++                        if not isinstance(raw,str) or not raw or len(raw)>100000:
++                            raise RuntimeError('Director recovery returned no usable text. No media generation was started.')
++                        message=partial_message(raw)
++                        if message:emit(message)
++                        print(f'Director timing model={model} route={path} buffered_recovery={time.monotonic()-started:.2f}s',flush=True)
++                        return raw
+                 if not complete or not raw:raise RuntimeError('Director stream ended early. No media generation was started.')
+                 print(f'Director timing model={model} route={path} total={time.monotonic()-started:.2f}s',flush=True)
+                 return raw
+@@ -2468,7 +2494,7 @@
+ 
+ 
+ class Handler(BaseHTTPRequestHandler):
+-    server_version='DexyStudio/5.4.6';protocol_version='HTTP/1.0'
++    server_version='DexyStudio/5.4.8';protocol_version='HTTP/1.0'
+     def log_message(self,fmt,*args):pass
+     def event(self,obj):
+         with self.event_lock:
+@@ -2509,7 +2535,7 @@
+     def do_GET(self):
+         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
+         try:
+-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.6'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
++            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.8'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+             if u.path=='/':
+                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
+             if u.path=='/studio-api/balance':

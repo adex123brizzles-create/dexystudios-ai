@@ -1,0 +1,101 @@
+"""Offline recovery and real local stitching checks; never call a paid provider."""
+import os, json, tempfile, threading, unittest, subprocess, hashlib
+from pathlib import Path
+from unittest.mock import patch, Mock
+from http.server import ThreadingHTTPServer
+import requests
+_tmp=tempfile.TemporaryDirectory()
+os.environ.setdefault('DEXY_DATA_DIR',str(Path(_tmp.name)/'projects'))
+import studio_web as s
+import engine as e
+
+REPLY='{"message":"Ready","action":"chat"}'
+def response(events=None,body=None):
+    r=Mock()
+    r.status_code=200; r.ok=True
+    r.headers={'Content-Type':'text/event-stream' if events is not None else 'application/json'}
+    r.iter_lines.return_value=[b'data: '+json.dumps(x).encode() for x in events or []]
+    r.json.return_value=body
+    r.__enter__=Mock(return_value=r);r.__exit__=Mock(return_value=False)
+    return r
+def request():
+    return {'model':s.FAST_CHAT_MODEL,'messages':[{'role':'user','content':'Discuss my film'}],'max_completion_tokens':100}
+def error(code='server_error'):
+    return {'error':{'code':code},'type':'error'}
+
+class RecoveryTests(unittest.TestCase):
+    def test_explicit_empty_error_recovers_once_with_buffered_text(self):
+        emitted=[]
+        with patch.object(e.requests,'post',side_effect=[response([error()]),response(body={'choices':[{'message':{'content':REPLY}}]})]) as post:
+            self.assertEqual(s.director_request(request(),'test',5,emitted.append),REPLY)
+            self.assertEqual(post.call_count,2)
+            self.assertTrue(post.call_args_list[0].kwargs['json']['stream'])
+            self.assertFalse(post.call_args_list[1].kwargs['json']['stream'])
+            self.assertEqual(emitted,['Ready'])
+    def test_no_retry_after_partial_or_permanent_error(self):
+        delta={'choices':[{'index':0,'delta':{'content':'{"message":"Partial'}}]}
+        for events in ([delta,error()],[error('insufficient_quota')],[error('invalid_api_key')]):
+            with self.subTest(events=events),patch.object(e.requests,'post',return_value=response(events)) as post:
+                with self.assertRaises(RuntimeError):s.director_request(request(),'test',5,lambda x:None)
+                self.assertEqual(post.call_count,1)
+    def test_no_retry_ambiguous_eof(self):
+        with patch.object(e.requests,'post',return_value=response([])) as post:
+            with self.assertRaisesRegex(RuntimeError,'ended early'):s.director_request(request(),'test',5,lambda x:None)
+            self.assertEqual(post.call_count,1)
+    def test_normal_stream(self):
+        events=[{'choices':[{'index':0,'delta':{'content':REPLY},'finish_reason':None}]},{'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]
+        with patch.object(e.requests,'post',return_value=response(events)) as post:
+            self.assertEqual(s.director_request(request(),'test',5,lambda x:None),REPLY)
+            self.assertEqual(post.call_count,1)
+
+class StitchTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.old_root=s.ROOT
+        s.ROOT=Path(self.temp.name)/'projects';s.ROOT.mkdir()
+        s.PENDING.clear()
+        self.p=s.project('Test film',True)
+        self.server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=self.server.serve_forever,daemon=True).start()
+        self.base='http://127.0.0.1:'+str(self.server.server_port)
+    def tearDown(self):
+        self.server.shutdown();self.server.server_close()
+        s.PENDING.clear();s.ROOT=self.old_root;self.temp.cleanup()
+    def post(self,path,**body):
+        r=requests.post(self.base+'/studio-api/'+path,json={'project':self.p.name,**body},headers={'X-Dexy-Request':'1'},timeout=30)
+        self.assertEqual(r.status_code,200,r.text)
+        return r.json()
+    def test_director_http_stream_recovers_and_saves_reply(self):
+        events=[error()]
+        recovered=response(body={'choices':[{'message':{'content':REPLY}}]})
+        with patch.dict(s.KEYS,{'argo':'test'}),patch.object(e.requests,'post',side_effect=[response(events),recovered]) as provider:
+            r=requests.Session().post(self.base+'/studio-api/chat',json={'project':self.p.name,'text':'Please discuss the story structure','files':[],'mode':'director','stream':True},headers={'X-Dexy-Request':'1'},timeout=20)
+        self.assertEqual(r.status_code,200)
+        self.assertIn('text/event-stream',r.headers['Content-Type'])
+        packets=[json.loads(line[5:]) for line in r.text.splitlines() if line.startswith('data:')]
+        self.assertEqual(packets[-1]['type'],'final')
+        self.assertTrue(packets[-1]['result']['ok'],packets)
+        self.assertEqual(e.read_chat(self.p)[-1]['text'],'Ready')
+        self.assertEqual(provider.call_count,2)
+    def test_stitch_right_takes_through_http_and_preserve_sources(self):
+        clip_names=['a.mp4','b.mp4','retake.mp4']
+        for name,color in zip(clip_names,['red','blue','green']):
+            subprocess.run([e.FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','color=c='+color+':s=320x240:r=25:d=1','-c:v','libx264','-pix_fmt','yuv420p','-y',str(self.p/'Media'/name)],check=True)
+        digests={name:hashlib.sha256((self.p/'Media'/name).read_bytes()).hexdigest() for name in clip_names}
+        for name,num in zip(clip_names,[1,2,1]):
+            task=self.post('register-take',file=name,clip_number=num,confirm=True)['task']
+            self.post('take-review',task=task,decision='rejected' if name=='retake.mp4' else 'approved',confirm=True)
+        with patch.object(s,'director_plan',side_effect=AssertionError('stitch should be local')):
+            self.post('chat',text='Can you stitch the right takes together for me?',files=[],mode='director',stream=True)
+            review=e.read_chat(self.p)[-1]
+            self.assertEqual(review['join_review'],clip_names[:2])
+            self.post('action',token=review['approval'],approve=True)
+        item=e.read_chat(self.p)[-1]
+        self.assertEqual(item['assembly_sources'],clip_names[:2])
+        out=self.p/'Media'/item['outputs'][0]
+        self.assertAlmostEqual(e.info(out)['duration'],2,delta=.15)
+        self.assertEqual(e.stream_signature(out),e.stream_signature(self.p/'Media'/'a.mp4'))
+        for name,digest in digests.items():
+            self.assertEqual(hashlib.sha256((self.p/'Media'/name).read_bytes()).hexdigest(),digest)
+
+if __name__=='__main__':unittest.main()
