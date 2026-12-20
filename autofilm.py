@@ -74,8 +74,15 @@ def full_script_parts(raw,default):
         switch=re.search(r'(?i)\[\s*(NEW(?: SCENE)?|EXTEND)\s*\]|(?:[:—–-]\s*|^\s*transition\s*:\s*)(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',title)
         if not switch:switch=re.search(r'(?im)^[ \t]*transition[ \t]*:[ \t]*(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',part)
         mode=next((x for x in switch.groups() if x),None) if switch else None
+        method=re.search(r'(?im)^[ \t]*(?:[-*]+[ \t]*)*generation method[ \t]*:[ \t]*(?:\*\*)?([^\n]+)',part)
+        if method:
+            declared=method[1].strip()
+            method_mode='extend' if re.match(r'(?i)(?:NATIVE\s+(?:VIDEO\s+)?)?EXTENSION\b|EXTEND\b',declared) else 'new_scene' if re.match(r'(?i)NEW\b|FRESH\b',declared) else None
+            if method_mode:
+                if mode and ('new_scene' if mode.upper().startswith('NEW') else 'extend')!=method_mode:raise ValueError(f'Clip {i+1}: conflicting supplied generation methods.')
+                mode=declared if method_mode=='extend' else 'NEW SCENE'
         route='new_scene' if mode and mode.upper().startswith('NEW') else 'extend' if mode else None
-        explicit_source=re.search(r'(?i)\bextend\s+clip\s*#?\s*(\d+)',mode or '')
+        explicit_source=re.search(r'(?i)\b(?:extend|extension\s+(?:of|from))\s+clip\s*#?\s*(\d+)',mode or '')
         if route=='extend' and (not i or explicit_source and int(explicit_source[1])!=i):raise ValueError(f'Clip {i+1}: extend only the immediately preceding clip.')
         rows.append(dict(number=i+1,text=part,title=title[:160],seconds=sec,route=route))
     return preamble,rows,assembly
@@ -184,7 +191,7 @@ class AutoFilm:
         return {**{k:j.get(k) for k in ('id','state','phase','message','title','input_mode','durations','images_done','spent_estimate','budget','pause_requested','crowd_size','partial_cut','review_required')},
                 'review_items':review_items(j),'reference_notes':[a['reference_note'] for a in j.get('assets',[]) if a.get('reference_note')],
                 'voice_count':sum(bool(a.get('voices')) for a in j.get('assets',[])),
-                'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'ending_location':r.get('ending_location'),'ending_story_time':r.get('ending_story_time'),'extension_source_clip':r.get('extension_source_clip'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and r.get('continuation') and not r.get('continuity_review')),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
+                'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'ending_location':r.get('ending_location'),'ending_story_time':r.get('ending_story_time'),'extension_source_clip':r.get('extension_source_clip'),'actual_route':r.get('actual_route'),'visual_reference_clip':r.get('visual_reference_clip'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and r.get('continuation') and not r.get('continuity_review')),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
     def save(self,p,j,worker=True):
         with self.s.LOCK:
             old=self.read(p)
@@ -458,21 +465,58 @@ class AutoFilm:
         return obj
     def make_outline(self,p,j):
         faithful=j.get('input_mode')=='full_script'
-        obj=self.text(p,j,"Return JSON title, logline, story (full story with beginning, middle, ending), visual_style, assets (1–12 objects with name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean), and beats (one concise plot beat for EVERY clip in order). Also return description and tags for publishing. Use exact supplied names; one consistent asset per identity/wardrobe. For real or existing actors including Dexy, choose the original catalogue image group or mark requires_original=true; never invent their identity. Invent fictional characters only where appropriate. Assign visually distinctive descriptions to every cast member. Use a unique asset name. Prioritize explicitly selected CURRENT PROJECT originals for their intended characters; use older project aliases only as fallback. Never inherit another film's clothes, earrings, jewelry or styling; use this production's specified appearance and do not invent accessories. Do not select unrelated assets."+(' FULL SCRIPT: extract the existing cast, settings, appearance and a non-creative index/summary of each supplied numbered clip. Do not invent, alter, omit or rewrite any event, character, dialogue, timing, action, wardrobe or visual direction. The script text is the only authority; summaries are for metadata, never generation.' if faithful else ''),{'brief':j['brief'],'duration':j['duration'],'clip_durations':j['durations'],'kind':j['kind'],'catalogue':j['catalog'],'ratio':j['ratio']},maximum=11000)
-        title=string(obj.get('title'),100);story=string(obj.get('story'),10000);style=string(obj.get('visual_style'),2500)
-        beats=obj.get('beats');items=obj.get('assets')
+        context={'brief':j['brief'],'duration':j['duration'],'clip_durations':j['durations'],'kind':j['kind'],'catalogue':j['catalog'],'ratio':j['ratio']}
+        if faithful:
+            # Restore deterministic method directives in already-paused, unrendered
+            # journals created before Generation method: was recognized.
+            shared,sections,assembly=full_script_parts(j['brief'],30 if not j.get('script_sections') else j['script_sections'][0]['seconds'])
+            if [x['seconds'] for x in sections]==j['durations'] and not j.get('scenes') and not j.get('assets') and not j.get('spent_estimate'):
+                j.update(script_global=shared,script_sections=sections,script_assembly=assembly)
+                self.save(p,j)
+            context={'shared_instructions':j['script_global'],'clips':j['script_sections'],'catalogue':j['catalog'],'ratio':j['ratio']}
+            system=("FULL SCRIPT CAST INDEX ONLY. Return a JSON object with assets (1–12 objects; each has name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean). Extract exact principal cast names, wardrobe, environment and important reusable props from the authoritative supplied script. No story, scene prose, visual_style, beats, title, logline or publishing copy is required. Name max 80 characters; appearance max 1800 characters, preferably 200–700. Use exact supplied names; one consistent asset per identity/wardrobe. Do not assign named principals to anonymous extras. A crowd of unnamed people is anonymous background casting; it never requires an original image. Fictional characters, locations and props without a user-provided original are created automatically; set requires_original=false. Never invent or change a real character's appearance. Prioritize only the production's current project originals; for Dexy or another real actor mark requires_original=true. Use null for a fictional character without an original. Return only compact valid JSON.")
+        else:
+            system="Return JSON title, logline, story (full story with beginning, middle, ending), visual_style, assets (1–12 objects with name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean), and beats (one concise plot beat for EVERY clip in order). Also return description and tags for publishing. Use exact supplied names; one consistent asset per identity/wardrobe. For real or existing actors including Dexy, choose the original catalogue image group or mark requires_original=true; never invent their identity. Invent fictional characters only where appropriate. Assign visually distinctive descriptions to every cast member. Use a unique asset name. Prioritize explicitly selected CURRENT PROJECT originals for their intended characters; use older project aliases only as fallback. Never inherit another film's clothes, earrings, jewelry or styling; use this production's specified appearance and do not invent accessories. Do not select unrelated assets. Field limits: title 100, logline 600, story 10000, visual_style 2500, each beat 700, name 80, appearance 1800 characters."
+        for attempt in range(2 if faithful else 1):
+            try:
+                obj=self.text(p,j,system,context,maximum=6000 if faithful else 11000)
+                self.apply_outline(p,j,obj,faithful)
+                return
+            except (ValueError,RuntimeError) as ex:
+                if j.get('inflight') or 'call limit reached' in str(ex):raise
+                if not faithful or attempt:raise ValueError('Cast planning needs attention: '+self.s.error_text(ex)+' Original script preserved; no video submitted.' if faithful else self.s.error_text(ex)) from None
+                context['validation_error']=self.s.error_text(ex)
+                j['message']='Automatically correcting cast index; original script preserved. No media submitted.'
+                self.save(p,j)
+    def apply_outline(self,p,j,obj,faithful):
+        if faithful:
+            # These descriptive fields are NOT needed to execute a supplied script.
+            # Derive a stable local index; no model-written screenplay to truncate,
+            # omit or exceed a length limit. Scene text remains entirely verbatim.
+            title_line=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*TITLE[ \t]*:[ \t]*(.+)$',j['script_global'])
+            title=(title_line[1].strip().strip('*') if title_line else p.name)[:100] or 'Untitled production'
+            story='\n'.join(x['title'] for x in j['script_sections'])
+            style='Follow the exact original production directions and scene scripts.'
+            beats=[x['title'] for x in j['script_sections']]
+            logline=title
+        else:
+            title=string(obj.get('title'),100,1,'Outline title');story=string(obj.get('story'),10000,1,'Outline story');style=string(obj.get('visual_style'),2500,1,'Outline visual_style')
+            beats=obj.get('beats');logline=string(obj.get('logline'),600,1,'Outline logline')
+        items=obj.get('assets')
         if not isinstance(beats,list) or len(beats)!=len(j['durations']) or not isinstance(items,list) or not 1<=len(items)<=MAX_ASSETS:raise ValueError('Incomplete story or cast bible. No video has been generated.')
-        beats=[string(x,700) for x in beats];assets=[];names=set()
+        beats=[string(x,700,1,'Outline beat '+str(i+1)) for i,x in enumerate(beats)];assets=[];names=set()
         for i,a in enumerate(items):
             if not isinstance(a,dict):raise ValueError('Invalid cast bible.')
-            name=string(a.get('name'),80);kind=a.get('kind')
+            name=string(a.get('name'),80,1,'Cast asset '+str(i+1)+' name');kind=a.get('kind')
             if kind not in ('character','location','product','prop') or name.casefold() in names:raise ValueError('Invalid or duplicate cast identity.')
             names.add(name.casefold())
-            appearance=string(a.get('appearance'),1800)
+            appearance=string(a.get('appearance'),1800,1,'Cast appearance for '+name)
             exact=[r for r in j['catalog'] if r['alias'].casefold()==name.casefold()]
             local=[r for r in exact if r['local']]
             chosen=next((r for r in j['catalog'] if r['id']==a.get('catalogue_id')),None)
-            required=a.get('requires_original') is True or (kind=='character' and bool(re.search(r'\bdexy\b',name,re.I)))
+            group=anonymous_group({'name':name})
+            required=not group and kind=='character' and (a.get('requires_original') is True or bool(re.search(r'\bdexy\b',name,re.I)))
+            if group:chosen=None;exact=[];local=[]
             selected_images=[n for n in j['selected'] if Path(n).suffix.lower() in self.e.IMAGE]
             if not selected_images:
                 current_images=list(dict.fromkeys(n for r in j['catalog'] if r['local'] for n in r['files'] if Path(n).suffix.lower() in self.e.IMAGE))
@@ -482,7 +526,8 @@ class AutoFilm:
             # A file selected explicitly is stronger than an old alias. Limit the
             # implicit single-photo shortcut to Dexy, never other characters.
             new_single=(kind=='character' and bool(re.search(r'\bdexy\b',name,re.I)) and len(selected_images)==1 and not any(other is not a and other.get('catalogue_id') in {r['id'] for r in selected_local} for other in items if isinstance(other,dict)))
-            if new_single:
+            if group:chosen=None
+            elif new_single:
                 chosen=next((r for r in selected_local if r['files']==selected_images),None) or (dict(selected_local[0],files=selected_images) if selected_local else None)
             elif selected_exact:chosen=selected_exact[0]
             elif chosen in selected_local:pass
@@ -504,7 +549,7 @@ class AutoFilm:
             assets.append(dict(id='A'+str(i+1),name=name,kind=kind,appearance=appearance,source=chosen,originals=[],sheet=None,voices=[],requires_original=required))
         if re.search(r'\b(?:starr(?:ing|s)|feature|featuring|cast|actor)\s+(?:me\s+as\s+)?dexy\b',j['brief'],re.I) and not any(a['kind']=='character' and re.search(r'\bdexy\b',a['name'],re.I) for a in assets):raise ValueError('The screenplay omitted the requested Dexy cast member.')
         tags=obj.get('tags',[]);tags=[t[:60] for t in tags if isinstance(t,str)][:12] if isinstance(tags,list) else []
-        j.update(title=title,story=story,visual_style=style,logline=string(obj.get('logline'),600),beats=beats,assets=assets,metadata={'title':title,'description':str(obj.get('description') or story)[:3500],'tags':tags},phase='scripts',message='Indexing the supplied script for cast and technical continuity; no rewriting.' if faithful else 'Writing the full screenplay and shot-by-shot continuity.')
+        j.update(title=title,story=story,visual_style=style,logline=logline,beats=beats,assets=assets,metadata={'title':title,'description':str(obj.get('description') or story)[:3500],'tags':tags},phase='scripts',message='Indexing the supplied script for cast and technical continuity; no rewriting.' if faithful else 'Writing the full screenplay and shot-by-shot continuity.')
         self.save(p,j)
     def write_scenes(self,p,j):
         if j.get('input_mode')=='full_script':return self.index_full_script(p,j)
@@ -867,6 +912,51 @@ class AutoFilm:
     def first_pass_left(self,j,index):
         return sum(cost for n,cost in enumerate(j['max_costs']) if n>index and j['scenes'][n]['state'] not in FINISHED_CLIPS)
 
+    def visual_continuity_reference(self,p,j,row,index,ip,vp):
+        """For a fresh shot, choose earlier accepted footage, never a rejected
+        take or an unrelated flashback. Return a silent excerpt and provenance."""
+        if not index:return None
+        # An explicit named continuity source takes priority over matching
+        # location/time. Only earlier saved clips from this production qualify.
+        match=re.search(r'(?i)\b(?:use|reference)\s+clip\s*#?\s*(\d+)\s+as\s+(?:the\s+)?(?:primary\s+)?(?:video\s+)?(?:visual\s+)?continuity reference',row['prompt'])
+        wanted=int(match[1]) if match else None
+        norm=lambda x:' '.join(str(x or '').casefold().split())
+        opening=(norm(row.get('location')),norm(row.get('story_time')))
+        candidates=[]
+        for old in j['scenes'][:index]:
+            if old.get('state')!='done' or old.get('lineage_stale') or not old.get('file') or not old.get('selected_task'):continue
+            start=(norm(old.get('location')),norm(old.get('story_time')))
+            end=(norm(old.get('ending_location')),norm(old.get('ending_story_time')))
+            explicit=old['number']==wanted
+            if explicit or all(opening) and opening in (start,end):
+                candidates.append((explicit,old['number'],opening==end or explicit,old))
+        for _,number,tail,old in sorted(candidates,key=lambda x:(x[0],x[1]),reverse=True):
+            try:
+                self.s.check_current_sources(p,[old['file']])
+                source=self.s.target(p,old['file'])
+                seconds=float(self.e.info(source)['duration'])
+                if seconds<2:continue
+                duration=min(6,seconds)
+                offset=max(0,seconds-duration-min(1,max(0,seconds-duration))) if tail else 0
+                suffix=hashlib.sha256((old['selected_task']+old['file']+str(offset)+str(duration)).encode()).hexdigest()[:16]
+                excerpt=p/'Media'/('reference_AutoFilm_'+j['id'][:8]+'_continuity_'+suffix+'.mp4')
+                if not excerpt.exists():
+                    tmp=excerpt.with_name('.'+excerpt.stem+'.'+secrets.token_hex(4)+'.mp4')
+                    try:
+                        self.e.ff(['-ss',str(offset),'-i',source,'-t',str(duration),'-map','0:v:0','-an','-c:v','libx264','-preset','fast','-crf','16','-pix_fmt','yuv420p','-movflags','+faststart',tmp])
+                        if self.e.info(tmp).get('audio'):raise ValueError('Continuity reference must be silent.')
+                        tmp.replace(excerpt)
+                    finally:tmp.unlink(missing_ok=True)
+                self.e.validate_video_settings(MODEL,row['seconds'],j['resolution'],j['ratio'],ip,vp,[excerpt])
+                estimate=self.e.video_reference_estimate([excerpt],row['seconds'],j['resolution'],MODEL)
+                if estimate>j['max_costs'][index]+1e-7 or j['spent_estimate']+estimate+self.first_pass_left(j,index)>j['budget']+1e-7:continue
+                return dict(clip=number,source_file=old['file'],source_task=old['selected_task'],file=excerpt.name,offset=offset,seconds=self.e.info(excerpt)['duration'],estimate=estimate)
+            except (ValueError,RuntimeError,OSError):continue
+        if wanted:
+            note=f"Clip {row['number']}: requested continuity reference Clip {wanted} is not usable within the approved budget; using locked stills and flagging the join for review."
+            if note not in j['warnings']:j['warnings'].append(note)
+        return None
+
     def accept_best(self,p,j,row):
         revision=row.get('revision_start')
         candidates=row['takes'][revision:] if revision is not None else row['takes']
@@ -901,6 +991,10 @@ class AutoFilm:
         if chosen and chosen.get('record',{}).get('continuity_fallback'):
             row['continuity_review']=chosen['record']['continuity_fallback']
         elif good:row.pop('continuity_review',None)
+        if chosen:
+            record=chosen.get('record',{})
+            row['actual_route']='extend' if record.get('source') else 'reference' if record.get('continuity_reference') else 'new_scene'
+            row['visual_reference_clip']=(record.get('continuity_reference') or {}).get('clip')
         row.pop('revision_start',None)
         self.save(p,j)
         if chosen:self.s.director_note(p,'AutoFilm '+('selected' if row['state']=='done' else 'saved provisional')+' Clip '+str(row['number'])+' after review.',outputs=[chosen['file']],task_id=chosen['task_id'])
@@ -936,6 +1030,8 @@ class AutoFilm:
             if source:self.s.check_current_sources(p,[source])
             context=min(20,self.e.info(self.s.target(p,source))['duration']) if source else None
             estimate=self.e.extension_estimate(context,row['seconds'],j['resolution'])[1] if source else self.e.MODELS[MODEL][j['resolution']]*row['seconds']
+            visual_ref=None if source else self.visual_continuity_reference(p,j,row,index,ip,vp)
+            if visual_ref:estimate=visual_ref['estimate']
             faithful=j.get('input_mode')=='full_script'
             correction=''
             if row['takes']:
@@ -944,6 +1040,7 @@ class AutoFilm:
             if new_speakers and not faithful:correction+='\nFirst-speaking voice anchor for '+', '.join(new_speakers)+': Each must deliver a distinct clean continuous 2–3 second solo line, no overlapping voices, music lowered during speech, natural exact dialogue, consistent accent and timbre. The source voice will be extracted from this accepted take.'
             if new_speakers and faithful:correction+='\nKeep the exact scripted dialogue and timing. Isolate each new speaker’s existing solo line where possible for voice sampling; never add or lengthen dialogue.'
             if voices:correction+='\nUse every named @Audio reference exclusively for its assigned speaker. Preserve vocal identity, accent, natural pacing and expressive tone; never transfer voices between cast members.'
+            if visual_ref:correction+=f"\nVISUAL CONTINUITY ONLY: @Video1 is a silent excerpt from earlier accepted Clip {visual_ref['clip']}. Match the established setting, cast placement, crowd scale, props and lighting where the script returns to that scene. Do NOT extend this footage, copy its actions or dialogue, or blend it into flashbacks. Generate the exact new timed shot; original named images and audio samples remain authoritative."
             if fallback:correction+='\nContinuity recovery: recreate the intended opening from the locked identities, environment and the intended last pose/action of the previous clip without copying its visual mistakes: '+str(prior.get('ending',''))[:1000]
             if j.get('crowd_size'):
                 correction+=f"\nCURRENT PRODUCTION CROWD DIRECTION (overrides sparse crowd in prior text/reference): Whenever the public confrontation/mob scene is present, stage a substantial crowd of approximately {j['crowd_size']} diverse people, spread in a naturally dense semicircle, multiple depth layers and realistic varied ordinary clothing. Wide establishing shots must convey the scale. The named principal characters are separately locked and remain prominently identifiable; anonymous background extras do not require individual reference sheets. No cloned faces or artificial identical extras. Preserve the crowd's geography and density across continuing scenes. Do not insert this crowd into private flashbacks, offices, homes or unrelated scenes. Tight close-ups need not show everyone."
@@ -971,12 +1068,15 @@ class AutoFilm:
             row['state']='submitting';j['message']='Submitting Clip '+str(row['number'])+' / '+str(len(j['scenes']));self.reserve(p,j,'video',estimate)
             receipt={}
             if source:tid=self.e.submit_extension(self.s.KEYS['argo'],self.s.target(p,source),prompt,row['seconds'],j['resolution'],'forward',context,ip,vp,True,receipt=receipt)
+            elif visual_ref:tid=self.e.submit(self.s.KEYS['argo'],MODEL,prompt,row['seconds'],j['resolution'],j['ratio'],ip,'reference',vp,video_refs=[self.s.target(p,visual_ref['file'])],receipt=receipt)
             else:tid=self.e.submit(self.s.KEYS['argo'],MODEL,prompt,row['seconds'],j['resolution'],j['ratio'],ip,'reference',vp,receipt=receipt)
             self.e.job_path(tid)
             plan={'action':'extend' if source else 'video','model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'input_mode':'reference','prompt':prompt}
             if source:plan.update(source=source,direction='forward',context=context)
-            record={'task_id':tid,'submitted_at':time.time(),'model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices,prompt),'submission_receipt':receipt}
+            if visual_ref:plan.update(visual_sources=[visual_ref['source_file']],reference_video_seconds=visual_ref['seconds'])
+            record={'task_id':tid,'submitted_at':time.time(),'model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices+([visual_ref['file']] if visual_ref else []),prompt),'submission_receipt':receipt}
             if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=row['seconds'])
+            if visual_ref:record['continuity_reference']=visual_ref
             if fallback:record['continuity_fallback']=fallback
             take={'task_id':tid,'record':record,'refs':imgs,'submitted':time.time()}
             row['takes'].append(take);row['state']='rendering';j['inflight']=None;self.save(p,j)
@@ -1066,7 +1166,14 @@ class AutoFilm:
             if i==0 or not row.get('file'):continue
             prior=j['scenes'][i-1]
             take=next((x for x in row.get('takes',[]) if x.get('task_id')==row.get('selected_task')),None)
-            source=(take or {}).get('record',{}).get('source')
+            record=(take or {}).get('record',{})
+            source=record.get('source')
+            visual=record.get('continuity_reference')
+            if visual:
+                anchor=next((x for x in j['scenes'][:i] if x['number']==visual['clip']),None)
+                if not anchor or anchor.get('selected_task')!=visual['source_task'] or anchor.get('lineage_stale'):
+                    row['lineage_stale']=True
+                    row['continuity_review']='This take references an earlier version of Clip '+str(visual['clip'])+'. Review the join after the targeted retake.'
             if source and (source!=prior.get('file') or prior.get('lineage_stale')):
                 row['lineage_stale']=True
                 row['continuity_review']='This take extends an earlier version of its preceding clip. Review or remake this join after the targeted retake.'

@@ -20,7 +20,7 @@ class AutoFilmTests(unittest.TestCase):
         self.original=self.library/'Media'/'Dexy Original.png'
         Image.new('RGB',(100,100),'#826749').save(self.original)
         s.remember(self.library,'Dexy',[self.original.name])
-        self.calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0;self.dialogues=['',''];self.voice_calls=[];self.voice_results=[];self.locations=['Hallway','Hallway'];self.story_times=['Night one','Night one']
+        self.calls=[];self.visual_calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0;self.dialogues=['',''];self.voice_calls=[];self.voice_results=[];self.locations=['Hallway','Hallway'];self.story_times=['Night one','Night one']
         self.payload=dict(brief='Produce a one-minute supernatural movie starring Dexy.',duration=60,resolution='480p',ratio='16:9',retakes=1,continuity='all',budget=45.0,confirm=True,prepare_publisher=True)
     def create(self,**kw):
         with patch.object(self.af,'start'):
@@ -28,6 +28,8 @@ class AutoFilmTests(unittest.TestCase):
     def request(self,req,key,timeout):
         system=req['messages'][0]['content'];data=json.loads(req['messages'][1]['content'][0]['text'])
         self.plan_calls+=1
+        if 'FULL SCRIPT CAST INDEX ONLY' in system:
+            return json.dumps({'assets':[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)]})
         if 'full story with beginning' in system:
             return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door']+['Continue through the door']*(len(data['clip_durations'])-2),assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film']))
         if 'FULL SCRIPT METADATA ONLY' in system:
@@ -42,8 +44,8 @@ class AutoFilmTests(unittest.TestCase):
         self.calls.append(('image',tuple(item['references'])))
         f=s.e.unique(p/'Media','Sheet','.png')
         Image.new('RGB',(100,100),'#826749').save(f);return f.name
-    def submit(self,key,model,prompt,seconds,res,ratio,refs,mode,audio_refs,receipt):
-        self.calls.append(('video',None,[x.name for x in refs],prompt,[x.name for x in audio_refs]));return 'task-'+str(len(self.calls))
+    def submit(self,key,model,prompt,seconds,res,ratio,refs,mode,audio_refs,receipt,video_refs=()):
+        self.calls.append(('video',None,[x.name for x in refs],prompt,[x.name for x in audio_refs]));self.visual_calls.append([x.name for x in video_refs]);return 'task-'+str(len(self.calls))
     def extend(self,key,path,prompt,seconds,res,direction,context,refs,voices,generate_audio,receipt):
         self.calls.append(('video',path.name,[x.name for x in refs],prompt,[x.name for x in voices]));return 'task-'+str(len(self.calls))
     def info(self,path):
@@ -93,6 +95,53 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(videos[1][1],j['scenes'][0]['file'])
         self.assertEqual(j['script_assembly'],'FINAL ASSEMBLY: Join the clips in order.')
         self.assertEqual(self.plan_calls,5) # outline, metadata, one reference review, two video reviews
+    def test_full_script_outline_accepts_asset_only_and_retries_invalid_cast(self):
+        script='TITLE: WHO WANTS THE STONE?\nDEXY: Only the uploaded original.\nTHE CROWD: 50 anonymous extras.\nCLIP 1 — The mob\nDuration: 20 seconds\nGeneration method: NEW GENERATION\nDexy intervenes between the crowd and frightened accused man.\nCLIP 2 — The stone\nDuration: 20 seconds\nGeneration method: NATIVE VIDEO EXTENSION OF CLIP 1\nDexy receives the stone and holds it out to the crowd.'
+        j=self.create(brief=script,input_mode='full_script')
+        # Legacy journal still has no parsed method directives.
+        for r in j['script_sections']:r['route']=None
+        j['state']='paused';j['text_calls']=3;j['error']='AI returned incomplete or oversized production text.'
+        self.af.save(self.p,j,False)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        requests=[]
+        def request(req,key,timeout):
+            data=json.loads(req['messages'][1]['content'][0]['text']);requests.append(data)
+            self.assertIn('FULL SCRIPT CAST INDEX ONLY',req['messages'][0]['content'])
+            original=next(x['id'] for x in data['catalogue'] if x['alias']=='Dexy')
+            assets=[dict(name='Dexy',kind='character',appearance='Exact supplied face',catalogue_id=original,requires_original=True),dict(name='THE CROWD',kind='character',appearance='50 diverse anonymous extras',catalogue_id=None,requires_original=True)]
+            if len(requests)==1:assets[0]['appearance']=''
+            else:self.assertIn('Cast appearance for Dexy',data['validation_error'])
+            return json.dumps({'assets':assets})
+        with patch.object(s,'director_request',side_effect=request):self.af.make_outline(self.p,j)
+        self.assertEqual(j['phase'],'scripts')
+        self.assertEqual(j['title'],'WHO WANTS THE STONE?')
+        self.assertEqual(j['brief'],script)
+        self.assertEqual(j['durations'],[20,20])
+        self.assertEqual([x['route'] for x in j['script_sections']],['new_scene','extend'])
+        crowd=j['assets'][1]
+        self.assertTrue(af.anonymous_group(crowd));self.assertFalse(crowd['requires_original']);self.assertIsNone(crowd['source'])
+        self.assertEqual(j['text_calls'],5);self.assertEqual(j['spent_estimate'],0);self.assertEqual(self.calls,[])
+
+    def test_flashback_return_references_accepted_earlier_clip_without_extension(self):
+        self.create(duration=90,budget=60.0,retakes=0)
+        self.locations=['Street','Office','Street'];self.story_times=['Present','Past','Present'];self.dialogues=['','','']
+        def info(path):
+            if '_continuity_' in path.name:return {'duration':6,'fps':25,'audio':False}
+            return {'duration':90 if 'AutoFilm ' in path.name or '.autofilm-' in path.name else 30,'fps':25,'audio':True}
+        def ff(args,*other,**kw):
+            if '_continuity_' in str(args[-1]):Path(args[-1]).write_bytes(b'silent excerpt')
+        j=self.execute(info=info,ff=ff)
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual([r['actual_route'] for r in j['scenes']],['new_scene','new_scene','reference'])
+        self.assertEqual(self.visual_calls[:2],[[],[]])
+        self.assertEqual(len(self.visual_calls[2]),1)
+        record=j['scenes'][2]['takes'][0]['record']
+        self.assertEqual(record['continuity_reference']['source_file'],j['scenes'][0]['file'])
+        self.assertEqual(record['production']['visual_sources'],[j['scenes'][0]['file']])
+        self.assertEqual(record['kind'],'generation')
+        self.assertLessEqual(j['spent_estimate'],j['budget'])
+        self.assertIn('VISUAL CONTINUITY ONLY',record['prompt'])
+
     def test_full_script_duration_and_number_validation(self):
         a='CLIP 1 [NEW] — 12 seconds\nDexy walks into the hall and pauses beside the door.'
         b='CLIP 2 [NEW]\nDuration: 8 seconds\nA deliberate hard cut to Dexy sitting in the office.'
