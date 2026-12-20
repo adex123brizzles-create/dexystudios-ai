@@ -3380,7 +3380,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.2';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3421,7 +3421,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':

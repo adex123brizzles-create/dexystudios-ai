@@ -49,8 +49,8 @@ const actualSend=ctx.send;ctx.send=async (...args)=>{try{return await actualSend
   assert.equal(dispatched.length,3);assert.equal(dispatched[2].text,'One tap');
   assert.ok(!html.includes('id="autofilmOpen"')&&!html.includes('id="productionOpen"'));
   assert.match(html,/studio-shortcut autofilm[^>]*data-page="autofilm"/);
-  assert.match(html,/modeSelect\.options\[1\]\.text='Sequential production/);
-  assert.match(html,/modeSelect\.options\[2\]\.text='Independent batch/);
+  assert.match(html,/modeSelect\.options\[1\]\.text='Full Script/);
+  assert.match(html,/modeSelect=options\(\['autonomous','full_script'\]/);
   assert.match(html,/assemble:false,budget:/);
   chatInput.value='Keep Director draft';await ctx.createSpace('Autonomous project','','autofilm');
   assert.equal(ctx.current,'autofilm');assert.equal(chatInput.value,'Keep Director draft');

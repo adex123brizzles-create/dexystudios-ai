@@ -30,6 +30,8 @@ class AutoFilmTests(unittest.TestCase):
         self.plan_calls+=1
         if 'full story with beginning' in system:
             return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door']+['Continue through the door']*(len(data['clip_durations'])-2),assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film']))
+        if 'FULL SCRIPT METADATA ONLY' in system:
+            return json.dumps({'scenes':[dict(number=x['number'],title='AI rewritten title',cast_assets=['A1'],speakers=[],dialogue='',prompt='UNAUTHORISED REWRITTEN SCENE',ending='Dexy looks at the door',location='Hallway',story_time='Night one',ending_location='Hallway',ending_story_time='Night one',transition_reason='Direct continuation',continuation=x['number']>1,opening_mode='extend' if x['number']>1 else 'new_scene') for x in data['clips']]})
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
         if 'exactly one for every requested' in system:
             return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',location=self.locations[x['number']-1],story_time=self.story_times[x['number']-1],ending_location=self.locations[x['number']-1],ending_story_time=self.story_times[x['number']-1],transition_reason='Direct continuation',continuation=x['number']>1) for x in data['requested_clips']]})
@@ -71,6 +73,38 @@ class AutoFilmTests(unittest.TestCase):
             stack.enter_context(patch.object(s.PUBLISHER,'register_finished',return_value=j['id']))
             s.ACTIVE[self.p.name]=j['id'];self.af.worker(self.p,j['id'])
         return self.af.read(self.p)
+    def test_full_script_exact_sections_timing_and_routing(self):
+        shared='Dexy wears the original charcoal coat. No earrings. Exactly fifty people in the crowd.'
+        first='CLIP 1 [NEW] — 30 seconds\nDexy stands in the hallway holding a stone; hold the exact composition. Keep his left hand still.'
+        second='CLIP 2 [EXTEND] — 30 seconds\nDexy continues from the exact previous shot, then lowers the stone; do not insert any additional dialogue.'
+        script=shared+'\n\n'+first+'\n\n'+second+'\n\nFINAL ASSEMBLY: Join the clips in order.'
+        self.create(brief=script,input_mode='full_script',default_clip_seconds=15,duration=15)
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(j['brief'],script)
+        self.assertEqual(j['durations'],[30,30])
+        self.assertEqual(j['script_sections'][0]['text'],first);self.assertEqual(j['script_sections'][1]['text'],second)
+        self.assertEqual([r['prompt'] for r in j['scenes']],[first,second])
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(len(videos),2)
+        for v,original in zip(videos,[first,second]):
+            self.assertIn(shared,v[3]);self.assertIn(original,v[3]);self.assertNotIn('UNAUTHORISED REWRITTEN SCENE',v[3])
+            self.assertNotIn('AI rewritten title',v[3])
+        self.assertEqual(videos[1][1],j['scenes'][0]['file'])
+        self.assertEqual(j['script_assembly'],'FINAL ASSEMBLY: Join the clips in order.')
+        self.assertEqual(self.plan_calls,5) # outline, metadata, one reference review, two video reviews
+    def test_full_script_duration_and_number_validation(self):
+        a='CLIP 1 [NEW] — 12 seconds\nDexy walks into the hall and pauses beside the door.'
+        b='CLIP 2 [NEW]\nDuration: 8 seconds\nA deliberate hard cut to Dexy sitting in the office.'
+        settings=self.af.settings(dict(self.payload,brief=a+'\n'+b,input_mode='full_script',default_clip_seconds=30))
+        self.assertEqual(settings['durations'],[12,8]);self.assertEqual(settings['duration'],20)
+        for invalid in [a+'\n'+b.replace('CLIP 2','CLIP 3'),a.replace('12 seconds','35 seconds'),a.replace('[NEW]','[EXTEND]'),'Do a movie with no numbered clip headings.']:
+            with self.assertRaises(ValueError):self.af.settings(dict(self.payload,brief=invalid,input_mode='full_script'))
+        self.assertEqual(self.calls,[])
+    def test_full_script_default_duration_only_when_unspecified(self):
+        source='CLIP 1 [NEW]\nDexy stands near the door, holding a stone firmly in one hand.'
+        plan=self.af.settings(dict(self.payload,brief=source,input_mode='full_script',default_clip_seconds=17))
+        self.assertEqual(plan['durations'],[17]);self.assertEqual(plan['script_sections'][0]['text'],source)
     def test_legacy_paused_four_clip_draft_is_repaired_in_small_batches(self):
         j=self.create(duration=120,budget=60.0)
         # Reproduce an existing journal after outline, draft and failed critique.
