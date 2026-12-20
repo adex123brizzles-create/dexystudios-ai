@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote, quote
 import engine as e
 import autopublisher as ap
+import autofilm as af
+import sys
 ROOT=Path(os.environ.get('DEXY_DATA_DIR','/var/data/projects')).resolve()
 ROOT.mkdir(parents=True,exist_ok=True)
 UI=Path(__file__).with_name('studio.html')
@@ -2993,8 +2995,10 @@ PUBLISHER=ap.Publisher(ROOT.parent/(ROOT.name+'.autopublisher'),
     lambda:global_library(project_names())[0],
     lambda project_name,file_name:target(library_project(project_name),file_name))
 
+AUTOFILM=af.AutoFilm(sys.modules[__name__])
+
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.4.12';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.5.0';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3035,7 +3039,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.4.12'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.5.0'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -3058,6 +3062,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'job_id':job['id'],'title':job['title'],'source_duration':ap.probe(p/'movie.mp4')[2]})
                 if action=='job':return self.reply(PUBLISHER.read(PUBLISHER.folder(q.get('id'))))
                 return self.reply({'error':'Not found'},404)
+            if u.path=='/studio-api/autofilm':
+                self.guard()
+                with LOCK:
+                    p=project(q['project']);return self.reply({'job':AUTOFILM.summary(p) if q.get('summary')=='1' else AUTOFILM.read(p)})
             if u.path=='/studio-api/production':
                 self.guard()
                 with LOCK:
@@ -3421,8 +3429,15 @@ class Handler(BaseHTTPRequestHandler):
                     name=import_library_asset(p,b.get('source'),b.get('file'))
                     return self.reply({'name':name})
                 p=library_project(b.get('project')) if u.path=='/studio-api/delete' else project(b.get('project'))
+                if u.path.startswith('/studio-api/autofilm/'):
+                    action=u.path.rsplit('/',1)[1]
+                    result=AUTOFILM.action(p,action,b)
+                    return self.reply(result if action=='preview' else {'job':result})
                 if u.path.startswith('/studio-api/production/'):
-                    action=u.path.rsplit('/',1)[1];result=production_action(p,action,b)
+                    action=u.path.rsplit('/',1)[1]
+                    auto=AUTOFILM.read(p)
+                    if action in ('start','resume','retry') and auto and auto['state'] not in af.TERMINAL:raise ValueError('Complete or end AutoFilm first.')
+                    result=production_action(p,action,b)
                     return self.reply(result if action=='preview' else {'job':result})
                 if p.name in CHAT_ACTIVE:raise ValueError('Director is still working in this project. Wait or refresh before retrying.')
                 if u.path=='/studio-api/rename-project':
@@ -3640,4 +3655,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     production_recover()
+    AUTOFILM.recover()
     ThreadingHTTPServer(('127.0.0.1',8502),Handler).serve_forever()

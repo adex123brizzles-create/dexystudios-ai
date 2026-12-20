@@ -454,6 +454,39 @@ class Publisher:
         self.save(p,job)
         return job
 
+    def register_finished(self, ident, source, title, supplied_metadata, quality):
+        """Idempotently stage an already assembled AutoFilm movie for review, never upload."""
+        if not re.fullmatch(r'[a-f0-9]{32}',str(ident)):raise ValueError('Invalid AutoFilm production identifier.')
+        source=Path(source)
+        if not source.is_file() or source.is_symlink():raise ValueError('Finished movie unavailable.')
+        with self.lock:
+            self.base.mkdir(mode=0o700,parents=True,exist_ok=True)
+            folder=self.base/ident
+            if folder.is_symlink():raise ValueError('Invalid publishing folder.')
+            folder.mkdir(mode=0o700,exist_ok=True)
+            if (folder/'job.json').is_file():
+                existing=self.read(folder)
+                if existing.get('autofilm_id')!=ident:raise ValueError('Publishing identifier conflict.')
+                return ident
+            dest=folder/'movie.mp4';tmp=folder/'movie.part.mp4'
+            if not dest.exists():
+                tmp.unlink(missing_ok=True)
+                try:
+                    try:os.link(source,tmp)
+                    except OSError:
+                        disk_check(folder,source.stat().st_size);shutil.copyfile(source,tmp)
+                    if abs(probe(tmp)[2]-probe(source)[2])>.25:raise ValueError('Movie copy duration mismatch.')
+                    tmp.replace(dest)
+                finally:tmp.unlink(missing_ok=True)
+            duration=probe(dest)[2]
+            cover=folder/'thumbnail.jpg'
+            if not cover.exists():thumbnail(dest,cover,str(title)[:100])
+            tags=supplied_metadata.get('tags',[])
+            tags=[str(x)[:60] for x in tags if isinstance(x,str)][:7]
+            job={'id':ident,'autofilm_id':ident,'title':str(title)[:100],'created':time.time(),'state':'ready','candidates':[],'selected':[],'warnings':[],'message':'AutoFilm movie ready for review. Nothing uploaded or publicly posted.','quality':quality,'duration':duration,'metadata':{'title':str(supplied_metadata.get('title') or title)[:100],'description':str(supplied_metadata.get('description',''))[:3500],'tags':tags}}
+            self.save(folder,job)
+            return ident
+
     def start(self,p,job,fn,state):
         if self.active:
             raise ValueError('Another AutoPublisher job is running. Please wait.')
