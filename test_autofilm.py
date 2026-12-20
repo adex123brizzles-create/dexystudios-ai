@@ -204,6 +204,46 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(imgs,[a['sheet']]);self.assertIn('No earrings',' '.join(mapping))
         self.assertTrue(s.target(self.p,previous).exists())
 
+    def _prepared_corrected_sheet(self):
+        j=self.create()
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j);self.af.write_scenes(self.p,j)
+        a=j['assets'][0]
+        with patch.object(s,'director_image',side_effect=self.image):self.af.reference(self.p,j,a)
+        a.update(appearance_override='No earrings in the reference or any video frame.',sheet_attempts=2,use_sheet=False,review={'pass':False,'score':89,'reason':'Visible ear is bare, but both ears cannot be checked in all four panels. No video frames were supplied.'},reference_correction_failed=True)
+        j.update(state='paused');self.af.save(self.p,j,False)
+        return j,a
+
+    def test_hidden_ear_is_not_a_visible_defect(self):
+        j,a=self._prepared_corrected_sheet();prior_sheet=a['sheet'];spend=j['spent_estimate']
+        self.af.queue_existing_reference_review(a)
+        self.image_reviews=[{'pass':False,'score':89,'reason':'Visible ears bare; hidden ear cannot be inspected.','identity_consistent':True,'visible_conflict':False,'issue_type':'limited_view','limitations':'One ear hidden in profiles.'}]
+        with patch.object(s,'director_request',side_effect=self.request):self.af.review_reference(self.p,j,a)
+        self.assertTrue(a['use_sheet']);self.assertTrue(a['review']['pass']);self.assertEqual(a['sheet'],prior_sheet)
+        self.assertEqual(j['spent_estimate'],spend);self.assertEqual(len([c for c in self.calls if c[0]=='image']),1)
+        self.assertFalse(a.get('reference_correction_failed',False))
+
+    def test_actual_visible_earring_not_waived_by_good_score(self):
+        j,a=self._prepared_corrected_sheet();self.af.queue_existing_reference_review(a)
+        self.image_reviews=[{'pass':True,'score':89,'reason':'A silver earring is visible on the left ear.','identity_consistent':True,'visible_conflict':True,'issue_type':'visible_defect'}]
+        with patch.object(s,'director_request',side_effect=self.request):
+            with self.assertRaisesRegex(ValueError,'silver earring'):self.af.review_reference(self.p,j,a)
+        self.assertFalse(a['use_sheet']);self.assertTrue(a['reference_correction_failed'])
+        with self.assertRaisesRegex(ValueError,'visible mismatch'):
+            self.af.action(self.p,'accept-existing-reference',{'id':j['id'],'asset_id':a['id'],'sheet':a['sheet'],'confirm':True})
+        self.assertEqual(len([c for c in self.calls if c[0]=='image']),1)
+
+    def test_resume_rechecks_legacy_saved_sheet_without_image_generation(self):
+        j,a=self._prepared_corrected_sheet();sheet=a['sheet'];spend=j['spent_estimate']
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        a=j['assets'][0];self.assertTrue(a['recheck_existing_sheet']);self.assertNotIn('review',a);self.assertEqual(a['sheet'],sheet);self.assertEqual(j['spent_estimate'],spend)
+        self.assertEqual(a['reference_review_history'][0]['review']['score'],89)
+
+    def test_manual_accept_existing_sheet_keeps_original_verdict_and_budget(self):
+        j,a=self._prepared_corrected_sheet();sheet=a['sheet'];spend=j['spent_estimate']
+        j=self.af.action(self.p,'accept-existing-reference',{'id':j['id'],'asset_id':a['id'],'sheet':sheet,'confirm':True})
+        a=j['assets'][0];self.assertTrue(a['use_sheet']);self.assertFalse(a['review']['pass']);self.assertEqual(a['operator_reference_acceptance']['sheet'],sheet);self.assertEqual(j['spent_estimate'],spend)
+        self.assertFalse(a.get('reference_correction_failed',False));self.assertEqual(len([c for c in self.calls if c[0]=='image']),1)
+
     def test_end_to_end_cast_and_actual_extension(self):
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'))

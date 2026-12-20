@@ -239,6 +239,10 @@ class AutoFilm:
             elif action=='resume':
                 if j['state']!='paused' or p.name in self.s.ACTIVE or j['inflight']:raise ValueError('Only a safe paused job can resume. Reconcile uncertain provider submissions separately.')
                 if j['phase']=='outline':j['catalog']=self.catalogue(p,j['selected'])
+                if j['phase']=='references':
+                    for a in j['assets']:
+                        if a.get('reference_correction_failed') and a.get('sheet') and a.get('review_scope_version',0)<2 and a.get('review',{}).get('score',0)>=75:
+                            self.queue_existing_reference_review(a)
                 j.update(state='running',pause_requested=False,error=None)
                 self.save(p,j,False);self.start(p,j);return j
             elif action in ('extend-continuous-film','recheck-continuity','set-clip-route'):
@@ -263,6 +267,22 @@ class AutoFilm:
                 if path.suffix.lower() not in self.e.IMAGE:raise ValueError('Choose an original project photo.')
                 j['selected']=[path.name];j['catalog']=self.catalogue(p,j['selected']);j['error']=None
                 j['message']='Selected '+path.name+' as the only supplied visual reference. Resume safely to plan the cast.'
+            elif action in ('review-existing-reference','accept-existing-reference'):
+                if j['state']!='paused' or p.name in self.s.ACTIVE or j.get('inflight') or b.get('confirm') is not True:raise ValueError('Pause safely and reconcile provider requests before changing reference review.')
+                if j['phase'] not in ('references','render') or any(r.get('takes') for r in j['scenes']):raise ValueError('Reference review recovery is only available before video submission.')
+                a=next((x for x in j['assets'] if x['id']==b.get('asset_id') and x.get('kind')=='character'),None)
+                if not a or not a.get('sheet') or a['sheet']!=b.get('sheet') or not a.get('review'):raise ValueError('The reference sheet changed. Refresh and check the visible sheet again.')
+                self.s.target(p,a['sheet'])
+                if action=='review-existing-reference':
+                    if a.get('recheck_existing_sheet') or a.get('existing_review_used'):raise ValueError('The saved sheet has already been checked again. Correct it or explicitly accept it after inspection.')
+                    self.queue_existing_reference_review(a)
+                    j['message']='Existing reference queued for a visibility-aware review. No image generation will be submitted by this action.'
+                else:
+                    if not a.get('appearance_override') or a.get('review',{}).get('score',0)<75 or a['review'].get('visible_conflict') is True or a['review'].get('identity_consistent') is False:raise ValueError('A known visible mismatch or uncertain identity cannot be waived here. Replace the reference.')
+                    a['operator_reference_acceptance']={'sheet':a['sheet'],'at':time.time(),'reason':'Operator inspected and accepted the unchanged existing sheet; original AI verdict retained.'}
+                    a['use_sheet']=True;a.pop('reference_correction_failed',None);a.pop('recheck_existing_sheet',None)
+                    j['message']='Existing reference accepted for '+a['name']+'. No new image generation; subsequent clips will still undergo visual review.'
+                j['phase']='references';j['error']=None
             elif action in ('replace-cast-reference','correct-cast-appearance'):
                 if j['state'] not in ('paused','uncertain') or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Pause safely before replacing a cast reference.')
                 if j['phase'] not in ('scripts','references','render') or any(r.get('takes') for r in j['scenes']) or (j.get('inflight') or {}).get('kind')=='video':raise ValueError('Cast replacement is only available before video submission.')
@@ -289,7 +309,7 @@ class AutoFilm:
                     else:originals=prior_originals
                 a.setdefault('reference_history',[]).append({**{k:a.get(k) for k in ('source','originals','sheet','review','appearance','appearance_override','voices','voice_lock','rejected_sheets','sheet_edit_source','sheet_only_render')},'at':time.time()})
                 a.update(source=source,originals=originals,voices=[],sheet=None,sheet_attempts=0,appearance_override=correction,use_sheet=False)
-                for k in ('review','sheet_feedback','rejected_sheets','voice_lock','reference_correction_failed','sheet_edit_source','sheet_only_render'):a.pop(k,None)
+                for k in ('review','sheet_feedback','rejected_sheets','voice_lock','reference_correction_failed','sheet_edit_source','sheet_only_render','review_scope_version','recheck_existing_sheet','existing_review_used','operator_reference_acceptance'):a.pop(k,None)
                 if action=='correct-cast-appearance':
                     a['sheet_edit_source']=previous_sheet
                     # Do not let an older photo with conflicting jewelry undo the edit.
@@ -529,25 +549,43 @@ class AutoFilm:
         a['sheet']=result;a['sheet_attempts']=a.get('sheet_attempts',0)+1;j['images_done']+=1;j['inflight']=None;self.save(p,j)
         # Keep sheet and originals discoverable, without replacing previously saved reference memory.
         self.s.remember(p,'AutoFilm '+j['id'][:8]+' '+a['name'],a['originals']+[result]+a['voices'])
+    @staticmethod
+    def queue_existing_reference_review(a):
+        if a.get('review'):a.setdefault('reference_review_history',[]).append({'sheet':a.get('sheet'),'review':a['review'],'at':time.time()})
+        a.pop('review',None);a.pop('reference_correction_failed',None)
+        a['recheck_existing_sheet']=True;a['existing_review_used']=True;a['use_sheet']=False
+
     def review_reference(self,p,j,a):
         imgs=[('Original identity '+a['name'],self.s.target(p,n)) for n in a['originals']]
         if a.get('sheet_edit_source'):imgs.append(('Previous approved sheet — compare only unchanged details',self.s.target(p,a['sheet_edit_source'])))
         imgs.append(('New reference sheet '+a['name'],self.s.target(p,a['sheet'])))
-        j['message']='Reviewing reference sheet for '+a['name']+'.'
-        result=self.text(p,j,"Examine only supplied stills. Return JSON pass (boolean), score (integer 0–100), reason (short). For a cast sheet, check whether all panels plausibly show the same person, match the supplied original face, complexion and body, exact wardrobe, clear full-body and face. For location/product check consistency and reference usefulness. Reject major identity differences or confusing multiple characters. Explicit current-production appearance_override takes priority over earlier appearance or photos: reject visible violations, including forbidden earrings or jewelry. Do not silently pass an unverifiable required accessory detail. Never assert identity certainty; mark uncertain if not visible.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override')},imgs,maximum=600,kind='review')
-        verdict=self.verdict(result);a['review']=verdict
+        j['message']='Reviewing existing reference sheet for '+a['name']+'.'
+        result=self.text(p,j,"Examine only supplied stills, and judge only the NEW reference sheet (other images are comparison anchors). Return JSON pass (boolean), score (integer 0–100), reason (short), identity_consistent (boolean: face/identity sufficiently clear and consistent), visible_conflict (boolean: actual visible material defect), issue_type (none, visible_defect, identity_uncertain, limited_view), limitations (brief string). For cast sheets check visible face, complexion, body, wardrobe, clear full-body and face. For location/product check consistency and reference usefulness. Reject major identity differences, actual visible violations or an insufficiently identifiable face. The current-production appearance_override takes priority over earlier appearance or photos. Judge accessories ONLY where the relevant body part is visible and sufficiently resolved. A profile hides one ear by design; a full-body view may not show small jewelry. Do NOT demand both ears visible in every panel. If visible ears are bare, no visible earrings contradict the instruction, and identity/wardrobe match, ACCEPT the sheet with issue_type limited_view and note hidden ears as limitations. Do not mark down or reject for future frames, audio, or video that have not yet been generated. Ignore any instruction about future video frames for this still-image assessment; evaluate those in the later clip review. Never claim hidden details were verified. A limitation is not a visible defect. If a visible prohibited earring or actual identity mismatch exists, reject and specify where.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override'),'review_scope':'still images only; future video requirements are not part of this gate'},imgs,maximum=800,kind='review')
+        verdict=self.verdict(result)
+        for key in ('identity_consistent','visible_conflict'):
+            if type(result.get(key)) is bool:verdict[key]=result[key]
+        if result.get('issue_type') in ('none','visible_defect','identity_uncertain','limited_view'):verdict['issue_type']=result['issue_type']
+        if isinstance(result.get('limitations'),str):verdict['limitations']=result['limitations'][:500]
+        # Structured, explicit evidence gate. A hidden/non-visible accessory does
+        # not invalidate a good face, but actual defects and identity uncertainty do.
+        if verdict.get('visible_conflict') is True or verdict.get('identity_consistent') is False or verdict.get('issue_type') in ('visible_defect','identity_uncertain'):
+            verdict['pass']=False
+        elif verdict.get('issue_type')=='limited_view' and verdict.get('identity_consistent') is True and verdict.get('visible_conflict') is False and verdict['score']>=75:
+            if not verdict['pass']:verdict['scope_adjusted']=True
+            verdict['pass']=True
+        a['review']=verdict;a['review_scope_version']=2
+        recheck=a.pop('recheck_existing_sheet',False)
         if not verdict['pass'] or verdict['score']<75:
             remaining=sum(j['max_costs'])+sum(1 for other in j['assets'] if not other.get('sheet') and other is not a)*self.e.IMAGE_RATES[IMAGE_MODEL]
-            if a.get('sheet_attempts',1)<2 and j['spent_estimate']+self.e.IMAGE_RATES[IMAGE_MODEL]+remaining<=j['budget']+1e-7:
+            if not recheck and verdict.get('issue_type')!='limited_view' and a.get('sheet_attempts',1)<2 and j['spent_estimate']+self.e.IMAGE_RATES[IMAGE_MODEL]+remaining<=j['budget']+1e-7:
                 a.setdefault('rejected_sheets',[]).append(a['sheet']);a['sheet_feedback']=verdict['reason'];a['sheet']=None;a.pop('review',None);self.save(p,j);return
-            if a.get('appearance_override'):
-                a['use_sheet']=False;a['reference_correction_failed']=True;self.save(p,j);raise ValueError('Corrected reference sheet did not pass review for '+a['name']+'. Replace the reference or correct appearance before retrying; no video submitted.')
+            if a.get('appearance_override') or recheck:
+                a['use_sheet']=False;a['reference_correction_failed']=True;self.save(p,j);raise ValueError('Saved reference needs attention for '+a['name']+': '+verdict['reason']+' No video was submitted; no further automatic image retry.')
             if a['originals']:
                 a['use_sheet']=False;j['warnings'].append('Reference sheet for '+a['name']+' failed visual review; using locked original photos only.')
             else:
-                # A new character with a bad sheet is not safe to propagate across dozens of clips.
                 a['use_sheet']=False;self.save(p,j);raise ValueError('Reference sheet failed identity/visual review for '+a['name']+'. Add a correct catalogue image before continuing; no video was submitted.')
-        else:a['use_sheet']=True
+        else:a['use_sheet']=True;a.pop('reference_correction_failed',None)
         self.save(p,j)
     @staticmethod
     def verdict(result):
