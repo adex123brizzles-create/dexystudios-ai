@@ -1,0 +1,15 @@
+const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
+const html=fs.readFileSync(__dirname+'/studio.html','utf8');
+const parser=html.slice(html.indexOf('function parseIndependentPrompts('),html.indexOf('function renderIndependentBatch('));
+const ctx=vm.createContext({});vm.runInContext(parser,ctx);
+const parse=t=>JSON.parse(JSON.stringify(ctx.parseIndependentPrompts(t)));
+assert.deepEqual(parse(''),{prompts:[],preamble:''});
+assert.deepEqual(parse('Just one visual prompt'),{prompts:['Just one visual prompt'],preamble:''});
+assert.deepEqual(parse('Shared style\nCLIP 1 — Car\nDolly shot\n\nCLIP 2 — Robot\nWide shot\nCLIP 3 — Thriller\nMansion'),{prompts:['CLIP 1 — Car\nDolly shot','CLIP 2 — Robot\nWide shot','CLIP 3 — Thriller\nMansion'],preamble:'Shared style'});
+assert.equal(parse('**Clip 1** — A\nFirst prompt\n## Clip 2: B\nSecond prompt').prompts.length,2);
+assert.equal(parse('Shot 1: a car\nShot 2: a robot').prompts.length,1);
+assert.ok(html.includes("field('Seconds per clip',seconds)"));
+assert.ok(html.includes("advanced=el('details','batch-advanced')"));
+assert.ok(html.includes("assemble:false,budget:"));
+assert.ok(!html.includes("Split numbered prompts"));
+console.log('Simple batch parser, duration and advanced settings tests passed.');
