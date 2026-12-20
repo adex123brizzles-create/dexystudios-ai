@@ -216,4 +216,64 @@ class RenderSettingsTests(unittest.TestCase):
         self.assertIsNone(s.restorable_proposal(history+[{'text':'Production proposal cancelled. No media generation started.'}]))
         self.assertIsNone(s.restorable_proposal(history+[{'task_id':'existing-paid-job'}]))
 
+
+
+class LastChatExtensionTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.p=s.project(self.id().split('.')[-1][:65],create=True)
+        for name in ['older.mp4','latest.mp4','unrelated.mp4','face.png','body.png','new-face.png']:
+            (self.p/'Media'/name).write_bytes(b'test')
+        self.rows=[
+            dict(task_id='old-render',saved='older.mp4',clip_number=1,model='seedance-2.5'),
+            dict(task_id='recent-unnumbered',saved='latest.mp4',model='seedance-2.5',resolution='1080p',ratio='16:9',production=dict(references=['face.png','body.png'],action='video')),
+        ]
+        (self.p/'jobs.jsonl').write_text('\n'.join(json.dumps(r) for r in self.rows)+'\n')
+        self.history=[{'role':'assistant','text':'Earlier rendering','task_id':'old-render'},
+                      {'role':'assistant','text':'Latest rendering','task_id':'recent-unnumbered'},
+                      {'role':'user','text':'Uploaded a separate video','attachments':['unrelated.mp4']}]
+        s.e.save_chat(self.p,self.history)
+
+    def test_latest_chat_source_takes_priority_over_numbered_and_uploaded_video(self):
+        command='Extend the last video in chat.\n[EXTEND CLIP 1 — NATIVE VIDEO EXTENSION]\nDexy approaches the creature.'
+        role=s.role_selection(self.p,command,[s.target(self.p,'unrelated.mp4')],self.history)
+        self.assertEqual(role['extension_source'],'latest.mp4')
+        self.assertEqual(role['references'],['face.png','body.png'])
+        self.assertEqual(role['visual_sources'],[])
+        self.assertEqual(role['voice_sources'],[])
+    def test_numbered_request_still_chooses_numbered_take(self):
+        role=s.role_selection(self.p,'Extend clip 1',[],self.history)
+        self.assertEqual(role['extension_source'],'older.mp4')
+    def test_new_photo_supersedes_previous_reference_plates(self):
+        role=s.role_selection(self.p,'Extend the last video in chat',[s.target(self.p,'new-face.png')],self.history)
+        self.assertEqual(role['extension_source'],'latest.mp4')
+        self.assertEqual(role['references'],['new-face.png'])
+    def test_no_library_guess_when_chat_has_no_completed_video(self):
+        with self.assertRaisesRegex(ValueError,'No completed saved video'):
+            s.role_selection(self.p,'Extend the last video in chat',[],[{'role':'user','text':'uploaded','attachments':['unrelated.mp4']}])
+    def test_output_only_chat_video_can_be_selected(self):
+        h=self.history+[{'role':'assistant','text':'Saved edited take','outputs':['unrelated.mp4']}]
+        self.assertEqual(s.last_chat_video(self.p,h)[0].name,'unrelated.mp4')
+    def send(self,text):
+        run={}
+        with patch.object(s.e,'info',return_value={'duration':30}),patch.object(s,'direct_extension_acting',side_effect=lambda p,plan,*args:plan),patch.object(s,'start_director') as started:
+            s.Handler.handle_chat(s.DetachedChat(run),self.p,dict(mode='director',text=text,files=[]))
+            started.assert_not_called()
+        return s.e.read_chat(self.p)[-1]
+    def test_chat_source_selection_survives_followup_numbered_template(self):
+        first=self.send('Extend the last video in chat')
+        self.assertEqual(first['voice_extension']['extension_source'],'latest.mp4')
+        second=self.send('[EXTEND CLIP 1 — NATIVE VIDEO EXTENSION]\nDURATION: 30 seconds\nDexy carefully approaches the creature, whose eyes are filled with sorrow. He opens his hand and studies the animal before it moves toward the valley.')
+        self.assertEqual(second['proposal']['source'],'latest.mp4')
+        self.assertEqual(second['proposal']['references'],['face.png','body.png'])
+        self.assertEqual(second['proposal']['resolution'],'1080p')
+        self.assertTrue(second.get('approval'))
+    def test_correcting_failed_numbered_lookup_reuses_saved_scene(self):
+        failed=self.send('[EXTEND CLIP 19]\nDURATION: 30 seconds\nDexy carefully approaches the creature, whose eyes are filled with sorrow. He opens his hand and studies the animal before it moves toward the valley.')
+        self.assertTrue(failed['voice_extension']['awaiting_selection'])
+        corrected=self.send('Extend the last video in chat')
+        self.assertEqual(corrected['proposal']['source'],'latest.mp4')
+        self.assertIn('Dexy carefully approaches',corrected['proposal']['prompt'])
+        self.assertTrue(corrected.get('approval'))
+
 if __name__=='__main__':unittest.main()

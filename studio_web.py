@@ -1566,7 +1566,41 @@ def extension_intent(command):
     return bool(re.search(r'\b(?:extend|extension|continue from|continuation)\b',command,re.I))
 
 def direct_extension_instruction(command):
-    return bool(re.match(r'^\s*(?:(?:please|can you|could you|i want you to)\s+)*(?:extend|continue\s+(?:from|the|only))\b',command,re.I))
+    return bool(re.match(r'^\s*(?:\[\s*)?(?:(?:please|can you|could you|i want you to)\s+)*(?:extend|continue\s+(?:from|the|only))\b',command,re.I))
+
+def latest_chat_extension(command):
+    # Source-selection language, not incidental mentions inside a scene.
+    return bool(re.search(r'(?im)^\s*(?:\[\s*)?(?:(?:please|can you|could you|i want you to)\s+)*(?:extend|continue(?:\s+seamlessly)?(?:\s+directly)?)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:last|latest|most recent|previous)\s+(?:(?:rendered|generated|completed|saved)\s+)?(?:video|clip|take)\b',str(command or '')))
+
+def last_chat_video(p,history,excluded=()):
+    # Chat order is authoritative. Never choose by filename, upload time, or
+    # another project's Library. Only assistant-displayed video output qualifies.
+    jobs=records(p)
+    excluded=set(excluded)
+    for msg in reversed(history):
+        if not isinstance(msg,dict) or msg.get('role')!='assistant':continue
+        tid=msg.get('task_id')
+        row=jobs.get(tid,{}) if isinstance(tid,str) else {}
+        names=[]
+        if row:
+            name=saved_clip(p,tid,row)
+            if name:names.append(name)
+        for name in msg.get('outputs',[]) or []:
+            if isinstance(name,str) and Path(name).suffix.lower() in e.VIDEO and name not in names:names.append(name)
+        paths=[]
+        for name in names:
+            if name in excluded:continue
+            try:path=target(p,name)
+            except ValueError:continue
+            if path.suffix.lower() in e.VIDEO and path.stat().st_size:paths.append(path)
+        if len(paths)>1:raise ValueError('The latest chat response contains multiple saved videos. Select the one to extend.')
+        if paths:
+            source=paths[0]
+            if not row:
+                matched=[r for t,r in jobs.items() if saved_clip(p,t,r)==source.name]
+                if len(matched)==1:row=matched[0]
+            return source,row.get('production') or {}
+    raise ValueError('No completed saved video was found in this project chat yet. Wait for the latest render to finish saving or select the intended video.')
 
 def role_video_candidates(p,chosen,history):
     """Use explicit selections first, then recover previously selected saved media.
@@ -1728,7 +1762,24 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
     # Exact current filename declarations, then numbered takes, duration, and context.
     before_audio=re.split(r'(?:[.;\n]|,)?\s*(?:the\s+)?(?:other|remaining|second|another)\s+(?:video|clip)\s+(?:is|for|as)',q,maxsplit=1)[0]
-    matches=[v for v in local if v.name.casefold() in before_audio and re.search(r'\b(?:extend|continue)\b',before_audio[:before_audio.find(v.name.casefold())])]
+    matches=[]
+    if latest_chat_extension(command):
+        source,previous_plan=last_chat_video(p,h,[v.name for v in (locked or [])])
+        matches=[source]
+        # Carry over original reference plates and existing WAVs, not an
+        # unrelated Library character or a second implicit reference video.
+        # An explicitly attached replacement of a particular type takes priority.
+        previous_refs=previous_plan.get('references',[])
+        for name in previous_refs if isinstance(previous_refs,list) else []:
+            if not isinstance(name,str):continue
+            suffix=Path(name).suffix.lower()
+            if suffix not in e.IMAGE|{'.wav'}:continue
+            if suffix=='.wav' and re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q,re.I):continue
+            if any(v.suffix.lower() in (e.IMAGE if suffix in e.IMAGE else {'.wav'}) for v in chosen):continue
+            try:target(p,name)
+            except ValueError:continue
+            if name not in refs:refs.append(name)
+    if not matches:matches=[v for v in local if v.name.casefold() in before_audio and re.search(r'\b(?:extend|continue)\b',before_audio[:before_audio.find(v.name.casefold())])]
     if not matches and source_hint and any(v.name==source_hint for v in local):matches=[v for v in local if v.name==source_hint]
     number=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',q,re.I)
     duration=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(\d{1,3})(?:[- ]second|\s*s(?:ec(?:ond)?s?)?\b)',q,re.I)
@@ -1852,7 +1903,7 @@ def role_picker(p,chosen,h,command,reason,prior=None,settings=None):
     # random Library file is the intended clip.
     candidate=list(dict.fromkeys([v.name for v in videos]+prior.get('candidate_videos',[])))
     return {'role':'assistant','text':reason+' Select the extension source and optional visual or voice-only videos from saved media below. No reupload or generation is needed.',
-            'voice_extension':dict(prior,awaiting_selection=True,candidate_videos=candidate,references=refs,scene_prompt=command if is_extension_scene(command) else role_previous_scene(h,prior) or command,role_request=command if extension_intent(command) and not is_extension_scene(command) else prior.get('role_request',''),voice_request_text=command if extension_voice_roles(command) or voice_role_declaration(command) else prior.get('voice_request_text') or role_previous_request(h) or '',settings=settings or prior.get('settings',{}))}
+            'voice_extension':dict(prior,awaiting_selection=True,candidate_videos=candidate,references=refs,scene_prompt=command if is_extension_scene(command) else role_previous_scene(h,prior) or command,role_request=command if latest_chat_extension(command) or (extension_intent(command) and not is_extension_scene(command)) else prior.get('role_request',''),voice_request_text=command if extension_voice_roles(command) or voice_role_declaration(command) else prior.get('voice_request_text') or role_previous_request(h) or '',settings=settings or prior.get('settings',{}))}
 
 def direct_extension_acting(p,plan,scene,history,emit=None):
     """Refine execution, not the user's script. Never submit media or modify roles/settings."""
@@ -3405,7 +3456,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.10';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.11';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3446,7 +3497,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.10'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.11'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -3580,7 +3631,7 @@ class Handler(BaseHTTPRequestHandler):
             stored_scene=project_script_index(h)['clips'].get(brief_number) if brief_number is not None else None
             pending=pending_voice_roles(h)
             scene=is_extension_scene(command) and brief_number is None
-            direct=direct_extension_instruction(command)
+            direct=direct_extension_instruction(command) or latest_chat_extension(command)
             selected_videos=[x for x in chosen if x.suffix.lower() in e.VIDEO]
             older=role_previous_request(h);previous_source=role_previous_source_request(h)
             voice_only=voice_role_declaration(command) and not direct and not scene
@@ -3605,6 +3656,11 @@ class Handler(BaseHTTPRequestHandler):
                 if pending and (retry or alias_reply):actual_scene=pending.get('scene_prompt') or actual_scene
                 if b.get('reference_roles_only') is True:actual_scene=None
                 intent=command if direct or extension_voice_roles(command) and not voice_only else prior.get('role_request') or previous_source or older or command
+                prior_source_request=prior.get('role_request') or previous_source or ''
+                if scene and explicit is None and not latest_chat_extension(command) and latest_chat_extension(prior_source_request):
+                    # An earlier explicit chat-source selection takes priority
+                    # over a numbered template pasted as scene directions.
+                    intent=prior_source_request
                 prior_voice=command if extension_voice_roles(command) or voice_only else prior.get('voice_request_text') or older or ''
                 locked=prior.get('voice_sources') if 'voice_sources' in prior else ([prior['voice_source']] if prior.get('voice_source') else None)
                 if voice_only and explicit is None:
