@@ -472,6 +472,7 @@ class AutoFilm:
             self.backfill_voices(p,j,index)
             imgs,voices,mapping,ip,vp=self.render_refs(p,j,row)
             source=j['scenes'][index-1]['file'] if index>0 and (j['continuity']=='all' or row['continuation']) else None
+            if source:self.s.check_current_sources(p,[source])
             context=min(20,self.e.info(self.s.target(p,source))['duration']) if source else None
             estimate=self.e.extension_estimate(context,row['seconds'],j['resolution'])[1] if source else self.e.MODELS[MODEL][j['resolution']]*row['seconds']
             correction=''
@@ -535,7 +536,7 @@ class AutoFilm:
                     previous=self.s.target(p,j['scenes'][index-1]['file']);frame=Path(td)/'previous.jpg'
                     self.e.frame(previous,max(0,self.e.info(previous)['duration']-.15),frame)
                     images.append(('Previous accepted clip, near final frame',frame))
-                result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled original references and check face, physique, complexion, wardrobe, product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Fail a material identity swap, unrelated actor, inconsistent wardrobe, wrong product, or incoherent action. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':row['prompt'],'dialogue_expected':row['dialogue'],'reference_mapping':self.render_refs(p,j,row)[2],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
+                result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled original references and check face, physique, complexion, wardrobe, product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Compare the exact submitted prompt to the observed sampled frames, including required sequence of actions, visible props and specific continuity details such as scars, location, emotional reactions, and planned ending. Fail material visible deviations, omitted required action when evidence supports omission, identity swaps, unrelated actors, inconsistent wardrobe, wrong product, or incoherent action. Distinguish an unobservable detail from a proven mismatch; do not claim unverifiable requirements passed. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':take['record'].get('production',{}).get('submitted_prompt',row['prompt']),'dialogue_expected':row['dialogue'],'reference_mapping':self.render_refs(p,j,row)[2],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
             take['review']=self.verdict(result);self.save(p,j)
     def review_audio(self,p,j,row,take):
         # Optional native media review really receives the video/audio, unlike the still-frame gate.
@@ -575,6 +576,7 @@ class AutoFilm:
         finally:
             j['inflight']=None;self.save(p,j)
     def assembly(self,p,j):
+        self.s.check_current_sources(p,[r['file'] for r in j['scenes']],assembly=True)
         paths=[self.s.target(p,r['file']) for r in j['scenes']]
         filename='AutoFilm '+j['id'][:12]+'.mp4';dest=p/'Media'/filename;tmp=p/'Media'/('.autofilm-'+j['id']+'.mp4')
         if dest.is_symlink() or tmp.is_symlink():raise ValueError('Invalid output path.')
