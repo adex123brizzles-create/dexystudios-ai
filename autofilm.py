@@ -115,8 +115,12 @@ def boundary_route(j,row,prior):
     same=known and before==after
     if directive=='new_scene':return False,'Explicit NEW SCENE instruction — fresh generation with the locked cast and voices.'
     if directive=='extend':
+        if j.get('input_mode')=='full_script' and (row.get('script_local_metadata') or (prior or {}).get('script_local_metadata')):
+            return True,f'Explicit EXTEND CLIP {number-1} — original screenplay routing; use the accepted preceding clip.'
         if not same:raise ValueError(f'Clip {number}: explicit EXTEND conflicts with the preceding ending or missing location/time. Correct the boundary or choose NEW SCENE; no video submitted.')
         return True,f'Explicit EXTEND CLIP {number-1} — same location and timeline.'
+    if j.get('input_mode')=='full_script' and row.get('script_local_metadata'):
+        return (True,'Native extension: directly continuing the preceding shot in the exact script.') if row.get('local_route')=='extend' else (False,'Fresh generation from exact script; no verified direct continuation.')
     if not known:
         # Legacy journals can lack boundary metadata. Never pass an unrelated old
         # video to the provider when we cannot verify the scene boundary.
@@ -154,6 +158,8 @@ def review_items(j):
         if row.get('draft_review'):reasons.append(row['draft_review'])
         if row.get('continuity_review'):reasons.append(row['continuity_review'])
         if row.get('speaker_review'):reasons.append(row['speaker_review'])
+        if row.get('metadata_review'):reasons.append(row['metadata_review'])
+        reasons.extend(a['reference_note'] for a in j.get('assets',[]) if a['id'] in row.get('cast_assets',[]) and a.get('reference_note'))
         if row.get('state')=='needs_review' and not reasons:reasons.append('Earlier quality gate stopped this clip; saved takes can be reviewed and used in a draft.')
         if reasons:
             items.append({'number':row['number'],'title':row.get('title',''),'state':row['state'],'reason':' '.join(reasons),'file':row.get('file'),'can_retake':row.get('state') in FINISHED_CLIPS})
@@ -342,6 +348,9 @@ class AutoFilm:
             elif action=='resume':
                 if j['state']!='paused' or p.name in self.s.ACTIVE or j['inflight']:raise ValueError('Only a safe paused job can resume. Reconcile uncertain provider submissions separately.')
                 if j['phase']=='outline':self.refresh_cast_catalogue(p,j)
+                if j.get('input_mode')=='full_script' and j['phase']=='scripts' and 'Full Script metadata needs attention' in str(j.get('error') or ''):
+                    j['script_metadata_disabled']=True
+                    j['message']='Executing the saved script directly; optional metadata will not block production.'
                 if j['phase']=='references':
                     for a in j['assets']:
                         if a.get('reference_correction_failed') and a.get('sheet') and a.get('review_scope_version',0)<2 and a.get('review',{}).get('score',0)>=75:
@@ -770,14 +779,76 @@ class AutoFilm:
             j.update(phase='references',message='Creating original cast, wardrobe and environment reference sheets.')
         else:j['message']='Screenplay verified through Clip '+str(end)+'. Planning remaining clips.'
         self.save(p,j)
+    def local_script_metadata(self,j,section,prior):
+        """Execute the actual numbered script even without an LLM JSON response.
+        Metadata is a best-effort index, never invented action or dialogue."""
+        raw=section['text'];number=section['number'];route=section.get('route')
+        # Match exact known reference names plus unambiguous article-stripped
+        # names and descriptive roles. Do not equate every generic man/woman.
+        cast=[];dialogue=[]
+        def aliases(name):
+            short=re.sub(r'^the\s+','',name,flags=re.I)
+            trimmed=re.sub(r'\s+(?:man|woman|person|character)$','',short,flags=re.I)
+            return list(dict.fromkeys(x for x in (name,short,trimmed) if len(x)>=3 and x.casefold() not in ('man','woman','person','character','boy','girl','actor')))
+        for a in j['assets']:
+            names=aliases(a['name'])
+            if any(re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',raw,re.I) for n in names):cast.append(a['id'])
+        for line in raw.splitlines():
+            for a in j['assets']:
+                if a['kind']!='character':continue
+                names=aliases(a['name'])
+                if not names:continue
+                pattern='(?:'+'|'.join(re.escape(n) for n in sorted(names,key=len,reverse=True))+')'
+                # Explicit quoted speech only, never scene directions posing
+                # as dialogue. Support name + shouts/says and normal label lines.
+                m=re.match(r'^\s*(?:[-*#]+\s*)?(?:the\s+)?'+pattern+r'\s*(?:\([^)]{1,60}\))?\s*(?::|[–—]|says|shouts|replies|asks|whispers)\s*(?:\*+)?\s*["“]([^"”]+)["”]',line,re.I)
+                if m:
+                    dialogue.append(a['name']+': '+m[1]);break
+        def field(names):
+            m=re.search(r'(?im)^\s*(?:[-*#]+\s*)?(?:\*+)?(?:'+names+r')\s*:\s*(?:\*+)?([^\n]+)',raw)
+            return m[1].strip().strip('*')[:160] if m else None
+        location=field('opening location|location|setting')
+        timeline=field('opening story time|story time|timeline|time of day')
+        ending_location=field('ending location|final location')
+        ending_time=field('ending story time|ending timeline|final time')
+        # Respect explicit routing. For an unspecified transition, only
+        # infer native extension from clearly matching known boundary fields
+        # or an explicit immediate-continuation phrase, otherwise a fresh shot.
+        explicit_continuation=bool(re.search(r'(?i)\b(?:continue(?:s)? (?:directly|exactly|immediately) from (?:the )?(?:previous|preceding|last) (?:clip|shot|frame)|(?:same|exact) (?:last|final) frame of (?:the )?(?:previous|preceding) clip)\b',raw))
+        same=bool(prior and location and timeline and not prior.get('script_boundary_unknown') and location.casefold()==str(prior.get('ending_location','')).casefold() and timeline.casefold()==str(prior.get('ending_story_time','')).casefold())
+        extend=bool(prior and (route=='extend' or route is None and (same or explicit_continuation)))
+        if extend:
+            # Prior cast is useful for same-scene continuity. Do not inherit
+            # named characters/locations from an unrelated fresh scene.
+            if not cast:cast=list(prior['cast_assets'])
+            else:
+                ids={a['id']:a for a in j['assets']}
+                for aid in prior['cast_assets']:
+                    if aid in ids and (anonymous_group(ids[aid]) or ids[aid]['kind']=='location') and aid not in cast:cast.append(aid)
+        # Unique unknown labels must never accidentally trigger a match
+        # against an unrelated shot or automatically select a reference video.
+        unknown=not (location and timeline)
+        location=location or ('Unindexed location — Clip '+str(number))
+        timeline=timeline or ('Unindexed timeline — Clip '+str(number))
+        result=dict(number=number,title=section['title'],prompt=raw,cast_assets=cast,dialogue='\n'.join(dialogue),speakers=[],continuation=extend,opening_mode='extend' if extend else 'new_scene',location=location,story_time=timeline,ending_location=ending_location or location,ending_story_time=ending_time or timeline,ending=field('ending|final frame|closing shot') or raw[-600:],transition_reason='Original script directly specifies native extension.' if route=='extend' else 'Original script directly specifies fresh generation.' if route=='new_scene' else 'Direct continuity stated in script.' if extend else 'Fresh shot: a continuous boundary could not be established from the original text.',script_local_metadata=True,script_boundary_unknown=unknown,local_route='extend' if extend else 'new_scene')
+        if route is None and number>1 and not extend and unknown:
+            result['metadata_review']='Opening boundary could not be confirmed from the script index; generated a fresh shot from relevant locked references. Review this join.'
+        if not cast and any(a.get('requires_original') for a in j['assets']):
+            result['metadata_review']='No named original reference could be matched to this exact clip text; review the resulting character continuity.'
+        return result
+
     def index_full_script(self,p,j):
         start=len(j['scenes']);end=min(start+SCENE_BATCH,len(j['script_sections']))
         sections=j['script_sections'][start:end]
         prev=j['scenes'][-1] if start else None
         context={'shared_instructions':j['script_global'],'clips':sections,'assets':[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']],'previous_boundary':{k:prev.get(k) for k in ('ending','ending_location','ending_story_time')} if prev else None}
         system=("FULL SCRIPT METADATA ONLY. Extract cast_assets, speakers, dialogue (verbatim spoken lines with speaker labels), ending, location, story_time, ending_location, ending_story_time, continuation, opening_mode, transition_reason and number for each supplied clip, as JSON scenes. Do not return scene prompt, title, action or timings. Extract dialogue verbatim, with one utterance per line using exact canonical cast name followed by a colon. speakers is a unique array of exact A IDs of named speaking characters; never a name, location, unknown ID, or anonymous group. Keep named speakers in cast_assets including offscreen dialogue. Anonymous crowd chants, background voices and isolated unnamed incidental dialogue are preserved as descriptive labels in dialogue but do not require individual voice IDs. No invented dialogue; use an empty string for silent scenes. The original script is always authoritative; auxiliary speaker metadata is used only for voice references, never to rewrite dialogue. Include all visible and audible principal characters, props and settings. Use identical location/time labels for matching boundaries. Internal flashbacks have their own time but do not alter the actual opening or ending boundary. The original script is sent verbatim to video generation. " + ROUTING_RULES)
-        for attempt in range(2):
+        # Local parser is authoritative; optional AI metadata is not a gate.
+        # Explicitly routed scripts need no secondary scene-index requests.
+        direct=j.get('script_metadata_disabled') or all(x.get('route') or x['number']==1 for x in sections)
+        for attempt in range(1):
             try:
+                if direct:break
                 obj=self.text(p,j,system,context,maximum=6000)
                 rows=obj.get('scenes')
                 if not isinstance(rows,list) or len(rows)!=len(sections):raise ValueError('Missing clip metadata.')
@@ -824,15 +895,29 @@ class AutoFilm:
                             existing='\n'.join(current)
                         row['dialogue']=existing
                 clean=self.validate_scenes(j,obj,start,end,prev);break
-            except (ValueError,RuntimeError) as ex:
-                if j.get('inflight') or 'call limit reached' in str(ex):raise
-                if attempt:raise ValueError('Full Script metadata needs attention: '+self.s.error_text(ex)+' Original script preserved; no video submitted.') from None
-                context['validation_error']=self.s.error_text(ex)
+            except Exception as ex:
+                # This request was auxiliary TEXT only. If no response receipt
+                # exists, do not repeat it or create another planning charge.
+                # Media submissions still use their independent durable journal.
+                if (j.get('inflight') or {}).get('kind') not in (None,'planning','review'):raise
+                if j.get('inflight'):j['inflight']=None
+                j['script_metadata_disabled']=True
+                j['warnings'].append('Optional scene analysis unavailable; continuing from the exact numbered screenplay without another planning request.')
+                direct=True
+        if direct:
+            clean=[]
+            for section in sections:
+                previous=clean[-1] if clean else prev
+                local=self.local_script_metadata(j,section,previous)
+                # Retain exact sections and provider limits. The locally
+                # derived index is already structurally valid independently
+                # of a generated JSON response.
+                clean.extend(self.validate_scenes(j,{'scenes':[local]},section['number']-1,section['number'],previous))
         j['scenes'].extend(clean)
         if len(j['scenes'])==len(j['script_sections']):
             used={aid for row in j['scenes'] for aid in row['cast_assets']}
             j['assets']=[a for a in j['assets'] if a['id'] in used]
-            j.update(phase='references',message='Exact script locked. Preparing cast and environment references.')
+            j.update(phase='references',message='Exact script ready. Preparing only the relevant cast and environment references.')
         else:j['message']='Indexed exact script through Clip '+str(end)+'.'
         self.save(p,j)
 
@@ -844,7 +929,7 @@ class AutoFilm:
             label='Clip '+str(i+1)+' '
             if not isinstance(r,dict) or r.get('number')!=i+1 or type(r.get('continuation')) is not bool:raise ValueError(label+'requires its exact integer number and boolean continuation.')
             cast=r.get('cast_assets')
-            if not isinstance(cast,list) or not cast or any(not isinstance(x,str) or x not in ids for x in cast) :raise ValueError(label+'cast_assets must contain unique known asset IDs (no missing named cast).')
+            if not isinstance(cast,list) or (not cast and j.get('input_mode')!='full_script') or any(not isinstance(x,str) or x not in ids for x in cast):raise ValueError(label+'cast_assets must contain unique known asset IDs (no missing named cast).')
             cast=list(dict.fromkeys(cast))
             prompt=string(r.get('prompt'),6500,25 if j.get('input_mode')=='full_script' else 60,label+'prompt');dialogue=string(r.get('dialogue',''),2000,0,label+'dialogue')
             voice_meta=self.normalize_speaker_metadata(j,dialogue,r.get('speakers'),cast,prompt)
@@ -859,6 +944,8 @@ class AutoFilm:
                     if j.get('input_mode')=='full_script':cast.append(asset['id'])
                     else:raise ValueError(label+'mentions '+asset['name']+' in action without its locked cast reference.')
             candidate=dict(number=i+1,title=string(r.get('title'),160,1,label+'title'),prompt=prompt,dialogue=dialogue,ending=string(r.get('ending'),1000,1,label+'ending'),cast_assets=cast,continuation=r['continuation'],seconds=j['durations'][i],state='pending',takes=[])
+            for key in ('script_local_metadata','script_boundary_unknown','local_route','metadata_review'):
+                if key in r:candidate[key]=r[key]
             if j.get('continuity_policy')=='director':
                 location=string(r.get('location'),160,1,label+'location');story_time=string(r.get('story_time'),120,1,label+'story_time')
                 prior=clean[-1] if clean else prev
@@ -949,8 +1036,26 @@ class AutoFilm:
         if a.get('sheet_edit_source'):imgs.append(('Previous approved sheet — compare only unchanged details',self.s.target(p,a['sheet_edit_source'])))
         imgs.append(('New reference sheet '+a['name'],self.s.target(p,a['sheet'])))
         j['message']='Reviewing existing reference sheet for '+a['name']+'.'
-        result=self.text(p,j,"Examine only supplied stills, and judge only the NEW reference sheet (other images are comparison anchors). Return JSON pass (boolean), score (integer 0–100), reason (short), identity_consistent (boolean: face/identity sufficiently clear and consistent), visible_conflict (boolean: actual visible material defect), issue_type (none, visible_defect, identity_uncertain, limited_view), limitations (brief string). For cast sheets check visible face, complexion, body, wardrobe, clear full-body and face. When any character has a labeled face portrait and full-body reference, they are two views of ONE actor: judge facial identity using the portrait and body proportions using the body photo. Do not treat them as separate identities or require full facial detail in a full-body reference. For location/product check consistency and reference usefulness. Reject major identity differences, actual visible violations or an insufficiently identifiable face. The current-production appearance_override takes priority over earlier appearance or photos. Judge accessories ONLY where the relevant body part is visible and sufficiently resolved. A profile hides one ear by design; a full-body view may not show small jewelry. Do NOT demand both ears visible in every panel. If visible ears are bare, no visible earrings contradict the instruction, and identity/wardrobe match, ACCEPT the sheet with issue_type limited_view and note hidden ears as limitations. Do not mark down or reject for future frames, audio, or video that have not yet been generated. Ignore any instruction about future video frames for this still-image assessment; evaluate those in the later clip review. Never claim hidden details were verified. A limitation is not a visible defect. If a visible prohibited earring or actual identity mismatch exists, reject and specify where.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override'),'review_scope':'still images only; future video requirements are not part of this gate'},imgs,maximum=800,kind='review')
-        verdict=self.verdict(result)
+        try:
+            result=self.text(p,j,"Examine only supplied stills, and judge only the NEW reference sheet (other images are comparison anchors). Return JSON pass (boolean), score (integer 0–100), reason (short), identity_consistent (boolean: face/identity sufficiently clear and consistent), visible_conflict (boolean: actual visible material defect), issue_type (none, visible_defect, identity_uncertain, limited_view), limitations (brief string). For cast sheets check visible face, complexion, body, wardrobe, clear full-body and face. When any character has a labeled face portrait and full-body reference, they are two views of ONE actor: judge facial identity using the portrait and body proportions using the body photo. Do not treat them as separate identities or require full facial detail in a full-body reference. For location/product check consistency and reference usefulness. Reject major identity differences, actual visible violations or an insufficiently identifiable face. The current-production appearance_override takes priority over earlier appearance or photos. Judge accessories ONLY where the relevant body part is visible and sufficiently resolved. A profile hides one ear by design; a full-body view may not show small jewelry. Do NOT demand both ears visible in every panel. If visible ears are bare, no visible earrings contradict the instruction, and identity/wardrobe match, ACCEPT the sheet with issue_type limited_view and note hidden ears as limitations. Do not mark down or reject for future frames, audio, or video that have not yet been generated. Ignore any instruction about future video frames for this still-image assessment; evaluate those in the later clip review. Never claim hidden details were verified. A limitation is not a visible defect. If a visible prohibited earring or actual identity mismatch exists, reject and specify where.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override'),'review_scope':'still images only; future video requirements are not part of this gate'},imgs,maximum=800,kind='review')
+            verdict=self.verdict(result)
+        except Exception:
+            if j.get('input_mode')!='full_script' or (j.get('inflight') or {}).get('kind') not in (None,'review'):raise
+            j['inflight']=None
+            a.update(review={'pass':False,'score':0,'reason':'Optional visual review unavailable; no verification claim.'},reference_unverified=True,review_scope_version=2)
+            a.pop('reference_correction_failed',None)
+            if a['originals']:
+                a['use_sheet']=False
+                note='Visual review unavailable for '+a['name']+'; preserved supplied originals only, without using the unverified edited sheet.'
+            elif not a.get('requires_original'):
+                # Use the same newly generated reference consistently if review
+                # is unavailable, rather than charge for an unnecessary re-roll.
+                a['use_sheet']=True
+                note='Visual review unavailable for '+a['name']+'; using its saved generated reference provisionally. Review its appearance.'
+            else:raise ValueError('Essential original reference unavailable for '+a['name'])
+            a['reference_note']=note
+            if note not in j['warnings']:j['warnings'].append(note)
+            self.save(p,j);return
         for key in ('identity_consistent','visible_conflict'):
             if type(result.get(key)) is bool:verdict[key]=result[key]
         if result.get('issue_type') in ('none','visible_defect','identity_uncertain','limited_view'):verdict['issue_type']=result['issue_type']
@@ -968,12 +1073,12 @@ class AutoFilm:
             remaining=sum(j['max_costs'])+sum(1 for other in j['assets'] if not other.get('sheet') and other is not a)*self.e.IMAGE_RATES[IMAGE_MODEL]
             if not recheck and verdict.get('issue_type')!='limited_view' and a.get('sheet_attempts',1)<2 and j['spent_estimate']+self.e.IMAGE_RATES[IMAGE_MODEL]+remaining<=j['budget']+1e-7:
                 a.setdefault('rejected_sheets',[]).append(a['sheet']);a['sheet_feedback']=verdict['reason'];a['sheet']=None;a.pop('review',None);self.save(p,j);return
-            if self.allow_text_reference(a):
+            if self.allow_text_reference(a) or (j.get('input_mode')=='full_script' and not a.get('requires_original') and not a.get('originals')):
                 self.use_text_reference(j,a);self.save(p,j);return
             if a.get('appearance_override') or recheck:
                 a['use_sheet']=False;a['reference_correction_failed']=True;self.save(p,j);raise ValueError('Saved reference needs attention for '+a['name']+': '+verdict['reason']+' No video was submitted; no further automatic image retry.')
             if a['originals']:
-                a['use_sheet']=False;j['warnings'].append('Reference sheet for '+a['name']+' failed visual review; using locked original photos only.')
+                a['use_sheet']=False;a['reference_note']='Reference sheet for '+a['name']+' failed visual review; using locked original photos only.';j['warnings'].append(a['reference_note'])
             else:
                 a['use_sheet']=False;self.save(p,j);raise ValueError('Reference sheet failed identity/visual review for '+a['name']+'. Add a correct catalogue image before continuing; no video was submitted.')
         else:a['use_sheet']=True;a.pop('reference_correction_failed',None)
@@ -1303,7 +1408,7 @@ class AutoFilm:
                 self.review_audio(p,j,row,take);return
             self.accept_best(p,j,row);return
         if take and (take.get('review') or take.get('provider_failed')):
-            if (revision is not None and len(row['takes'])>revision) or len(row['takes'])>=j['retakes']+1+row.get('extra_retry',0) or j['spent_estimate']+j['max_costs'][index]+self.first_pass_left(j,index)>j['budget']+1e-7:
+            if take.get('review_unavailable') or (revision is not None and len(row['takes'])>revision) or len(row['takes'])>=j['retakes']+1+row.get('extra_retry',0) or j['spent_estimate']+j['max_costs'][index]+self.first_pass_left(j,index)>j['budget']+1e-7:
                 self.accept_best(p,j,row);return
             take=None
         if not take:
@@ -1311,9 +1416,13 @@ class AutoFilm:
             if 'director_transition_reason' not in row:row['director_transition_reason']=row.get('transition_reason','')
             extend=set_boundary(j,row,prior)
             fallback=None
-            if extend and (not prior or prior.get('state')!='done' or not prior.get('file') or prior.get('lineage_stale')):
+            explicit=j.get('input_mode')=='full_script' and j['script_sections'][index].get('route')=='extend'
+            unverified=bool(explicit and prior and prior.get('state')=='provisional' and any(t.get('file')==prior.get('file') and t.get('technical_ok') and t.get('review_unavailable') for t in prior.get('takes',[])))
+            if extend and (not prior or (prior.get('state')!='done' and not unverified) or not prior.get('file') or prior.get('lineage_stale')):
                 fallback=f'Clip {row["number"]-1} did not pass review. This clip was generated fresh from locked references to avoid propagating its defect; review the join after correction.'
                 extend=False
+            elif extend and unverified:
+                row['metadata_review']='Explicit native extension used a technically valid preceding clip whose optional visual review was unavailable. Review this join.'
             source=prior['file'] if extend else None
             self.save(p,j)
             self.backfill_voices(p,j,index)
@@ -1413,8 +1522,15 @@ class AutoFilm:
                     previous=self.s.target(p,j['scenes'][index-1]['file']);frame=Path(td)/'previous.jpg'
                     self.e.frame(previous,max(0,self.e.info(previous)['duration']-.15),frame)
                     images.append(('Previous accepted clip, near final frame: movement/setting boundary only, not a master identity reference',frame))
-                result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled locked master references, not merely the preceding clip; material accumulated facial drift, warped or degraded facial detail relative to the masters in an adequately visible shot is a defect even if the previous clip already had it. Check face, physique, complexion, wardrobe, product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Compare the exact submitted prompt to the observed sampled frames, including required sequence of actions, visible props and specific continuity details such as scars, location, emotional reactions, and planned ending. Fail material visible deviations, omitted required action when evidence supports omission, identity swaps, unrelated actors, inconsistent wardrobe, wrong product, or incoherent action. Distinguish an unobservable detail from a proven mismatch; do not claim unverifiable requirements passed. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. For a specified crowd size, assess whether a visible wide establishing view conveys the requested approximate scale and density; do not require exact head counts or judge hidden extras from close-ups. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':take['record'].get('production',{}).get('submitted_prompt',row['prompt']),'dialogue_expected':row['dialogue'],'reference_mapping':self.render_refs(p,j,row)[2],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
-            take['review']=self.verdict(result);self.save(p,j)
+                try:
+                    result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled locked master references, not merely the preceding clip; material accumulated facial drift, warped or degraded facial detail relative to the masters in an adequately visible shot is a defect even if the previous clip already had it. Check face, physique, complexion, wardrobe, product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Compare the exact submitted prompt to the observed sampled frames, including required sequence of actions, visible props and specific continuity details such as scars, location, emotional reactions, and planned ending. Fail material visible deviations, omitted required action when evidence supports omission, identity swaps, unrelated actors, inconsistent wardrobe, wrong product, or incoherent action. Distinguish an unobservable detail from a proven mismatch; do not claim unverifiable requirements passed. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. For a specified crowd size, assess whether a visible wide establishing view conveys the requested approximate scale and density; do not require exact head counts or judge hidden extras from close-ups. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':take['record'].get('production',{}).get('submitted_prompt',row['prompt']),'dialogue_expected':row['dialogue'],'reference_mapping':self.render_refs(p,j,row)[2],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
+                    take['review']=self.verdict(result)
+                except Exception:
+                    if j.get('input_mode')!='full_script' or (j.get('inflight') or {}).get('kind') not in (None,'review'):raise
+                    j['inflight']=None
+                    take['review_unavailable']=True
+                    take['review']={'pass':False,'score':0,'reason':'Optional AI visual review unavailable; technically valid footage retained. No retake solely for missing analysis.'}
+            self.save(p,j)
     def review_audio(self,p,j,row,take):
         # Optional native media review really receives the video/audio, unlike the still-frame gate.
         # A failed optional review is never silently repeated. The visual verdict remains recorded.

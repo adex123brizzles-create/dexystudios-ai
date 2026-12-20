@@ -106,7 +106,7 @@ class AutoFilmTests(unittest.TestCase):
             self.assertNotIn('AI rewritten title',v[3])
         self.assertEqual(videos[1][1],j['scenes'][0]['file'])
         self.assertEqual(j['script_assembly'],'FINAL ASSEMBLY: Join the clips in order.')
-        self.assertEqual(self.plan_calls,5) # outline, metadata, one reference review, two video reviews
+        self.assertEqual(self.plan_calls,4) # outline, one reference review, two video reviews; explicit routing needs no AI metadata
     def test_full_script_outline_accepts_asset_only_and_retries_invalid_cast(self):
         script='TITLE: WHO WANTS THE STONE?\nDEXY: Only the uploaded original.\nTHE CROWD: 50 anonymous extras.\nCLIP 1 — The mob\nDuration: 20 seconds\nGeneration method: NEW GENERATION\nDexy intervenes between the crowd and frightened accused man.\nCLIP 2 — The stone\nDuration: 20 seconds\nGeneration method: NATIVE VIDEO EXTENSION OF CLIP 1\nDexy receives the stone and holds it out to the crowd.'
         j=self.create(brief=script,input_mode='full_script')
@@ -135,7 +135,7 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(j['text_calls'],5);self.assertEqual(j['spent_estimate'],0);self.assertEqual(self.calls,[])
 
     def test_full_script_autocorrects_speaker_ids_and_crowd_without_pausing(self):
-        script='TITLE: WHO WANTS THE STONE?\nDEXY: Use only the uploaded original.\nCLIP 1 [NEW] — 30 seconds\nDexy intervenes as the crowd chants.\nDEXY (firmly): "Leave him alone!"\nTHE ACCUSED MAN: "I stole the money."\nCROWD: "Thief!"\nCLIP 2 [EXTEND] — 30 seconds\nDexy holds the stone silently.'
+        script='TITLE: WHO WANTS THE STONE?\nDEXY: Use only the uploaded original.\nCLIP 1 [NEW] — 30 seconds\nDexy intervenes as the crowd chants.\nDEXY (firmly): "Leave him alone!"\nTHE ACCUSED MAN: "I stole the money."\nCROWD: "Thief!"\nCLIP 2 — 30 seconds\nDexy holds the stone silently.'
         j=self.create(brief=script,input_mode='full_script')
         def outline(req,key,timeout):
             data=json.loads(req['messages'][1]['content'][0]['text'])
@@ -168,6 +168,56 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(crowd['speakers'],[])
         self.assertNotIn('speaker_review',crowd)
 
+    def test_saved_metadata_failure_resumes_direct_without_more_planning_calls(self):
+        script='TITLE: The stone\nDEXY: Only the uploaded original.\nCLIP 1 [NEW] — 30 seconds\nDexy walks along the street.\nCLIP 2 [EXTEND] — 30 seconds\nDexy stops beside the door.'
+        j=self.create(brief=script,input_mode='full_script')
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j)
+        j.update(state='paused',error='Full Script metadata needs attention: Missing clip metadata. Original script preserved; no video submitted.',text_calls=10)
+        self.af.save(self.p,j,False)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        self.assertTrue(j['script_metadata_disabled'])
+        # No optional metadata request. Continue through reference preparation,
+        # exact Seedance prompts, and native extension after accepted first clip.
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(self.plan_calls,4) # outline + subsequent image/clip reviews, no scene metadata
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(len(videos),2);self.assertEqual(videos[1][1],j['scenes'][0]['file'])
+        self.assertEqual(j['durations'],[30,30])
+        for v,r in zip(videos,j['script_sections']):self.assertIn(r['text'],v[3])
+    def test_optional_visual_review_outage_does_not_buy_retakes_or_stop_full_script(self):
+        script='TITLE: The stone\nDEXY: Only the uploaded original.\nCLIP 1 [NEW] — 30 seconds\nDexy walks along the street.\nCLIP 2 [EXTEND] — 30 seconds\nDexy stops beside the door.'
+        self.create(brief=script,input_mode='full_script')
+        # Simulate both reference and video review returning malformed JSON.
+        original_request=self.request
+        def broken(req,key,timeout):
+            system=req['messages'][0]['content']
+            if 'Examine only supplied stills' in system or 'strict visual continuity supervisor' in system:
+                return '{}'
+            return original_request(req,key,timeout)
+        self.request=broken
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertTrue(j['review_required'])
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(len(videos),2)
+        self.assertEqual(videos[1][1],j['scenes'][0]['file'])
+        self.assertEqual(j['assets'][0]['originals'],[self.original.name])
+        self.assertFalse(j['assets'][0]['use_sheet'])
+        self.assertTrue(all(x['state']=='provisional' for x in j['scenes']))
+        self.assertTrue(all(len(x['takes'])==1 for x in j['scenes']))
+    def test_bad_optional_metadata_does_not_block_or_repeat(self):
+        script='TITLE: The stone\nDEXY: Only the uploaded original.\nCLIP 1 — 30 seconds\nDexy looks at a door.\nCLIP 2 — 30 seconds\nDexy continues directly from the previous clip.'
+        j=self.create(brief=script,input_mode='full_script')
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j)
+        with patch.object(s,'director_request',return_value='{}') as request:
+            self.af.index_full_script(self.p,j)
+        self.assertEqual(request.call_count,1)
+        self.assertEqual(j['phase'],'references')
+        self.assertTrue(j['script_metadata_disabled'])
+        self.assertEqual(j['scenes'][1]['resolved_route'],'extend')
+        self.assertEqual([x['prompt'] for x in j['scenes']],[x['text'] for x in j['script_sections']])
+        self.assertEqual(j['spent_estimate'],0)
     def test_flashback_return_references_accepted_earlier_clip_without_extension(self):
         self.create(duration=90,budget=60.0,retakes=0)
         self.locations=['Street','Office','Street'];self.story_times=['Present','Past','Present'];self.dialogues=['','','']
