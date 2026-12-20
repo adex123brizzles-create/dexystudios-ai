@@ -20,7 +20,7 @@ class AutoFilmTests(unittest.TestCase):
         self.original=self.library/'Media'/'Dexy Original.png'
         Image.new('RGB',(100,100),'#826749').save(self.original)
         s.remember(self.library,'Dexy',[self.original.name])
-        self.calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0;self.dialogues=['',''];self.voice_calls=[];self.voice_results=[]
+        self.calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0;self.dialogues=['',''];self.voice_calls=[];self.voice_results=[];self.locations=['Hallway','Hallway'];self.story_times=['Night one','Night one']
         self.payload=dict(brief='Produce a one-minute supernatural movie starring Dexy.',duration=60,resolution='480p',ratio='16:9',retakes=1,continuity='all',budget=45.0,confirm=True,prepare_publisher=True)
     def create(self,**kw):
         with patch.object(self.af,'start'):
@@ -32,7 +32,7 @@ class AutoFilmTests(unittest.TestCase):
             return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door'],assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next(x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),requires_original=True)],description='A mystery',tags=['film']))
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
         if 'exactly one for every requested' in system:
-            return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',continuation=x['number']>1) for x in data['requested_clips']]})
+            return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',location=self.locations[x['number']-1],story_time=self.story_times[x['number']-1],transition_reason='Direct continuation',continuation=x['number']>1) for x in data['requested_clips']]})
         if 'Examine only supplied stills' in system:return json.dumps(self.image_reviews.pop(0) if self.image_reviews else dict(pass_=True,score=95,reason='Consistent reference').__or__({'pass':True}))
         if 'strict visual continuity supervisor' in system:return json.dumps(self.clip_reviews.pop(0) if self.clip_reviews else {'pass':True,'score':92,'reason':'Visible identity consistent'})
         raise AssertionError(system)
@@ -84,6 +84,18 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(j['text_calls'],6) # outline, script, critic, sheet review, 2 clip reviews
         self.assertEqual(self.original.read_bytes(),(self.p/'Media'/self.original.name).read_bytes())
         self.assertLessEqual(j['spent_estimate'],j['budget'])
+    def test_location_change_overrules_director_extension(self):
+        self.locations=['Hallway','Park'];self.create();j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual([v[1] for v in videos],[None,None])
+        self.assertFalse(j['scenes'][1]['continuation'])
+        self.assertEqual(j['scenes'][1]['location'],'Park')
+    def test_time_jump_overrules_director_extension(self):
+        self.story_times=['Night one','Following morning'];self.create();j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual([v[1] for v in self.calls if v[0]=='video'],[None,None])
+        self.assertFalse(j['scenes'][1]['continuation'])
     def test_automatic_retake_uses_original_and_previous(self):
         self.clip_reviews=[{'pass':True,'score':90,'reason':'Good'},{'pass':False,'score':20,'reason':'Face changed'},{'pass':True,'score':92,'reason':'Fixed'}]
         self.create();j=self.execute()

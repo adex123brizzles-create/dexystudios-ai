@@ -23,7 +23,7 @@ class ProductionTests(unittest.TestCase):
         for name in ['source.mp4','actor.png']:(self.p/'Media'/name).write_bytes(b'test')
         self.key=patch.dict(s.KEYS,{'argo':'offline-test-key'});self.key.start();self.addCleanup(self.key.stop)
         self.info=patch.object(s.e,'info',return_value={'duration':30,'fps':25,'audio':True});self.info.start();self.addCleanup(self.info.stop)
-        self.payload=dict(text=SCRIPT,source='source.mp4',references=['actor.png'],model='seedance-2.5',resolution='720p',seconds=30,context=20,ratio='16:9',assemble=True)
+        self.payload=dict(text=SCRIPT,source='source.mp4',references=['actor.png'],model='seedance-2.5',resolution='720p',seconds=30,context=20,ratio='16:9',assemble=True,clip_modes={'7':'extend','8':'extend','9':'extend'})
         self.calls=[]
     def create(self):
         job=s.production_prepare(self.p,self.payload);job.update(id='test-sequence',state='queued',created=1,assembly_file='assembled.mp4',pause_requested=False);s.production_write(self.p,job);return job
@@ -76,6 +76,31 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(job['state'],'assembly_failed')
         self.assertEqual(len(self.calls),3);job.update(state='queued');s.production_write(self.p,job);job=self.execute()
         self.assertEqual(job['state'],'done');self.assertEqual(len(self.calls),3)
+    def test_scene_direction_partitions_extension_and_fresh(self):
+        text='''CLIP 1 [NEW] — house
+A character in a home talks to a friend and looks towards the open door.
+CLIP 2 [EXTEND] — house
+Continue the exact previous shot, the character walks towards the door.
+CLIP 3 [NEW] — park
+Cut to a different location, a park. A character sits on the bench thinking.
+CLIP 4 — park
+An unrelated fresh establishing shot of the park and the trees beyond.'''
+        payload=dict(self.payload,text=text,source=None,clip_modes={},assemble=True)
+        job=s.production_prepare(self.p,payload)
+        self.assertEqual([r['render_mode'] for r in job['scenes']],['new','extend','new','new'])
+        self.assertAlmostEqual(job['estimated_cap'],3*30*s.e.MODELS['seedance-2.5']['720p']+s.e.extension_estimate(20,30,'720p')[1])
+        job.update(id='test-sequence',state='queued',created=1,assembly_file='assembled.mp4',pause_requested=False);s.production_write(self.p,job)
+        calls=[]
+        def fresh(*a,**kw):
+            calls.append(('new',a[2]));return 'fresh-'+str(len(calls))
+        def extend(*a,**kw):
+            calls.append(('extend',a[1].name));return 'extend-'+str(len(calls))
+        with patch.object(s.e,'submit',side_effect=fresh):
+            result=self.execute(submit=extend)
+        self.assertEqual(result['state'],'done',result.get('error'))
+        self.assertEqual([x[0] for x in calls],['new','extend','new','new'])
+        self.assertEqual(calls[1][1],'Clip 1.mp4')
+        self.assertTrue(all(not r.get('source') for r in (result['scenes'][0],result['scenes'][2],result['scenes'][3])))
     def test_catalogue(self):
         s.remember(self.p,'Actor',['actor.png']);self.assertEqual(s.production_catalog(self.p),{'Actor':['actor.png']})
 class IndependentBatchTests(unittest.TestCase):
