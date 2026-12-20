@@ -32,3 +32,21 @@ class ShowcaseTests(unittest.TestCase):
         p=self.batch('New project','ads',['perfume advert','sneaker commercial','watch advert','coffee advert'])
         (p/'Media'/'ads-4.mp4').unlink()
         self.assertEqual(s.homepage_showcase()['clips'],[])
+
+    def test_motion_previews_map_to_exact_saved_prompt_not_clip_order(self):
+        p=self.batch('New project','ads',['sneaker commercial','perfume advert','watch advert','coffee advert'])
+        q=self.batch('Other project','show',['sports car commercial','supernatural thriller haunted mansion','humanoid robot'])
+        self.batch('Private movie','movie',['robot','perfume','car','thriller'])
+        result=s.homepage_showcase()
+        previews=result['workflow_previews']
+        self.assertEqual(previews['product']['file'],'ads-2.mp4')
+        self.assertEqual(previews['animate']['file'],'show-3.mp4')
+        self.assertEqual(previews['movie']['file'],'show-2.mp4')
+        self.assertEqual(previews['shots']['file'],'show-1.mp4')
+        self.assertNotIn('ugc',previews)
+        self.assertNotIn('Private movie',[x['project'] for x in previews.values()])
+
+    def test_workflow_previews_do_not_guess_ambiguous_prompt(self):
+        p=self.batch('Ambiguous','mixed',['perfume advert and sneaker commercial'])
+        selected=s.save_homepage_showcase({'confirm':True,'clips':[{'project':p.name,'file':'mixed-1.mp4'}]})
+        self.assertEqual(selected['workflow_previews'],{})

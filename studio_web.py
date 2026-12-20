@@ -199,6 +199,44 @@ def showcase_asset(p,name):
     if path.suffix.lower() not in ('.mp4','.webm','.mov') or not path.stat().st_size:raise ValueError('Choose a playable saved video.')
     return {'project':p.name,'file':path.name,'url':'/studio-api/media?project='+quote(p.name)+'&file='+quote(path.name)}
 
+def showcase_workflow_previews(clips):
+    """Match only the selected showcase files to specific workflow categories.
+    Use the original per-clip journal prompt rather than assuming order/filename."""
+    found={}
+    for asset in clips:
+        try:
+            p=project(asset['project']);name=asset['file']
+            jobs=records(p)
+            candidates=[(tid,r) for tid,r in jobs.items() if saved_clip(p,tid,r)==name]
+            if len(candidates)!=1:continue
+            tid,row=candidates[0];prompt=str(row.get('prompt',''))
+            journal=production_read(p)
+            if journal:
+                scene=next((x for x in journal.get('scenes',[]) if x.get('task_id')==tid and x.get('file')==name),None)
+                if scene and isinstance(scene.get('prompt'),str):prompt=scene['prompt']
+            text=prompt.lower()
+            categories=[kind for kind,pattern in (
+                ('perfume',r'\b(?:perfume|fragrance|cologne)\b'),
+                ('sneaker',r'\b(?:sneakers?|trainers?|running shoes?|footwear)\b'),
+                ('watch',r'\b(?:watch advert|watch commercial|chronograph|wristwatch)\b'),
+                ('car',r'\b(?:sports car|electric car|automotive commercial|sports-car|supercar)\b'),
+                ('robot',r'\b(?:humanoid robot|robot|robotic android)\b'),
+                ('thriller',r'\b(?:supernatural thriller|haunted mansion|supernatural|thriller)\b'),
+            ) if re.search(pattern,text)]
+            # Shared prompts may contain every product; do not make a misleading assignment.
+            if len(categories)==1:found.setdefault(categories[0],asset)
+        except (ValueError,OSError,TypeError,KeyError):continue
+    mapping={}
+    def first(keys,*categories):
+        asset=next((found[x] for x in categories if x in found),None)
+        if asset:
+            for k in keys:mapping[k]=asset
+    first(['product'],'perfume','sneaker','watch','car')
+    first(['autofilm','movie'],'thriller','robot','car','perfume')
+    first(['create-video','animate'],'robot','car')
+    first(['shots'],'car','perfume','robot')
+    return mapping
+
 def homepage_showcase():
     """Only choose explicit showcase projects or the distinctive four-product ad batch.
     Never choose a random recent private film merely because it was saved recently."""
@@ -209,7 +247,7 @@ def homepage_showcase():
         for item in data:
             try:result.append(showcase_asset(project(item['project']),item['file']))
             except (ValueError,OSError,KeyError,TypeError):continue
-        return {'clips':result,'selection':'manual'}
+        return {'clips':result,'selection':'manual','workflow_previews':showcase_workflow_previews(result)}
     batches=[]
     for name in project_names():
         try:
@@ -223,7 +261,7 @@ def homepage_showcase():
                 if len(nums)!=len(group):continue
                 prompts=' '.join(str(r.get('prompt','')) for _,r in group).lower()
                 is_ads=len(group)==4 and bool(re.search(r'\b(?:perfume|fragrance|cologne)\b',prompts)) and bool(re.search(r'\b(?:sneakers?|trainers?|running shoes?|footwear)\b',prompts)) and bool(re.search(r'\b(?:advert(?:isement|ising)?s?|commercials?|product spot|ads?)\b',prompts))
-                is_new=name.startswith('Homepage Cinematic Showcase') and len(group)==3
+                is_new=len(group)==3 and (name.startswith('Homepage Cinematic Showcase') or (bool(re.search(r'\b(?:sports car|automotive commercial|electric car)\b',prompts)) and bool(re.search(r'\b(?:supernatural thriller|haunted mansion)\b',prompts)) and bool(re.search(r'\b(?:robot|humanoid robot)\b',prompts))))
                 if not (is_ads or is_new):continue
                 selected=[];dates=[]
                 for tid,row in sorted(group,key=lambda v:clip_job_number(v[1])):
@@ -238,7 +276,7 @@ def homepage_showcase():
     for kind in (False,True):
         matches=[b for b in batches if b[1]==kind]
         if matches:selected.extend(max(matches,key=lambda b:b[0])[2])
-    return {'clips':selected,'selection':'automatic'}
+    return {'clips':selected,'selection':'automatic','workflow_previews':showcase_workflow_previews(selected)}
 
 def save_homepage_showcase(body):
     if body.get('confirm') is not True:raise ValueError('Confirm homepage showcase changes.')
