@@ -194,6 +194,73 @@ def files(p,locator=None):
             result.append({'name':f.name,'kind':output_kinds.get(f.name,e.media_category(f)),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(locator or p.name)+'&file='+quote(f.name)})
     return sorted(result,key=lambda x:x['date'],reverse=True)
 
+def showcase_asset(p,name):
+    path=target(p,name)
+    if path.suffix.lower() not in ('.mp4','.webm','.mov') or not path.stat().st_size:raise ValueError('Choose a playable saved video.')
+    return {'project':p.name,'file':path.name,'url':'/studio-api/media?project='+quote(p.name)+'&file='+quote(path.name)}
+
+def homepage_showcase():
+    """Only choose explicit showcase projects or the distinctive four-product ad batch.
+    Never choose a random recent private film merely because it was saved recently."""
+    manifest=ROOT/'.homepage-showcase.json'
+    if manifest.is_file() and not manifest.is_symlink():
+        data=json.loads(manifest.read_text())
+        result=[]
+        for item in data:
+            try:result.append(showcase_asset(project(item['project']),item['file']))
+            except (ValueError,OSError,KeyError,TypeError):continue
+        return {'clips':result,'selection':'manual'}
+    batches=[]
+    for name in project_names():
+        try:
+            p=project(name); groups={}
+            for tid,row in records(p).items():
+                ident=row.get('production_sequence')
+                if not ident or not clip_job_number(row):continue
+                groups.setdefault(ident,[]).append((tid,row))
+            for group in groups.values():
+                nums={clip_job_number(r) for _,r in group}
+                if len(nums)!=len(group):continue
+                prompts=' '.join(str(r.get('prompt','')) for _,r in group).lower()
+                is_ads=len(group)==4 and bool(re.search(r'\b(?:perfume|fragrance|cologne)\b',prompts)) and bool(re.search(r'\b(?:sneakers?|trainers?|running shoes?|footwear)\b',prompts)) and bool(re.search(r'\b(?:advert(?:isement|ising)?s?|commercials?|product spot|ads?)\b',prompts))
+                is_new=name.startswith('Homepage Cinematic Showcase') and len(group)==3
+                if not (is_ads or is_new):continue
+                selected=[];dates=[]
+                for tid,row in sorted(group,key=lambda v:clip_job_number(v[1])):
+                    f=saved_clip(p,tid,row)
+                    if not f:break
+                    selected.append(showcase_asset(p,f));dates.append(target(p,f).stat().st_mtime)
+                if len(selected)==len(group):batches.append((max(dates),is_new,selected))
+        except (ValueError,TypeError,OSError,KeyError):continue
+    # Prefer the newest matching original four-product batch and newest dedicated
+    # homepage batch, not any other generation or unrelated uploaded video.
+    selected=[]
+    for kind in (False,True):
+        matches=[b for b in batches if b[1]==kind]
+        if matches:selected.extend(max(matches,key=lambda b:b[0])[2])
+    return {'clips':selected,'selection':'automatic'}
+
+def save_homepage_showcase(body):
+    if body.get('confirm') is not True:raise ValueError('Confirm homepage showcase changes.')
+    path=ROOT/'.homepage-showcase.json'
+    if path.is_symlink():raise ValueError('Invalid showcase configuration.')
+    if body.get('automatic') is True:
+        path.unlink(missing_ok=True);return homepage_showcase()
+    items=body.get('clips')
+    if not isinstance(items,list) or len(items)>10:raise ValueError('Choose up to 10 homepage videos.')
+    result=[];seen=set()
+    for item in items:
+        if not isinstance(item,dict):raise ValueError('Select saved Library videos.')
+        asset=showcase_asset(project(item.get('project')),item.get('file'))
+        key=(asset['project'],asset['file'])
+        if key in seen:continue
+        seen.add(key);result.append({'project':key[0],'file':key[1]})
+    tmp=ROOT/('.homepage-'+secrets.token_hex(8)+'.tmp')
+    try:
+        tmp.write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8');tmp.replace(path)
+    finally:tmp.unlink(missing_ok=True)
+    return homepage_showcase()
+
 def global_library(names):
     assets=[]; warnings=[]
     for name in names:
@@ -3338,6 +3405,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.guard()
                 with LOCK:
                     p=project(q['project']);return self.reply({'job':AUTOFILM.summary(p) if q.get('summary')=='1' else AUTOFILM.read(p)})
+            if u.path=='/studio-api/homepage-showcase':
+                self.guard()
+                with LOCK:return self.reply(homepage_showcase())
             if u.path=='/studio-api/production-status':
                 self.guard()
                 with LOCK:status=production_status(project(q['project']))
@@ -3685,6 +3755,8 @@ class Handler(BaseHTTPRequestHandler):
                     finally:tmp.unlink(missing_ok=True)
                     return self.reply({'name':dest.name,'file':{'name':dest.name,'kind':e.media_category(dest),'size':dest.stat().st_size,'date':dest.stat().st_mtime,'url':'/studio-api/media?project='+quote(p.name)+'&file='+quote(dest.name)}})
             b=self.jsonbody()
+            if u.path=='/studio-api/homepage-showcase':
+                with LOCK:return self.reply(save_homepage_showcase(b))
             if u.path.startswith('/studio-api/autopublisher/'):
                 try:
                     action=u.path.rsplit('/',1)[1]
