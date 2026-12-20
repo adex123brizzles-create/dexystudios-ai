@@ -27,13 +27,23 @@ class AutoFilmTests(unittest.TestCase):
     def create(self,**kw):
         with patch.object(self.af,'start'):
             return self.af.begin(self.p,dict(self.payload,**kw))
+    def visual_fixture(self,data,obj):
+        candidates=data.get('reference_candidates',[])
+        if candidates:
+            matched=next(a for a in obj['assets'] if a['name']=='Dexy')
+            for a in obj['assets']:a['reference_views']=[]
+            matched['reference_views']=[{'id':x['id'],'role':'body' if len(candidates)>1 and ('body' in x['file'].lower() or 'buddy' in x['file'].lower()) else 'face'} for x in candidates]
+            matched['reference_reason']='Fixture script explicitly supplies these photos for Dexy.'
+            obj['unassigned_references']=[]
+        return obj
     def request(self,req,key,timeout):
         system=req['messages'][0]['content'];data=json.loads(req['messages'][1]['content'][0]['text'])
         self.plan_calls+=1
+        if 'VISUAL CAST ASSIGNMENT AUDIT' in system:return json.dumps({'pass':True,'reason':'Fixture assignment consistent with prompt'})
         if 'FULL SCRIPT CAST INDEX ONLY' in system:
-            return json.dumps({'assets':[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)]})
+            return json.dumps(self.visual_fixture(data,{'assets':[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)]}))
         if 'full story with beginning' in system:
-            return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door']+['Continue through the door']*(len(data['clip_durations'])-2),assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film']))
+            return json.dumps(self.visual_fixture(data,dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door']+['Continue through the door']*(len(data['clip_durations'])-2),assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film'])))
         if 'FULL SCRIPT METADATA ONLY' in system:
             return json.dumps({'scenes':[dict(number=x['number'],title='AI rewritten title',cast_assets=['A1'],speakers=[],dialogue='',prompt='UNAUTHORISED REWRITTEN SCENE',ending='Dexy looks at the door',location='Hallway',story_time='Night one',ending_location='Hallway',ending_story_time='Night one',transition_reason='Direct continuation',continuation=x['number']>1,opening_mode='extend' if x['number']>1 else 'new_scene') for x in data['clips']]})
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
@@ -113,7 +123,7 @@ class AutoFilmTests(unittest.TestCase):
             assets=[dict(name='Dexy',kind='character',appearance='Exact supplied face',catalogue_id=original,requires_original=True),dict(name='THE CROWD',kind='character',appearance='50 diverse anonymous extras',catalogue_id=None,requires_original=True)]
             if len(requests)==1:assets[0]['appearance']=''
             else:self.assertIn('Cast appearance for Dexy',data['validation_error'])
-            return json.dumps({'assets':assets})
+            return json.dumps(self.visual_fixture(data,{'assets':assets}))
         with patch.object(s,'director_request',side_effect=request):self.af.make_outline(self.p,j)
         self.assertEqual(j['phase'],'scripts')
         self.assertEqual(j['title'],'WHO WANTS THE STONE?')
@@ -254,6 +264,46 @@ class AutoFilmTests(unittest.TestCase):
         for v in [x for x in self.calls if x[0]=='video']:
             self.assertIn(face.name,v[2]);self.assertIn(body.name,v[2]);self.assertNotIn(self.original.name,v[2])
             self.assertIn('Dexy master FACE',v[3]);self.assertIn('Dexy master BODY',v[3])
+    def test_multimodal_casting_two_actors_generic_filenames(self):
+        names=['IMG_6047.png','IMG_8901.png','IMG_7734.png','IMG_2291.png']
+        for i,n in enumerate(names):
+            Image.new('RGB',(140,70) if i%2==0 else (70,180),(20*i,80,40)).save(self.p/'Media'/n)
+        script='TITLE: The meeting\nFirst and second attachments belong to Mira: her face and her body respectively. Third and fourth belong to Daniel: his face and his body. Create a fictional cashier.\nCLIP 1 [NEW] — 20 seconds\nMira and Daniel buy a coffee from the cashier.'
+        j=self.create(brief=script,input_mode='full_script',references=names)
+        seen=[]
+        def request(req,key,timeout):
+            parts=req['messages'][1]['content'];data=json.loads(parts[0]['text']);system=req['messages'][0]['content']
+            self.assertEqual(len([x for x in parts if x['type']=='image_url']),4)
+            self.assertEqual([x['file'] for x in data['reference_candidates']],names)
+            self.assertTrue(all(x['image_url']['url'].startswith('data:image/jpeg;base64,') for x in parts if x['type']=='image_url'))
+            seen.append(system)
+            if 'VISUAL CAST ASSIGNMENT AUDIT' in system:return json.dumps({'pass':True,'reason':'The script explicitly maps each pair.'})
+            return json.dumps({'assets':[dict(name=name,kind='character',appearance='Contemporary street wardrobe',requires_original=bool(ids),reference_views=[dict(id=id,role=role) for id,role in ids],reference_reason='Explicit attachment order and framing' if ids else '') for name,ids in [('Mira',[('P1','face'),('P2','body')]),('Daniel',[('P3','face'),('P4','body')]),('Cashier',[])]],'unassigned_references':[]})
+        with patch.object(s,'director_request',side_effect=request):self.af.make_outline(self.p,j)
+        self.assertEqual(len(seen),2);self.assertEqual(j['phase'],'scripts')
+        self.assertEqual([x['source']['files'] if x['source'] else None for x in j['assets']],[names[:2],names[2:],None])
+        self.assertEqual(j['assets'][1]['source']['reference_roles'],{names[2]:'face',names[3]:'body'})
+        self.assertNotIn(self.original.name,str(j['visual_casting']))
+        self.assertEqual(self.calls,[]);self.assertEqual(j['spent_estimate'],0)
+        # Ensure the per-character mappings reach actual reference generation and video prompts.
+        for asset in j['assets'][:2]:
+            with patch.object(s,'director_image',side_effect=self.image):self.af.reference(self.p,j,asset)
+            asset['use_sheet']=True
+        _,_,mapping,_,_=self.af.render_refs(self.p,j,{'seconds':20,'cast_assets':['A1','A2'],'speakers':[],'dialogue':''})
+        self.assertIn('Mira master FACE: @Image1',str(mapping));self.assertIn('Daniel master BODY: @Image5',str(mapping))
+
+    def test_multimodal_cast_duplicate_and_ambiguous_are_rejected(self):
+        names=['generic1.png','generic2.png']
+        for n in names:Image.new('RGB',(100,100)).save(self.p/'Media'/n)
+        j=self.create(references=names)
+        candidates=self.af.casting_candidates(self.p,j)
+        def asset(name,ids):return dict(name=name,kind='character',reference_views=[dict(id=x,role='face') for x in ids],reference_reason='Fixture')
+        with self.assertRaisesRegex(ValueError,'multiply assigned'):
+            self.af.resolve_visual_cast(self.p,j,{'assets':[asset('Mira',['P1']),asset('Daniel',['P1'])],'unassigned_references':[]},candidates)
+        with self.assertRaisesRegex(ValueError,'assignment unclear'):
+            self.af.resolve_visual_cast(self.p,j,{'assets':[asset('Mira',['P1'])],'unassigned_references':[{'id':'P2','status':'ambiguous','reason':'Contradictory assignment'}]},candidates)
+        self.assertEqual(self.calls,[])
+
     def test_no_project_photo_does_not_fall_back_to_library(self):
         (self.p/'Media'/self.original.name).unlink()
         j=self.create();self.assertEqual(j['catalog'],[])

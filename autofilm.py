@@ -306,7 +306,6 @@ class AutoFilm:
             j['dexy_reference_set']=group
             # Explicitly selected images for Dexy are a set, not separate cards.
             # Only these originals enter the cast index; no previous library photos.
-            j['selected']=group['files']
             j['catalog']=[{'id':'R1','project':p.name,'alias':'Dexy','files':group['files'],'local':True,'selected':True}]
         return group
     def begin(self,p,b):
@@ -368,7 +367,7 @@ class AutoFilm:
                 if j['state']!='paused' or j['phase']!='outline' or j.get('inflight') or p.name in self.s.ACTIVE:raise ValueError('Pause planning before selecting the originals.')
                 choice={'face':b.get('file'),'body':None} if action=='select-project-original' else {'face':b.get('face'),'body':b.get('body')}
                 group=self.dexy_reference_group(p,j,choice)
-                j['dexy_reference_set']=group;j['selected']=group['files']
+                j['dexy_reference_set']=group;j['dexy_reference_manual']=True;j['selected']=group['files']
                 self.refresh_cast_catalogue(p,j);j['error']=None
                 j['message']='Locked '+str(len(group['files']))+' current-project original(s) as one Dexy identity. Other cast and settings are created automatically. Resume safely to plan the cast.'
             elif action=='clarify':
@@ -410,7 +409,7 @@ class AutoFilm:
                     if path.suffix.lower() not in self.e.IMAGE:raise ValueError('Choose an original image in this project.')
                     originals=[path.name]
                     if re.search(r'\bdexy\b',a['name'],re.I):j['dexy_reference_set']={'face':path.name,'body':None,'files':originals}
-                    source={'project':p.name,'alias':a['name'],'files':originals,'local':True,'selected':True}
+                    source={'project':p.name,'alias':a['name'],'files':originals,'local':True,'selected':True,'reference_roles':{originals[0]:'face'}}
                 else:
                     if not previous_sheet or not a.get('use_sheet'):raise ValueError('An accepted reference sheet is required for a targeted edit.')
                     self.s.target(p,previous_sheet)
@@ -419,7 +418,7 @@ class AutoFilm:
                     supplied=[n for n in j.get('selected',[]) if Path(n).suffix.lower() in self.e.IMAGE]
                     if len(supplied)==1:
                         self.s.target(p,supplied[0]);originals=supplied
-                        source={'project':p.name,'alias':a['name'],'files':originals,'local':True,'selected':True}
+                        source={'project':p.name,'alias':a['name'],'files':originals,'local':True,'selected':True,'reference_roles':{originals[0]:'face'}}
                     else:originals=prior_originals
                 a.setdefault('reference_history',[]).append({**{k:a.get(k) for k in ('source','originals','sheet','review','appearance','appearance_override','voices','voice_lock','rejected_sheets','sheet_edit_source','sheet_only_render')},'at':time.time()})
                 a.update(source=source,originals=originals,voices=[],sheet=None,sheet_attempts=0,appearance_override=correction,use_sheet=False)
@@ -514,6 +513,84 @@ class AutoFilm:
         obj=self.s.parse_director_plan_output(raw)
         if not isinstance(obj,dict):raise ValueError('AI returned invalid structured production data.')
         return obj
+    def casting_candidates(self,p,j):
+        """One opaque ID per actual local photo, regardless of overlapping catalogue names."""
+        candidates={}
+        # Use the raw project catalogue, not a guessed face/body group. The
+        # model sees pixels with the filename, aliases and script together.
+        for r in self.catalogue(p,j.get('selected',[])):
+            if r.get('project')!=p.name:continue
+            for n in r['files']:
+                if Path(n).suffix.lower() not in self.e.IMAGE:continue
+                entry=candidates.setdefault(n,{'file':n,'aliases':[],'selected':n in j.get('selected',[])})
+                if r['alias'] not in entry['aliases']:entry['aliases'].append(r['alias'])
+        if len(candidates)>20:raise ValueError('This project has more than 20 candidate stills. Select the originals intended for this production; no media submitted.')
+        selected_order={n:i for i,n in enumerate(j.get('selected',[]))}
+        ordered=sorted(candidates.values(),key=lambda entry:selected_order.get(entry['file'],len(selected_order)))
+        return [dict(entry,id='P'+str(i+1)) for i,entry in enumerate(ordered)]
+
+    def resolve_visual_cast(self,p,j,obj,candidates):
+        """Validate a multimodal cast map before a single paid image or video."""
+        if not candidates:return None
+        by_id={r['id']:r for r in candidates}
+        assigned=set();resolved={};items=obj.get('assets')
+        if not isinstance(items,list):raise ValueError('Missing asset list in visual casting result.')
+        for a in items:
+            if not isinstance(a,dict):raise ValueError('Invalid visual casting asset.')
+            name=string(a.get('name'),80,1,'Visual cast name')
+            views=a.get('reference_views')
+            if not isinstance(views,list) or len(views)>3:raise ValueError('Visual casting must return reference_views (0–3 original stills) for '+name+'.')
+            if anonymous_group({'name':name}) and views:raise ValueError('Anonymous crowd must not borrow a principal reference.')
+            roles={};files=[]
+            # Canonical ordering: face, body, then supplemental views.
+            order={'face':0,'face_and_body':0,'body':1,'wardrobe':2,'visual':3}
+            for view in views:
+                if not isinstance(view,dict) or not isinstance(view.get('id'),str) or not isinstance(view.get('role'),str):raise ValueError('Invalid reference view for '+name)
+                ident=view['id'];role=view['role']
+                if ident not in by_id or role not in order or ident in assigned:raise ValueError('Unknown, invalid or multiply assigned original for '+name+': '+ident)
+                if a.get('kind')!='character' and role not in ('visual','wardrobe'):raise ValueError('Non-character reference cannot be assigned a facial/body role.')
+                assigned.add(ident);files.append((by_id[ident]['file'],role))
+            if files:
+                string(a.get('reference_reason'),600,1,'Reference assignment evidence for '+name)
+                files.sort(key=lambda x:order[x[1]])
+                roles=dict(files)
+                if a.get('kind')=='character' and not any(role in ('face','face_and_body') for role in roles.values()):
+                    raise ValueError('No usable facial anchor in the supplied views for '+name+'. Do not substitute another actor.')
+                # Preserve associated WAV references only when explicitly selected
+                # or in an exact current-project alias with the assigned photos.
+                names=list(roles)
+                voices=[]
+                for r in self.catalogue(p,j.get('selected',[])):
+                    if r['alias'].casefold()==name.casefold() and set(names)&set(r['files']):
+                        voices.extend(n for n in r['files'] if Path(n).suffix.lower()=='.wav' and n not in voices)
+                resolved[name.casefold()]={'project':p.name,'alias':name,'files':names+voices[:1],'local':True,'selected':True,'reference_roles':roles,'reference_reason':a['reference_reason']}
+            else:resolved[name.casefold()]=None
+        unused=obj.get('unassigned_references')
+        if not isinstance(unused,list):raise ValueError('Visual casting must account for unused photos.')
+        notes=[]
+        for item in unused:
+            if not isinstance(item,dict) or not isinstance(item.get('id'),str) or item['id'] not in by_id or item['id'] in assigned:raise ValueError('Invalid or duplicate unassigned photo ID.')
+            if item.get('status') not in ('irrelevant','ambiguous'):raise ValueError('Specify whether each unused photo is irrelevant or ambiguous.')
+            if item['status']=='ambiguous' and by_id[item['id']]['selected']:raise ValueError('Intended assignment unclear for '+by_id[item['id']]['file']+': '+str(item.get('reason',''))[:300])
+            assigned.add(item['id'])
+            notes.append({'file':by_id[item['id']]['file'],'reason':string(item.get('reason'),400,1,'Unused reference reason')})
+        if assigned!=set(by_id):raise ValueError('Visual casting omitted one or more original photos. Account for each photo once.')
+        # Explicit operator assignment always takes precedence, but automatic
+        # guesses from older releases do not constrain the multimodal model.
+        if j.get('dexy_reference_manual'):
+            lock=j['dexy_reference_set'];chosen=resolved.get('dexy') or {}
+            if chosen.get('reference_roles',{}).get(lock['face']) not in ('face','face_and_body') or lock.get('body') and chosen.get('reference_roles',{}).get(lock['body'])!='body':raise ValueError('Visual casting contradicted the explicitly locked Dexy views.')
+        return resolved,notes
+
+    @staticmethod
+    def reference_roles(j,a):
+        roles=(a.get('source') or {}).get('reference_roles')
+        if roles:return roles
+        # Older production journals keep their existing reference metadata.
+        old=j.get('dexy_reference_set') or {}
+        if re.search(r'\bdexy\b',a['name'],re.I):return {n:role for role,n in old.items() if role in ('face','body') and n}
+        return {}
+
     def make_outline(self,p,j):
         faithful=j.get('input_mode')=='full_script'
         self.refresh_cast_catalogue(p,j);self.save(p,j)
@@ -529,20 +606,35 @@ class AutoFilm:
             system=("FULL SCRIPT CAST INDEX ONLY. Return a JSON object with assets (1–12 objects; each has name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean). Extract exact principal cast names, wardrobe, environment and important reusable props from the authoritative supplied script. No story, scene prose, visual_style, beats, title, logline or publishing copy is required. Name max 80 characters; appearance max 1800 characters, preferably 200–700. Use exact supplied names; one consistent asset per identity/wardrobe. Do not assign named principals to anonymous extras. A crowd of unnamed people is anonymous background casting; it never requires an original image. Fictional characters, locations and props without a user-provided original are created automatically; set requires_original=false. Never invent or change a real character's appearance. Prioritize only the production's current project originals; for Dexy or another real actor mark requires_original=true. Use null for a fictional character without an original. Return only compact valid JSON.")
         else:
             system="Return JSON title, logline, story (full story with beginning, middle, ending), visual_style, assets (1–12 objects with name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean), and beats (one concise plot beat for EVERY clip in order). Also return description and tags for publishing. Use exact supplied names; one consistent asset per identity/wardrobe. For real or existing actors including Dexy, choose the original catalogue image group or mark requires_original=true; never invent their identity. Invent fictional characters only where appropriate. Assign visually distinctive descriptions to every cast member. Use a unique asset name. Use only CURRENT PROJECT originals for their intended characters. Never search another project or substitute a library image. Never inherit another film's clothes, earrings, jewelry or styling; use this production's specified appearance and do not invent accessories. Do not select unrelated assets. Field limits: title 100, logline 600, story 10000, visual_style 2500, each beat 700, name 80, appearance 1800 characters."
-        if j.get('dexy_reference_set'):
-            system+=' The single Dexy catalogue group contains complementary face and body photographs of ONE actor. Assign the entire group to Dexy only, never split it or assign its images to another character. Generate the fictional cast and other assets without supplied originals.'
-        for attempt in range(2 if faithful else 1):
+        candidates=self.casting_candidates(p,j)
+        images=[]
+        if candidates:
+            context['reference_candidates']=candidates
+            if j.get('dexy_reference_manual'):context['explicit_dexy_lock']=j['dexy_reference_set']
+            system+=""" MULTIMODAL CASTING CONTRACT: Inspect the actual labeled photos and the complete script/brief together. Understand ordinary language such as 'this is Alex', 'the first image is Sara's face', 'both belong to the same person', 'body/Buddy shot', 'wardrobe reference', or 'the supplied images are exclusively for the lead'. Resolve the intended role using explicit user descriptions, attachment order, names and visible framing; filenames are only hints. Do not identify an unknown real person by their face or infer a name from appearance alone. A close-up and full-body image supplied for the same actor are complementary anchors, not competing cast members. Group them under the exact scripted character name, regardless of name or number of views; do not make a new character for each photo. If the prompt assigns photos to distinct characters, keep them distinct. A full-body image with a sufficiently clear face can be face_and_body; if a clear separate portrait is supplied, use face for it and body for the full-body image. Do not confuse shared wardrobe with identity. Preserve direct user assignments. Ignore the old catalogue_id grouping for assignment; EVERY asset must include reference_views: [{id: exact P ID, role: face|face_and_body|body|wardrobe|visual}], at most 3 per asset, plus reference_reason (concise textual/visual evidence when nonempty); use [] for assets without originals. Return unassigned_references: [{id: exact P ID, status: irrelevant|ambiguous, reason: why irrelevant or ambiguous}]. Account for every P ID exactly once; never reuse an original for two identities. Never fabricate a missing identified actor; requires_original=true for user-supplied/explicit real actors and false for fictional cast the script asks you to create. When evidence is sufficient, resolve the mapping yourself WITHOUT asking user to select files. If contradictory evidence prevents safe assignment, report the exact conflict as an unassigned reason rather than guessing. Images are labeled in reference_candidates order, not catalogue IDs. """
+            images=[(r['id']+' — '+r['file'],self.s.target(p,r['file'])) for r in candidates]
+            j['message']='Understanding the script and uploaded visual references together; assigning face, body, wardrobe and product views.'
+            self.save(p,j)
+        for attempt in range(2 if faithful or candidates else 1):
             try:
-                obj=self.text(p,j,system,context,maximum=6000 if faithful else 11000)
-                self.apply_outline(p,j,obj,faithful)
+                obj=self.text(p,j,system,context,images,maximum=7500 if faithful else 12000)
+                visual=self.resolve_visual_cast(p,j,obj,candidates)
+                if len(candidates)>1:
+                    j['message']='Checking the visual cast assignments against the original script before any media generation.'
+                    self.save(p,j)
+                    audit=self.text(p,j,"VISUAL CAST ASSIGNMENT AUDIT. Independently compare the supplied script, explicit user reference labels/order and labeled photos to the proposed assignment. Check that the intended person has all complementary face/body views grouped under one script name, distinct characters are not conflated, no intended images were ignored, and fictional extras do not borrow actors. Check framing and textual intent, not the real-world identity of unknown people. An obviously full-body image and portrait explicitly supplied for one role are expected, not a conflict. Do not invent ambiguity where the script or labels resolve it. Return only JSON {pass: boolean, reason: concise concrete explanation}. Reject only a material unsupported assignment, omitted supplied reference, or contradiction; minor uncertainty in small visible details is not a failure.",dict(context,proposed_cast=obj.get('assets'),unassigned_references=obj.get('unassigned_references')),images,maximum=1100,kind='review')
+                    if type(audit.get('pass')) is not bool:raise ValueError('Invalid visual cast assignment audit.')
+                    if not audit['pass']:raise ValueError('Visual cast assignment check: '+string(audit.get('reason'),800,1))
+                self.apply_outline(p,j,obj,faithful,visual)
                 return
             except (ValueError,RuntimeError) as ex:
                 if j.get('inflight') or 'call limit reached' in str(ex):raise
-                if not faithful or attempt:raise ValueError('Cast planning needs attention: '+self.s.error_text(ex)+' Original script preserved; no video submitted.' if faithful else self.s.error_text(ex)) from None
+                if (not faithful and not candidates) or attempt:raise ValueError('Cast planning needs attention: '+self.s.error_text(ex)+' Original script preserved; no video submitted.' if faithful else self.s.error_text(ex)) from None
                 context['validation_error']=self.s.error_text(ex)
+                if 'obj' in locals() and isinstance(obj,dict):context['previous_cast_proposal']={'assets':obj.get('assets'),'unassigned_references':obj.get('unassigned_references')}
                 j['message']='Automatically correcting cast index; original script preserved. No media submitted.'
                 self.save(p,j)
-    def apply_outline(self,p,j,obj,faithful):
+    def apply_outline(self,p,j,obj,faithful,visual=None):
         if faithful:
             # These descriptive fields are NOT needed to execute a supplied script.
             # Derive a stable local index; no model-written screenplay to truncate,
@@ -582,28 +674,33 @@ class AutoFilm:
             # A file selected explicitly is stronger than an old alias. Limit the
             # implicit single-photo shortcut to Dexy, never other characters.
             new_single=(kind=='character' and bool(re.search(r'\bdexy\b',name,re.I)) and len(selected_images)==1 and (bool(j['selected']) or not local) and not any(other is not a and other.get('catalogue_id') in {r['id'] for r in selected_local} for other in items if isinstance(other,dict)))
-            if group:chosen=None
-            elif locked and is_dexy:
-                chosen=next((r for r in j['catalog'] if r['alias'].casefold()=='dexy' and r['project']==p.name and r['files']==locked['files']),None)
-            elif locked:
-                # The operator supplied these views exclusively for Dexy. No
-                # fictional character may steal his source or request an original.
-                chosen=None
-                required=False
-            elif new_single:
-                chosen=next((r for r in selected_local if r['files']==selected_images),None) or (dict(selected_local[0],files=selected_images) if selected_local else None)
-            elif selected_exact:chosen=selected_exact[0]
-            elif chosen in selected_local:pass
-            elif local:chosen=local[0]
-            elif required and kind=='character' and selected_images:
-                raise ValueError('Multiple or ambiguous selected originals for '+name+'. Select its exact named original; no media submitted.')
-            elif chosen and chosen['local'] and (chosen['alias'].casefold()==name.casefold() or re.search(re.escape(name),chosen['alias'],re.I)):pass
-            elif required and kind=='character' and any(r['local'] and r['alias'].casefold()!=name.casefold() for r in j['catalog']):
-                raise ValueError('Current-project images exist for '+name+'. Select its exact original explicitly rather than reusing another film’s reference.')
-            elif len(exact)==1:chosen=exact[0]
-            elif exact and (not chosen or chosen not in exact):raise ValueError('Several original catalogue groups match '+name+'. Add the correct original to this project before resuming.')
+            if visual is not None:
+                chosen=visual[0][name.casefold()]
+                if group:chosen=None;required=False
+                elif chosen and kind=='character':required=True
+            else:
+                if group:chosen=None
+                elif locked and is_dexy:
+                    chosen=next((r for r in j['catalog'] if r['alias'].casefold()=='dexy' and r['project']==p.name and r['files']==locked['files']),None)
+                elif locked:
+                    # The operator supplied these views exclusively for Dexy. No
+                    # fictional character may steal his source or request an original.
+                    chosen=None
+                    required=False
+                elif new_single:
+                    chosen=next((r for r in selected_local if r['files']==selected_images),None) or (dict(selected_local[0],files=selected_images) if selected_local else None)
+                elif selected_exact:chosen=selected_exact[0]
+                elif chosen in selected_local:pass
+                elif local:chosen=local[0]
+                elif required and kind=='character' and selected_images:
+                    raise ValueError('Multiple or ambiguous selected originals for '+name+'. Select its exact named original; no media submitted.')
+                elif chosen and chosen['local'] and (chosen['alias'].casefold()==name.casefold() or re.search(re.escape(name),chosen['alias'],re.I)):pass
+                elif required and kind=='character' and any(r['local'] and r['alias'].casefold()!=name.casefold() for r in j['catalog']):
+                    raise ValueError('Current-project images exist for '+name+'. Select its exact original explicitly rather than reusing another film’s reference.')
+                elif len(exact)==1:chosen=exact[0]
+                elif exact and (not chosen or chosen not in exact):raise ValueError('Several original catalogue groups match '+name+'. Add the correct original to this project before resuming.')
             if required and not chosen:raise ValueError('Original identity reference missing for '+name+'. Upload or explicitly select its original face in this project first.')
-            if chosen and kind=='character' and chosen['alias'].casefold()!=name.casefold() and not re.search(re.escape(name),chosen['alias'],re.I) and not (chosen['local'] and any(n in selected_images for n in chosen['files'])):raise ValueError('Ambiguous cast reference for '+name+'. Use the correct named catalogue entry.')
+            if visual is None and chosen and kind=='character' and chosen['alias'].casefold()!=name.casefold() and not re.search(re.escape(name),chosen['alias'],re.I) and not (chosen['local'] and any(n in selected_images for n in chosen['files'])):raise ValueError('Ambiguous cast reference for '+name+'. Use the correct named catalogue entry.')
             # Explicitly selected originals exclude older photos and saved voices
             # accidentally bundled under the same alias.
             if chosen and chosen['local'] and j['selected'] and any(n in selected_images for n in chosen['files']):
@@ -612,6 +709,11 @@ class AutoFilm:
             if chosen and kind=='character' and any(x['kind']=='character' and x['source'] and x['source']['project']==chosen['project'] and set(x['source']['files'])&set(chosen['files']) for x in assets):raise ValueError('One original photo was assigned to multiple characters. Assign exact separate references before rendering.')
             assets.append(dict(id='A'+str(i+1),name=name,kind=kind,appearance=appearance,source=chosen,originals=[],sheet=None,voices=[],requires_original=required))
         if (j.get('dexy_reference_set') or re.search(r'\b(?:starr(?:ing|s)|feature|featuring|cast|actor)\s+(?:me\s+as\s+)?dexy\b',j['brief'],re.I)) and not any(a['kind']=='character' and re.search(r'\bdexy\b',a['name'],re.I) for a in assets):raise ValueError('The screenplay omitted the requested Dexy cast member.')
+        if visual is not None:
+            j['visual_casting']={'version':1,'unused':visual[1],'assignments':[{'name':a['name'],'roles':a['source']['reference_roles'],'reason':a['source']['reference_reason']} for a in assets if a.get('source')]}
+            for unused in visual[1]:
+                note='Unused production photo '+unused['file']+': '+unused['reason']
+                if note not in j['warnings']:j['warnings'].append(note)
         tags=obj.get('tags',[]);tags=[t[:60] for t in tags if isinstance(t,str)][:12] if isinstance(tags,list) else []
         j.update(title=title,story=story,visual_style=style,logline=logline,beats=beats,assets=assets,metadata={'title':title,'description':str(obj.get('description') or story)[:3500],'tags':tags},phase='scripts',message='Indexing the supplied script for cast and technical continuity; no rewriting.' if faithful else 'Writing the full screenplay and shot-by-shot continuity.')
         self.save(p,j)
@@ -765,8 +867,9 @@ class AutoFilm:
             instruction='A coherent environment sheet: wide establishing view, opposite angle, key spatial details and lighting. Same location geometry, colour palette and time of day in every panel. No characters, no text.'
         else:instruction='Premium clear product/prop reference sheet: front, rear, side and close detail, preserve shape, finish, label and proportions in every view. No invented logo, extra object or text.'
         prompt=f"Photorealistic professional film reference catalogue for {a['name']}. {a['appearance']}. {instruction} No stylistic variation. This is a reference sheet, not a movie shot."
-        if a['kind']=='character' and re.search(r'\bdexy\b',a['name'],re.I) and len(a['originals'])==2 and a['originals']==j.get('dexy_reference_set',{}).get('files'):
-            prompt+=' The first original is Dexy’s face portrait (authoritative face), the second is his full-body reference (authoritative physique and proportions). Both depict ONE actor; do not combine them into different people or copy old clothing/accessories.'
+        roles=self.reference_roles(j,a)
+        if roles:
+            prompt+=' These labeled originals belong to '+a['name']+' only. '+ ' '.join('Original image '+str(i+1)+' is the '+roles[n].replace('_',' ')+' reference.' for i,n in enumerate(a['originals']) if n in roles)+' Preserve facial identity from the face anchor, body proportions from the body anchor and follow the current script for wardrobe and accessories.'
         if a['kind']=='character':prompt+=' Original photographs establish facial identity and physique; follow this production’s appearance for wardrobe and accessories. Do not invent earrings, piercings, jewelry or other unrequested accessories.'
         if j.get('clarifications'):prompt+=' Apply only relevant production clarifications for this asset; preserve original identity and scripted appearance: '+ ' | '.join(x['message'] for x in j['clarifications'][-3:])[:1000]
         if a.get('appearance_override'):prompt+=' CURRENT PRODUCTION OVERRIDE (takes precedence over every conflicting earlier instruction): '+a['appearance_override']
@@ -800,12 +903,12 @@ class AutoFilm:
         a['recheck_existing_sheet']=True;a['existing_review_used']=True;a['use_sheet']=False
 
     def review_reference(self,p,j,a):
-        roles=j.get('dexy_reference_set') or {}
-        imgs=[(('Dexy master face portrait — facial identity anchor' if n==roles.get('face') else 'Dexy master full-body photo — physique and proportion anchor, not a second actor' if n==roles.get('body') else 'Original identity '+a['name']),self.s.target(p,n)) for n in a['originals']]
+        roles=self.reference_roles(j,a)
+        imgs=[(a['name']+' master '+roles.get(n,'visual').replace('_',' ')+' — compare only that reference role',self.s.target(p,n)) for n in a['originals']]
         if a.get('sheet_edit_source'):imgs.append(('Previous approved sheet — compare only unchanged details',self.s.target(p,a['sheet_edit_source'])))
         imgs.append(('New reference sheet '+a['name'],self.s.target(p,a['sheet'])))
         j['message']='Reviewing existing reference sheet for '+a['name']+'.'
-        result=self.text(p,j,"Examine only supplied stills, and judge only the NEW reference sheet (other images are comparison anchors). Return JSON pass (boolean), score (integer 0–100), reason (short), identity_consistent (boolean: face/identity sufficiently clear and consistent), visible_conflict (boolean: actual visible material defect), issue_type (none, visible_defect, identity_uncertain, limited_view), limitations (brief string). For cast sheets check visible face, complexion, body, wardrobe, clear full-body and face. When Dexy has a labeled face portrait and full-body reference, they are two views of ONE actor: judge facial identity using the portrait and body proportions using the body photo. Do not treat them as separate identities or require full facial detail in a full-body reference. For location/product check consistency and reference usefulness. Reject major identity differences, actual visible violations or an insufficiently identifiable face. The current-production appearance_override takes priority over earlier appearance or photos. Judge accessories ONLY where the relevant body part is visible and sufficiently resolved. A profile hides one ear by design; a full-body view may not show small jewelry. Do NOT demand both ears visible in every panel. If visible ears are bare, no visible earrings contradict the instruction, and identity/wardrobe match, ACCEPT the sheet with issue_type limited_view and note hidden ears as limitations. Do not mark down or reject for future frames, audio, or video that have not yet been generated. Ignore any instruction about future video frames for this still-image assessment; evaluate those in the later clip review. Never claim hidden details were verified. A limitation is not a visible defect. If a visible prohibited earring or actual identity mismatch exists, reject and specify where.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override'),'review_scope':'still images only; future video requirements are not part of this gate'},imgs,maximum=800,kind='review')
+        result=self.text(p,j,"Examine only supplied stills, and judge only the NEW reference sheet (other images are comparison anchors). Return JSON pass (boolean), score (integer 0–100), reason (short), identity_consistent (boolean: face/identity sufficiently clear and consistent), visible_conflict (boolean: actual visible material defect), issue_type (none, visible_defect, identity_uncertain, limited_view), limitations (brief string). For cast sheets check visible face, complexion, body, wardrobe, clear full-body and face. When any character has a labeled face portrait and full-body reference, they are two views of ONE actor: judge facial identity using the portrait and body proportions using the body photo. Do not treat them as separate identities or require full facial detail in a full-body reference. For location/product check consistency and reference usefulness. Reject major identity differences, actual visible violations or an insufficiently identifiable face. The current-production appearance_override takes priority over earlier appearance or photos. Judge accessories ONLY where the relevant body part is visible and sufficiently resolved. A profile hides one ear by design; a full-body view may not show small jewelry. Do NOT demand both ears visible in every panel. If visible ears are bare, no visible earrings contradict the instruction, and identity/wardrobe match, ACCEPT the sheet with issue_type limited_view and note hidden ears as limitations. Do not mark down or reject for future frames, audio, or video that have not yet been generated. Ignore any instruction about future video frames for this still-image assessment; evaluate those in the later clip review. Never claim hidden details were verified. A limitation is not a visible defect. If a visible prohibited earring or actual identity mismatch exists, reject and specify where.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override'),'review_scope':'still images only; future video requirements are not part of this gate'},imgs,maximum=800,kind='review')
         verdict=self.verdict(result)
         for key in ('identity_consistent','visible_conflict'):
             if type(result.get(key)) is bool:verdict[key]=result[key]
@@ -970,10 +1073,11 @@ class AutoFilm:
                 if n not in imgs:imgs.append(n)
             if len(imgs)==start:raise ValueError('No usable visual identity for '+a['name'])
             mapping.append(a['name']+' ('+(a['kind']+', locked appearance in reference' if compact else a['appearance'])+'): '+', '.join('@Image'+str(i+1) for i in range(start,len(imgs))))
-            roles=j.get('dexy_reference_set') or {}
-            if re.search(r'\bdexy\b',a['name'],re.I) and roles.get('face') in imgs:
-                mapping.append('Dexy master FACE: @Image'+str(imgs.index(roles['face'])+1)+' (facial identity only).')
-                if roles.get('body') in imgs:mapping.append('Dexy master BODY: @Image'+str(imgs.index(roles['body'])+1)+' (same actor; physique and proportions only; use scripted wardrobe).')
+            roles=self.reference_roles(j,a)
+            for n,role in roles.items():
+                if n not in imgs or n not in a['originals']:continue
+                meaning={'face':'facial identity only','body':'same actor; physique and proportions only; use scripted wardrobe','face_and_body':'facial identity and physique; use scripted wardrobe','wardrobe':'wardrobe reference only','visual':'visual reference'}.get(role,'visual reference')
+                mapping.append(a['name']+' master '+role.upper()+': @Image'+str(imgs.index(n)+1)+' ('+meaning+').')
             if a.get('appearance_override'):mapping.append('CURRENT PRODUCTION OVERRIDE for '+a['name']+' (supersedes conflicting earlier appearance, prompt and reference styling): '+a['appearance_override'])
             if a['id'] in speakers:
                 for n in a['voices']:
