@@ -20,6 +20,8 @@ class AutoFilmTests(unittest.TestCase):
         self.original=self.library/'Media'/'Dexy Original.png'
         Image.new('RGB',(100,100),'#826749').save(self.original)
         s.remember(self.library,'Dexy',[self.original.name])
+        shutil.copyfile(self.original,self.p/'Media'/self.original.name)
+        s.remember(self.p,'Dexy',[self.original.name])
         self.calls=[];self.visual_calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0;self.dialogues=['',''];self.voice_calls=[];self.voice_results=[];self.locations=['Hallway','Hallway'];self.story_times=['Night one','Night one']
         self.payload=dict(brief='Produce a one-minute supernatural movie starring Dexy.',duration=60,resolution='480p',ratio='16:9',retakes=1,continuity='all',budget=45.0,confirm=True,prepare_publisher=True)
     def create(self,**kw):
@@ -229,6 +231,7 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(s.memory(self.library)['Dexy'],[self.original.name])
 
     def test_only_project_image_is_used_even_without_checkbox(self):
+        (self.p/'Media'/self.original.name).unlink()
         new=self.p/'Media'/'Phone portrait.jpg'
         Image.new('RGB',(100,100),'#505050').save(new)
         j=self.create()
@@ -236,6 +239,39 @@ class AutoFilmTests(unittest.TestCase):
         j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'))
         self.assertEqual(self.calls[0],('image',(new.name,)))
+
+    def test_two_views_one_dexy_identity_never_read_library(self):
+        face=self.p/'Media'/'Phone Face.jpg';body=self.p/'Media'/'Body full.jpg'
+        Image.new('RGB',(100,100),'#505050').save(face)
+        Image.new('RGB',(100,100),'#606060').save(body)
+        script='TITLE: WHO WANTS THE STONE?\nDEXY: Use exclusively the facial reference image uploaded to this project.\nCLIP 1 [NEW] — 30 seconds\nDexy stands in the hallway holding a stone.\nCLIP 2 [EXTEND] — 30 seconds\nDexy continues holding the stone.'
+        j=self.create(brief=script,input_mode='full_script',references=[body.name,face.name])
+        self.assertEqual(len(j['catalog']),1);self.assertEqual(j['dexy_reference_set']['files'],[face.name,body.name])
+        self.assertTrue(all(x['project']==self.p.name for x in j['catalog']))
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(self.calls[0],('image',(face.name,body.name)))
+        for v in [x for x in self.calls if x[0]=='video']:
+            self.assertIn(face.name,v[2]);self.assertIn(body.name,v[2]);self.assertNotIn(self.original.name,v[2])
+            self.assertIn('Dexy master FACE',v[3]);self.assertIn('Dexy master BODY',v[3])
+    def test_no_project_photo_does_not_fall_back_to_library(self):
+        (self.p/'Media'/self.original.name).unlink()
+        j=self.create();self.assertEqual(j['catalog'],[])
+        j=self.execute()
+        self.assertEqual(j['state'],'paused');self.assertIn('Original identity reference missing',j['error']);self.assertEqual(self.calls,[])
+    def test_paused_operator_reply_groups_two_images_and_preserves_job(self):
+        face=self.p/'Media'/'face.jpg';body=self.p/'Media'/'body.jpg'
+        Image.new('RGB',(100,100)).save(face);Image.new('RGB',(100,100)).save(body)
+        j=self.create(references=[body.name,face.name])
+        j.update(state='paused',error='Multiple or ambiguous selected originals for DEXY.');self.af.save(self.p,j,False)
+        j=self.af.action(self.p,'clarify',{'id':j['id'],'message':'Both images belong to Dexy, one for face and one for body. Do not use any other project.'})
+        self.assertEqual(j['dexy_reference_set']['files'],[face.name,body.name]);self.assertEqual(j['clarifications'][0]['response_to'],'Multiple or ambiguous selected originals for DEXY.')
+        self.assertEqual(j['spent_estimate'],0);self.assertEqual(j['state'],'paused')
+        j=self.af.action(self.p,'select-project-originals',{'id':j['id'],'face':face.name,'body':body.name})
+        self.assertEqual(j['catalog'][0]['files'],[face.name,body.name])
+        self.assertEqual(self.calls,[])
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        j=self.execute();self.assertEqual(j['state'],'done',j.get('error'))
 
     def test_replace_cast_reference_preserves_history_and_budget(self):
         new=self.p/'Media'/'New face.jpg'
@@ -539,8 +575,8 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(len(self.voice_calls),1)
         self.assertEqual(self.voice_calls[0][0],j['scenes'][1]['file'])
     def test_existing_voice_is_never_replaced(self):
-        old=self.library/'Voices'/'Dexy original voice.wav';self.voice_extract(None,0,3,old)
-        s.remember(self.library,'Dexy',[old.name])
+        old=self.p/'Voices'/'Dexy original voice.wav';self.voice_extract(None,0,3,old)
+        s.remember(self.p,'Dexy',[old.name])
         self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(self.voice_calls,[])
