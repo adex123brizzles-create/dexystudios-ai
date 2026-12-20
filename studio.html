@@ -362,7 +362,7 @@ function notice(text){$('#toast').textContent=text;$('#toast').classList.add('on
 function safe(fn){return async(...args)=>{try{return await fn(...args)}catch(e){notice(e.message||'Something went wrong.')}}}
 async function api(path,body,options={}){
  const base=body===undefined?{}:{method:'POST',headers:{'X-Dexy-Request':'1','Content-Type':'application/json'},body:JSON.stringify(body)};
- let r;try{r=await fetch('/studio-api/'+path,{...base,...options,headers:{Accept:'application/json',...(base.headers||{}),...(options.headers||{})},credentials:'same-origin',cache:'no-store'})}catch{throw Error('Studio connection interrupted. Check your connection and refresh.')}
+ let r;try{r=await fetch('/studio-api/'+path,{...base,...options,headers:{Accept:'application/json',...(base.headers||{}),...(options.headers||{}),'X-Dexy-Request':'1'},credentials:'same-origin',cache:'no-store'})}catch{throw Error('Studio connection interrupted. Check your connection and refresh.')}
  let d;try{d=await r.json()}catch{throw Error('Studio returned an unreadable response (HTTP '+r.status+'). Refresh or sign in again.')}
  if(!r.ok||d.error)throw Error(d.error||'Studio request failed (HTTP '+r.status+').');return d
 }

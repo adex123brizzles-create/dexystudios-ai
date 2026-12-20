@@ -54,5 +54,35 @@ const actualSend=ctx.send;ctx.send=async (...args)=>{try{return await actualSend
   assert.match(html,/assemble:false,budget:/);
   chatInput.value='Keep Director draft';await ctx.createSpace('Autonomous project','','autofilm');
   assert.equal(ctx.current,'autofilm');assert.equal(chatInput.value,'Keep Director draft');
+  // Exercise the real request helper and saved-production recovery.
+  // Both protected GET endpoints must receive the CSRF request header.
+  const calls=[];
+  const recoveryCtx=vm.createContext({
+    current:'autofilm',state:{project:'Stone'},legacyAutoFilmMode:null,
+    $:()=>modeControl,openAutoFilm:async(...a)=>calls.push({opened:a}),
+    openProduction:async()=>{throw Error('Incorrect production mode')},
+    isAutoFilmMode:()=>true,
+    fetch:async(url,opts)=>{
+      calls.push({url,opts});
+      assert.equal(opts.headers['X-Dexy-Request'],'1');
+      assert.equal(opts.credentials,'same-origin');
+      assert.equal(opts.cache,'no-store');
+      return {ok:true,json:async()=>({job:url.includes('/autofilm?')?{state:'paused',input_mode:'full_script'}:null})};
+    }
+  });
+  const modeControl={value:'autonomous'};
+  const requestHelper=html.slice(html.indexOf('async function api('),html.indexOf('async function streamChat('));
+  const recovery=html.slice(html.indexOf('async function openAutoFilmMode('),html.indexOf('function showAutoFilmProjects('));
+  vm.runInContext(requestHelper+'\n'+recovery,recoveryCtx);
+  await recoveryCtx.openAutoFilmMode(true);
+  assert.equal(calls[0].url,'/studio-api/autofilm?project=Stone');
+  assert.equal(calls[1].url,'/studio-api/production?project=Stone');
+  assert.equal(modeControl.value,'full_script');
+  assert.deepEqual(Array.from(calls[2].opened),['',true]);
+  // Explicit headers and protected POST still work; neither can omit protection.
+  await recoveryCtx.api('autofilm?project=Stone',undefined,{headers:{'X-Dexy-Request':'0',Accept:'application/json'}});
+  await recoveryCtx.api('autofilm/resume',{project:'Stone'},{headers:{'X-Dexy-Request':'0'}});
+  assert.equal(calls[4].opts.method,'POST');
+  assert.equal(calls[4].opts.headers['Content-Type'],'application/json');
   console.log('Homepage and isolated automation routing regression tests passed.');
 })().catch(err=>{console.error(err);process.exitCode=1});
