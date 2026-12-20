@@ -29,6 +29,80 @@ Reuse that exact voice for the rest of the film; do not generate a different voi
 DRAFT_SYSTEM="Return JSON scenes, exactly one for every requested numbered clip, with number, title, cast_assets (array of exact A IDs of all and only characters, products and locations visibly present or performing audible dialogue/voiceover), speakers (array of exact A IDs of character assets who actually speak, including offscreen dialogue; [] for silent scenes), dialogue (exact words, each labeled with the speaker name followed by a colon), prompt (complete timed cinematic action and acting directions), ending (precise final visual pose/location for continuity), location (specific stable location label; use identical spelling for the same setting), story_time (stable timeline label, identical for uninterrupted action; different for flashback, time jump or later time), transition_reason (short reason for shot direction), ending_location and ending_story_time (stable labels for the last frame), continuation (boolean: true ONLY if the opening directly continues the previous output clip's final frame, location, timeline and action; otherwise false. Internal flashbacks or cuts do NOT affect this boundary decision). Never choose extension merely because two clips involve the same actor or have consecutive numbers. Include location changes and time jumps in the story and describe the new environment rather than continuing the previous video. Include shot-by-shot timing for exact duration, camera direction, emotional expression and sound design; no black frame, no repeated footage. Preserve supplied dialogue, wardrobe, real-world physical logic, realistic reactions and story payoff. Do not assign speech to an absent character. For ads use product appearance and truthful copy. Return every required field, including location and story_time as compact stable labels, never null. Character limits: title 160, prompt 60–4200 (prefer 1800–3200, keep all exact actions and dialogue, no repeated reference-bible prose), dialogue 2000, ending 1000, location 160, story_time 120, transition_reason 300. For a clip with internal flashbacks, describe every transition and its distinct setting in the timed prompt; location and story_time are the OPENING setting and time. Always provide ending_location (up to 160 chars) and ending_story_time (up to 120 chars) separately for the final shot; if flashbacks return to the present, both labels must return to the original location/time. Use the same labels verbatim across matching boundaries. Keep cast_assets complete; never discard a named character or reference needed for a flashback. Use anonymous unreferenced extras only for incidental unnamed crowd members. Return one scene for each requested number, no extra scenes or prose."
 CRITIC_SYSTEM="Act as an independent script critic and continuity supervisor. Return corrected JSON scenes in the SAME schema and order as the draft. Check for plot holes, repeated or omitted action, unrealistic dialogue, robotic delivery, inconsistent character names, wrong casting, wardrobe, location, screen direction, pacing, abrupt endings and continuity. Preserve user dialogue when explicitly supplied. Make corrections directly. Each scene must preserve exact number, duration and valid A asset IDs. Compare the current clip OPENING location/time and action to the previous clip ENDING location/time and action. Set continuation=true when the opening continues that exact ending; set false only if the clip opens at a different location/time or begins with a deliberate scene cut. Internal cuts or flashbacks after the opening must NEVER by themselves cause a fresh generation. Give a short transition_reason. Ensure speakers contains every speaking character ID, no silent character IDs, and labels every line with the exact character name. Ensure first-speaking lines have at least 2–3 clean solo seconds without other voices or loud music. No explanatory prose. Return every required field, including location and story_time as compact stable labels, never null. Character limits: title 160, prompt 60–4200 (prefer 1800–3200, keep all exact actions and dialogue, no repeated reference-bible prose), dialogue 2000, ending 1000, location 160, story_time 120, transition_reason 300. For a clip with internal flashbacks, describe every transition and its distinct setting in the timed prompt; location and story_time are the OPENING setting and time. Always provide ending_location (up to 160 chars) and ending_story_time (up to 120 chars) separately for the final shot; if flashbacks return to the present, both labels must return to the original location/time. Use the same labels verbatim across matching boundaries. Keep cast_assets complete; never discard a named character or reference needed for a flashback. Use anonymous unreferenced extras only for incidental unnamed crowd members. Return one scene for each requested number, no extra scenes or prose. If validation_error is supplied, specifically fix that field or structure. If a draft is missing, reconstruct the requested scenes from the brief, story, cast and beats. Include only requested scenes."
 
+ROUTING_RULES = """Every numbered clip must declare opening_mode: "extend" or "new_scene".
+Treat explicit lines in the brief, e.g. CLIP 2: EXTEND CLIP 1 or CLIP 3: NEW SCENE, as binding.
+Clip 1 is always new_scene. Extend when the opening continues the same physical setting,
+story time and ongoing action of the preceding clip's actual last frame. Same location/time
+normally means extend; an intentionally separate scene, a distinct place, flashback beginning,
+time jump, or explicit NEW SCENE means new_scene. A different camera angle within ongoing
+action does not require a new generation. A flashback INSIDE a clip does not determine
+the clip's opening mode. Only extend the immediately preceding accepted clip, never an old
+take. If returning from an internal flashback, declare the actual ending location/time.
+For same-setting new_scene explain the intentional discontinuity specifically in transition_reason.
+Do not declare a new scene merely because a new clip number begins. continuation must agree
+with opening_mode. Write timed actions without conflicting transition boilerplate."""
+DRAFT_SYSTEM += " " + ROUTING_RULES
+CRITIC_SYSTEM += " " + ROUTING_RULES
+
+# Explicit numbered routing directives are deterministic, not up to the language model.
+# The numbered line is reserved for routing, leaving ordinary plot prose untouched.
+def brief_routes(brief,count):
+    routes={}
+    for m in re.finditer(r'(?im)^\s*(?:[-*#]+\s*)?(?:\*\*)?clip\s*#?\s*(\d+)\s*[:—–-]\s*(?:\*\*)?(extend(?:\s+(?:clip\s*#?\s*(\d+)|previous(?:\s+clip)?))?|new\s+scene)\b',brief):
+        n=int(m.group(1));mode='new_scene' if m.group(2).lower().startswith('new') else 'extend'
+        if not 1<=n<=count:raise ValueError(f'Clip {n} routing is outside the {count}-clip production.')
+        if mode=='extend' and (n==1 or (m.group(3) and int(m.group(3))!=n-1)):raise ValueError(f'Clip {n} may extend only its immediately preceding accepted clip.')
+        if n in routes and routes[n]!=mode:raise ValueError(f'Conflicting explicit routing for Clip {n}.')
+        routes[n]=mode
+    return routes
+
+def boundary_route(j,row,prior):
+    number=row['number']
+    user=brief_routes(j.get('brief',''),len(j['durations'])).get(number)
+    override=row.get('operator_route')
+    directive=override or user
+    normalize=lambda x:' '.join(str(x or '').casefold().split())
+    # Recognize an explicit leading mode from the saved scene prompt as well.
+    leading=re.match(r'(?i)^\s*(?:\*\*)?(?:transition\s*:\s*)?(new\s+scene|extend(?:\s+clip\s+\d+)?)\b',row.get('prompt',''))
+    if not directive and leading:directive='new_scene' if leading.group(1).lower().startswith('new') else 'extend'
+    if not prior:
+        if directive=='extend':raise ValueError('Clip 1 must be a new scene.')
+        return False,'Opening clip — new scene.'
+    before=(normalize(prior.get('ending_location') or prior.get('location')),normalize(prior.get('ending_story_time') or prior.get('story_time')))
+    after=(normalize(row.get('location')),normalize(row.get('story_time')))
+    known=all(before+after)
+    same=known and before==after
+    if directive=='new_scene':return False,'Explicit NEW SCENE instruction — fresh generation with the locked cast and voices.'
+    if directive=='extend':
+        if not same:raise ValueError(f'Clip {number}: explicit EXTEND conflicts with the preceding ending or missing location/time. Correct the boundary or choose NEW SCENE; no video submitted.')
+        return True,f'Explicit EXTEND CLIP {number-1} — same location and timeline.'
+    if not known:
+        # Legacy journals can lack boundary metadata. Never pass an unrelated old
+        # video to the provider when we cannot verify the scene boundary.
+        return False,'Boundary location/time unknown — fresh generation; review routing if needed.'
+    if not same:return False,'Opening changes location or story time — new scene, no preceding video.'
+    mode=row.get('opening_mode')
+    if mode=='new_scene':
+        reason=str(row.get('director_transition_reason') or row.get('transition_reason') or '')
+        generic=re.fullmatch(r'(?i)\s*(?:new scene|new generation|fresh generation|new shot|new clip|opening shot|opening boundary|new location(?: or timeline)?)[.!]?\s*',reason)
+        if reason and not generic:
+            return False,'Director-planned deliberate new scene in the same setting: '+reason[:200]
+        # No concrete reason for a same-setting cut: continue the action.
+
+    # Old plans did not declare opening_mode. Generic “fresh generation” labels
+    # were frequently wrong: matching boundaries default to native extension.
+    reason=str(row.get('director_transition_reason') or row.get('transition_reason') or '')
+    if mode is None and not row.get('continuation') and re.search(r'(?i)deliberate (?:scene )?cut|intentional (?:scene )?cut|explicit new scene|separate scene',reason):
+        return False,'Intentional new scene: '+reason[:200]
+    return True,f'Native extension from Clip {number-1}: same opening location and story time; internal cuts/flashbacks remain part of the clip.'
+
+def set_boundary(j,row,prior):
+    extend,reason=boundary_route(j,row,prior)
+    row['continuation']=extend;row['transition_reason']=reason
+    row['resolved_route']='extend' if extend else 'new_scene'
+    row['extension_source_clip']=row['number']-1 if extend else None
+    return extend
+
 def string(v,limit,minimum=1,field=None):
     if not isinstance(v,str) or not minimum<=len(v.strip())<=limit:
         if field:
@@ -61,7 +135,7 @@ class AutoFilm:
         if not j:return None
         return {**{k:j.get(k) for k in ('id','state','phase','message','title','durations','images_done','spent_estimate','budget','pause_requested')},
                 'voice_count':sum(bool(a.get('voices')) for a in j.get('assets',[])),
-                'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and (j.get('continuity')=='all' or r.get('continuation'))),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
+                'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'ending_location':r.get('ending_location'),'ending_story_time':r.get('ending_story_time'),'extension_source_clip':r.get('extension_source_clip'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and r.get('continuation')),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
     def save(self,p,j,worker=True):
         with self.s.LOCK:
             old=self.read(p)
@@ -79,6 +153,7 @@ class AutoFilm:
         count=math.ceil(duration/30)
         if count>MAX_CLIPS:raise ValueError('Maximum 120 clips.')
         durations=[duration//count+(i<duration%count) for i in range(count)]
+        brief_routes(brief,count)
         cap=b.get('budget')
         if type(cap) not in (int,float) or not math.isfinite(cap) or cap<=0 or cap>100000:raise ValueError('Enter your maximum estimated media spend in USD.')
         selected=b.get('references',[])
@@ -166,14 +241,22 @@ class AutoFilm:
                 if j['phase']=='outline':j['catalog']=self.catalogue(p,j['selected'])
                 j.update(state='running',pause_requested=False,error=None)
                 self.save(p,j,False);self.start(p,j);return j
-            elif action=='extend-continuous-film':
-                if j['state'] not in ('paused','uncertain') or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Pause first and confirm the continuous-film routing.')
-                if j.get('phase')!='references' or len(j['scenes'])!=len(j['durations']) or any(r.get('takes') for r in j['scenes']) or (j.get('inflight') or {}).get('kind')=='video':raise ValueError('This routing change is available only before any video submission.')
+            elif action in ('extend-continuous-film','recheck-continuity','set-clip-route'):
+                if j['state'] not in ('paused','uncertain') or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Pause first before changing scene routing.')
+                if j.get('phase') not in ('references','render') or len(j['scenes'])!=len(j['durations']) or (j.get('inflight') or {}).get('kind')=='video':raise ValueError('Routing can only be changed on a fully planned production with no uncertain video submission.')
+                if action=='set-clip-route':
+                    n=b.get('number');mode=b.get('mode')
+                    if type(n) is not int or not 1<=n<=len(j['scenes']) or mode not in ('auto','extend','new_scene'):raise ValueError('Choose a numbered clip and a valid transition.')
+                    r=j['scenes'][n-1]
+                    if r.get('takes'):raise ValueError('This clip has already been submitted. Existing takes are preserved.')
+                    if mode=='auto':r.pop('operator_route',None)
+                    else:r['operator_route']=mode
                 for i,r in enumerate(j['scenes']):
-                    if 'original_continuation' not in r:r['original_continuation']=r.get('continuation',False)
-                    r['continuation']=i>0
-                    r['transition_reason']='Operator-approved native extension of the preceding clip; internal flashbacks are intentional.' if i else 'Opening clip — fresh generation.'
-                j['continuity']='scene';j['operator_continuity']='all_clip_boundaries';j['message']='Continuity updated: Clip 1 fresh, subsequent clips use native extension. No new media submitted.'
+                    if not r.get('takes'):
+                        if 'director_transition_reason' not in r:r['director_transition_reason']=r.get('transition_reason','')
+                        set_boundary(j,r,j['scenes'][i-1] if i else None)
+                j['continuity']='scene';j.pop('operator_continuity',None)
+                j['message']='Scene routing updated: same continuous setting extends the preceding accepted clip; changes of setting/time and explicit NEW SCENE use fresh generation. No media submitted.'
             elif action=='select-project-original':
                 if j['state']!='paused' or j['phase']!='outline' or j.get('inflight') or p.name in self.s.ACTIVE:raise ValueError('Pause planning before selecting the original.')
                 path=self.s.target(p,string(b.get('file'),255))
@@ -339,13 +422,13 @@ class AutoFilm:
             draft={'scenes':sorted(cached,key=lambda r:r['number'])}
         else:
             try:
-                draft=self.text(p,j,DRAFT_SYSTEM,{'brief':j['brief'],'title':j['title'],'story':j['story'],'style':j['visual_style'],'assets':cast,'previous_scene':{k:prev.get(k) for k in ('number','prompt','ending','location','story_time','ending_location','ending_story_time')} if prev else None,'requested_clips':requested,'remaining_beats':j['beats'][end:end+3]},maximum=8500)
+                draft=self.text(p,j,DRAFT_SYSTEM,{'brief':j['brief'],'title':j['title'],'story':j['story'],'style':j['visual_style'],'assets':cast,'previous_scene':{k:prev.get(k) for k in ('number','prompt','ending','location','story_time','ending_location','ending_story_time')} if prev else None,'requested_clips':requested,'explicit_clip_routes':brief_routes(j['brief'],len(j['durations'])),'remaining_beats':j['beats'][end:end+3]},maximum=8500)
             except (ValueError,RuntimeError) as ex:
                 if j.get('inflight') or 'call limit reached' in str(ex):raise
                 planning_error=self.s.error_text(ex);draft={'scenes':[]}
             rows=draft.get('scenes',[]);rows=rows if isinstance(rows,list) else []
             j['scene_draft']={'scenes':rows+remaining};self.save(p,j)
-        context={'brief':j['brief'],'story':j['story'],'style':j['visual_style'],'assets':cast,'prior_ending':prev['ending'] if prev else None,'prior_location':(prev.get('ending_location') or prev.get('location')) if prev else None,'prior_story_time':(prev.get('ending_story_time') or prev.get('story_time')) if prev else None,'draft':draft,'requested_clips':requested}
+        context={'brief':j['brief'],'story':j['story'],'style':j['visual_style'],'assets':cast,'prior_ending':prev['ending'] if prev else None,'prior_location':(prev.get('ending_location') or prev.get('location')) if prev else None,'prior_story_time':(prev.get('ending_story_time') or prev.get('story_time')) if prev else None,'draft':draft,'requested_clips':requested,'explicit_clip_routes':brief_routes(j['brief'],len(j['durations']))}
         if planning_error:context['validation_error']=planning_error
         # Critique, validate, then attempt ONE targeted correction before pausing.
         # Never retry a request if its submission/result is uncertain; preserve the journal.
@@ -388,17 +471,15 @@ class AutoFilm:
             if j.get('continuity_policy')=='director':
                 location=string(r.get('location'),160,1,label+'location');story_time=string(r.get('story_time'),120,1,label+'story_time')
                 prior=clean[-1] if clean else prev
-                normalize=lambda value:' '.join(str(value or '').casefold().split())
                 ending_location=string(r.get('ending_location'),160,1,label+'ending_location')
                 ending_story_time=string(r.get('ending_story_time'),120,1,label+'ending_story_time')
-                # A flashback may use other location references INSIDE the clip. Only
-                # its opening boundary and the prior closing boundary determine extension.
-                prior_end_location=(prior.get('ending_location') or prior.get('location')) if prior else None
-                prior_end_time=(prior.get('ending_story_time') or prior.get('story_time')) if prior else None
-                same=bool(prior and normalize(prior_end_location)==normalize(location) and normalize(prior_end_time)==normalize(story_time))
-                candidate.update(location=location,story_time=story_time,ending_location=ending_location,ending_story_time=ending_story_time,continuation=bool(same and r['continuation']),transition_reason=string(r.get('transition_reason') or ('Continuous opening from the preceding final frame' if same and r['continuation'] else 'Deliberate new opening shot or location/time'),300,1,label+'transition_reason'))
-                if not same:candidate['transition_reason']='Opening shot, or a genuine change of location/time at the clip boundary — fresh generation.'
-                elif candidate['continuation']:candidate['transition_reason']='Native extension from preceding final frame; internal flashbacks/cuts do not break continuity.'
+                mode=r.get('opening_mode')
+                if mode is not None and mode not in ('extend','new_scene'):raise ValueError(label+'opening_mode must be extend or new_scene.')
+                reason=string(r.get('transition_reason') or 'Opening boundary',300,1,label+'transition_reason')
+                candidate.update(location=location,story_time=story_time,ending_location=ending_location,ending_story_time=ending_story_time,director_transition_reason=reason)
+                if mode is not None:candidate['opening_mode']=mode
+                # Resolve against the preceding actual ending before accepting the script.
+                set_boundary(j,candidate,prior)
             if 'speakers' in r:candidate['speakers']=r['speakers']
             candidate['speakers']=self.speaker_ids(j,candidate)
             # Check actual model capacity, rather than a blanket seven-asset limit.
@@ -637,9 +718,14 @@ class AutoFilm:
                 self.accept_best(p,j,row);return
             take=None
         if not take:
+            prior=j['scenes'][index-1] if index else None
+            if 'director_transition_reason' not in row:row['director_transition_reason']=row.get('transition_reason','')
+            extend=set_boundary(j,row,prior)
+            if extend and (not prior or prior.get('state')!='done' or not prior.get('file')):raise ValueError('Native extension requires the accepted preceding clip. No video submitted.')
+            source=prior['file'] if extend else None
+            self.save(p,j)
             self.backfill_voices(p,j,index)
             imgs,voices,mapping,ip,vp=self.render_refs(p,j,row)
-            source=j['scenes'][index-1]['file'] if index>0 and (j['continuity']=='all' or row['continuation']) else None
             if source:self.s.check_current_sources(p,[source])
             context=min(20,self.e.info(self.s.target(p,source))['duration']) if source else None
             estimate=self.e.extension_estimate(context,row['seconds'],j['resolution'])[1] if source else self.e.MODELS[MODEL][j['resolution']]*row['seconds']
@@ -650,7 +736,9 @@ class AutoFilm:
             if new_speakers:correction+='\nFirst-speaking voice anchor for '+', '.join(new_speakers)+': Each must deliver a distinct clean continuous 2–3 second solo line, no overlapping voices, music lowered during speech, natural exact dialogue, consistent accent and timbre. The source voice will be extracted from this accepted take.'
             if voices:correction+='\nUse every named @Audio reference exclusively for its assigned speaker. Preserve vocal identity, accent, natural pacing and expressive tone; never transfer voices between cast members.'
             if row.get('operator_correction'):correction+='\nOperator-approved correction: '+row['operator_correction']
-            prompt=f"CLIP {row['number']} — {row['title']}\n{row['prompt']}\nExact dialogue: {row['dialogue']}\nVisual style: {j['visual_style']}\nLocked reference mapping:\n"+'\n'.join(mapping)+("\nUse the actual supplied preceding video for continuity, preserving screen direction, movement, timing, face, wardrobe and audio atmosphere. Generate NEW footage only, no overlap, no fade to black." if source else "\nOriginal images are identity/wardrobe anchors. Start this scene exactly as described.")+correction
+            routing=("EXTEND CLIP "+str(index)+": begin exactly where the supplied accepted preceding clip ends; internal scene cuts are timed within this clip." if source else "NEW SCENE: generate a fresh opening in the specified location/time; do not extend any previous video. Preserve locked faces, wardrobe, props and voices.")
+            action_text=re.sub(r'(?im)^(?:TRANSITION|OPENING MODE)\s*:\s*(?:NEW SCENE|EXTEND(?: CLIP \d+)?)[^\n]*\n','',row['prompt'],count=1)
+            prompt=f"CLIP {row['number']} — {row['title']}\nTRANSITION: {routing}\n{action_text}\nExact dialogue: {row['dialogue']}\nVisual style: {j['visual_style']}\nLocked reference mapping:\n"+'\n'.join(mapping)+("\nUse the actual supplied preceding video for continuity, preserving screen direction, movement, timing, face, wardrobe and audio atmosphere. Generate NEW footage only, no overlap, no fade to black." if source else "\nOriginal images are identity/wardrobe anchors. Start this scene exactly as described.")+correction
             if len(prompt)>12000:
                 # Preserve all timed action, dialogue, original references and voices; remove
                 # only redundant appearance prose already represented by the reference sheets.
@@ -790,6 +878,11 @@ class AutoFilm:
                 if phase=='outline':self.make_outline(p,j)
                 elif phase=='scripts':self.write_scenes(p,j)
                 elif phase=='references':
+                    for i,row in enumerate(j['scenes']):
+                        if not row.get('takes'):
+                            if 'director_transition_reason' not in row:row['director_transition_reason']=row.get('transition_reason','')
+                            set_boundary(j,row,j['scenes'][i-1] if i else None)
+                    self.save(p,j)
                     if any(a.get('reference_correction_failed') for a in j['assets']):raise ValueError('Correct the rejected cast reference before continuing; no media submitted.')
                     a=next((a for a in j['assets'] if not a.get('sheet') or not a.get('review')),None)
                     if a:

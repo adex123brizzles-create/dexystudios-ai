@@ -125,7 +125,7 @@ class AutoFilmTests(unittest.TestCase):
 
     def test_existing_paused_film_override_and_rejected_reference_reconciliation(self):
         j=self.create(duration=120,budget=60.0);j.update(phase='references',state='uncertain',images_done=2,spent_estimate=.045,error='API returned HTTP 400. Check credentials, balance, model access and provider dashboard.',inflight={'kind':'image','at':1})
-        j['scenes']=[{'number':n,'continuation':False,'transition_reason':'Fresh generation','state':'pending','takes':[]} for n in range(1,5)]
+        j['scenes']=[{'number':n,'continuation':False,'transition_reason':'Fresh generation','location':'Street','story_time':'Present','ending_location':'Street','ending_story_time':'Present','state':'pending','takes':[]} for n in range(1,5)]
         j['assets']=[{'name':'Dexy','sheet':'Saved1.png'},{'name':'Other actor','sheet':'Saved2.png'}];self.af.save(self.p,j,False)
         with self.assertRaises(ValueError):self.af.action(self.p,'extend-continuous-film',{'id':j['id']})
         j=self.af.action(self.p,'extend-continuous-film',{'id':j['id'],'confirm':True})
@@ -229,6 +229,58 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(j['state'],'done',j.get('error'))
         self.assertEqual([v[1] for v in self.calls if v[0]=='video'],[None,None])
         self.assertFalse(j['scenes'][1]['continuation'])
+    def test_explicit_new_scene_overrides_same_setting_and_uses_locked_face(self):
+        self.create(brief=self.payload['brief']+'\nCLIP 2: NEW SCENE')
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual([v[1] for v in videos],[None,None])
+        self.assertIn('TRANSITION: NEW SCENE',videos[1][3])
+        self.assertIn(self.original.name,videos[1][2])
+        self.assertFalse(j['scenes'][1]['continuation'])
+
+    def test_explicit_extend_overrules_wrong_generic_fresh_label(self):
+        self.create(brief=self.payload['brief']+'\nCLIP 2: EXTEND CLIP 1')
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(videos[1][1],j['scenes'][0]['file'])
+        self.assertIn('TRANSITION: EXTEND CLIP 1',videos[1][3])
+
+    def test_conflicting_explicit_extend_stops_before_media(self):
+        self.locations=['Street','Office']
+        self.create(brief=self.payload['brief']+'\nCLIP 2: EXTEND CLIP 1')
+        j=self.execute()
+        self.assertEqual(j['state'],'paused')
+        self.assertIn('explicit EXTEND conflicts',j['error'])
+        self.assertEqual(self.calls,[])
+        self.assertEqual(j['spent_estimate'],0)
+
+    def test_matching_setting_defaults_to_extend_but_deliberate_cut_is_new(self):
+        j=self.create()
+        prior={'number':1,'location':'Street','story_time':'Present','ending_location':'Street','ending_story_time':'Present'}
+        row={'number':2,'location':'Street','story_time':'Present','continuation':False,'transition_reason':'Fresh generation'}
+        self.assertTrue(af.boundary_route(j,row,prior)[0])
+        row.update(opening_mode='new_scene',director_transition_reason='Fresh generation')
+        self.assertTrue(af.boundary_route(j,row,prior)[0])
+        row.update(director_transition_reason='Intentional discontinuity to a different simultaneous action separated by a hard narrative cut.')
+        self.assertFalse(af.boundary_route(j,row,prior)[0])
+        j['continuity']='all';row.update(location='Office',opening_mode='extend',continuation=True)
+        self.assertFalse(af.boundary_route(j,row,prior)[0])
+
+    def test_paused_routing_changes_preserve_submitted_clips_and_budget(self):
+        j=self.create();j.update(phase='render',state='paused',spent_estimate=2.0)
+        j['scenes']=[{'number':1,'location':'Street','story_time':'Present','state':'done','continuation':False,'takes':[{'task_id':'old'}],'file':'Clip 1.mp4'},{'number':2,'location':'Street','story_time':'Present','state':'pending','continuation':False,'takes':[]}]
+        self.af.save(self.p,j,False)
+        j=self.af.action(self.p,'recheck-continuity',{'id':j['id'],'confirm':True})
+        self.assertTrue(j['scenes'][1]['continuation'])
+        j=self.af.action(self.p,'set-clip-route',{'id':j['id'],'confirm':True,'number':2,'mode':'new_scene'})
+        self.assertFalse(j['scenes'][1]['continuation'])
+        self.assertEqual(j['scenes'][0]['takes'],[{'task_id':'old'}])
+        self.assertEqual(j['spent_estimate'],2.0);self.assertEqual(self.calls,[])
+        with self.assertRaisesRegex(ValueError,'already been submitted'):
+            self.af.action(self.p,'set-clip-route',{'id':j['id'],'confirm':True,'number':1,'mode':'new_scene'})
+
     def test_automatic_retake_uses_original_and_previous(self):
         self.clip_reviews=[{'pass':True,'score':90,'reason':'Good'},{'pass':False,'score':20,'reason':'Face changed'},{'pass':True,'score':92,'reason':'Fixed'}]
         self.create();j=self.execute()
