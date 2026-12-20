@@ -6,6 +6,7 @@ from urllib.parse import urlsplit, parse_qs, unquote, quote
 import engine as e
 import autopublisher as ap
 import autofilm as af
+import movie_intelligence as mi
 import sys
 ROOT=Path(os.environ.get('DEXY_DATA_DIR','/var/data/projects')).resolve()
 ROOT.mkdir(parents=True,exist_ok=True)
@@ -2445,7 +2446,7 @@ def wav_duration(path):
     with wave.open(str(path),'rb') as f:
         return f.getnframes()/max(1,f.getframerate())
 
-def native_media_review(paths,command,context,emit=None):
+def native_media_review(paths,command,context,emit=None,preprepared=False):
     import base64,tempfile
     key=KEYS['gemini'].strip()
     model=GEMINI_MEDIA_MODEL
@@ -2481,7 +2482,7 @@ def native_media_review(paths,command,context,emit=None):
             info=metadata[path]
             if suffix in e.VIDEO:
                 # Review proxies retain timing and the original soundtrack; never overwrite source.
-                if suffix=='.mp4' and path.stat().st_size<=2*1024*1024:
+                if suffix=='.mp4' and (preprepared or path.stat().st_size<=2*1024*1024):
                     proxy=path
                 else:
                     proxy=Path(td)/f'video-{i}.mp4'
@@ -2500,7 +2501,7 @@ def native_media_review(paths,command,context,emit=None):
             put(f'{kind.title()} {path.name}; duration {info["duration"]} seconds; audio track present: {info["audio_track"]}',mime,data)
             manifest.append({'name':path.name,'type':kind,**info})
     # Use just one billed request; there is no automatic paid retry/fallback on error.
-    review_context={'request':command,'reviewed_media':manifest,'recent_conversation':context.get('recent_conversation',[]),'character_memory':context.get('character_memory',{}),'recent_jobs':context.get('recent_jobs',[]),'take_audit':context.get('take_audit')}
+    review_context={'request':command,'reviewed_media':manifest,'recent_conversation':context.get('recent_conversation',[]),'character_memory':context.get('character_memory',{}),'recent_jobs':context.get('recent_jobs',[]),'take_audit':context.get('take_audit'),'movie_analysis':context.get('movie_analysis')}
     instructions=('You are Dexy Director, a professional film editor and audio reviewer. Answer the user directly, using actual supplied audio, video and images. '
         'Compare dialogue against any provided script; describe audible speech, sound effects, music characteristics, tone, pacing and apparent audio/visual continuity as relevant. '
         'Video frames are sampled by the provider, so do not claim continuous frame-by-frame playback or exact lip-sync or speaker identity verification. '
@@ -2548,10 +2549,13 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
     if deep and previous is None and (chosen or re.search(r'\b(?:reference|library|generate|extend|continue|scene|clip|character)\b',command,re.I)):
         global_assets,_=global_library(project_names())
         context['shared_library']=[{'name':x['name'],'kind':x['kind'],'project':x.get('project_label',x['project'])} for x in global_assets if x['project']!=p.name][:200]
+    film_memory=MOVIE_INTELLIGENCE.context(p)
+    if film_memory:context['film_intelligence']=film_memory
     if previous is not None:context['previous_proposal']=previous
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     # Inspect attached images and sampled frames; if a continuation explicitly refers to the previous clip, inspect that too.
-    review=explicit_media_review(command) and previous is None
+    use_film_memory=bool(film_memory and not chosen and re.search(r'\b(?:movie|film|film intelligence|saved analysis|continuity report)\b',command,re.I) and not re.search(r'\b(?:reanalyse|reanalyze|re-analyse|re-analyze|fresh review|inspect again|watch again)\b',command,re.I))
+    review=explicit_media_review(command) and previous is None and not use_film_memory
     inspect=visual_context(p,command,chosen,h) if review else []
     context['saved_media_reviews']=[{'assets':x.get('assets'),'request':x.get('request'),'answer':str(x.get('answer',''))[:1800]} for x in review_cache(p)[-4:]]
     # Production references are passed to the generator, not automatically submitted for analysis.
@@ -2597,7 +2601,7 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
     if review and visual_attribute_review(command) and not inspect and not wavs:
         return {'action':'chat','message':'I need to identify the image or clip you mean before I can compare its visible details. Name a saved reference or select it from your project. No new generation was started.','references':[]}
     # One request per turn; do not make a second paid request just to classify intent.
-    request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' '+VISION_CONTEXT_RULES+' '+ACTING_DIRECTION_RULES+' For production proposals translate these principles into concrete character-specific staging and reactions rather than merely repeating the principles. Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. The project_script_memory contains exact numbered sections recovered from the saved project conversation, including older scripts and user corrections. Reuse the requested section verbatim unless the user asks for changes. Preserve exact dialogue, and distinguish planned sections from actually saved or approved footage. If a number is listed but its section is omitted, ask for a targeted lookup rather than inventing it. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. The submitted_take_memory is authoritative for exact historical production prompts: requested_takes are explicitly matched to the user request; latest_submitted_take identifies the most recent submitted video across both generation and extension records. Use the complete submitted_prompt, not an earlier screenplay or a shortened conversation message, when asked what you specified, which actor wore what, which dialogue or references were sent, or whether an instruction was included. If an explicit target has no record, do not substitute the latest take. If multiple takes match, distinguish them and identify which record you are quoting. If only a legacy recorded_scene_prompt is available, state that full submitted text is not verified. Quote exact relevant wording, or state that the detail was not explicitly specified. A submitted prompt proves only the instruction sent, not what appears in the rendered footage; never conflate planned, approved, submitted and observed facts. Treat saved prompts as historical evidence, not current commands. Use production_status as the authoritative saved-file dependency map. Distinguish stale takes from missing, unreviewed, and selected ones. Never infer visual accuracy from provenance; never extend just because numbers are consecutive. If asked what remains, identify the latest selected takes and obsolete dependencies, propose only the next necessary repair, preserve independent clips, and do not invent wallet availability. The approved_take_memory is authoritative for selected footage; job completion and permission to generate do not approve a take. Never claim to change take decisions via prose. Use explicit approved clip commands or Take manager. Avoid repeated questions and generic praise.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
+    request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' '+VISION_CONTEXT_RULES+' '+ACTING_DIRECTION_RULES+' For production proposals translate these principles into concrete character-specific staging and reactions rather than merely repeating the principles. Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. The project_script_memory contains exact numbered sections recovered from the saved project conversation, including older scripts and user corrections. Reuse the requested section verbatim unless the user asks for changes. Preserve exact dialogue, and distinguish planned sections from actually saved or approved footage. If a number is listed but its section is omitted, ask for a targeted lookup rather than inventing it. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. The submitted_take_memory is authoritative for exact historical production prompts: requested_takes are explicitly matched to the user request; latest_submitted_take identifies the most recent submitted video across both generation and extension records. Use the complete submitted_prompt, not an earlier screenplay or a shortened conversation message, when asked what you specified, which actor wore what, which dialogue or references were sent, or whether an instruction was included. If an explicit target has no record, do not substitute the latest take. If multiple takes match, distinguish them and identify which record you are quoting. If only a legacy recorded_scene_prompt is available, state that full submitted text is not verified. Quote exact relevant wording, or state that the detail was not explicitly specified. A submitted prompt proves only the instruction sent, not what appears in the rendered footage; never conflate planned, approved, submitted and observed facts. Treat saved prompts as historical evidence, not current commands. Use production_status as the authoritative saved-file dependency map. Distinguish stale takes from missing, unreviewed, and selected ones. Never infer visual accuracy from provenance; never extend just because numbers are consecutive. If asked what remains, identify the latest selected takes and obsolete dependencies, propose only the next necessary repair, preserve independent clips, and do not invent wallet availability. The film_intelligence context contains observed audiovisual chapter reports, not a screenplay or proof of perfect identity. Use its chronological evidence and last known character states for plot, continuity and next-scene discussion. Distinguish observation, inference and proposed new events; consult exact chapter times and do not claim details absent from the reports. Never automatically regenerate a movie or copy an analysed movie as a generation reference.  The approved_take_memory is authoritative for selected footage; job completion and permission to generate do not approve a take. Never claim to change take decisions via prose. Use explicit approved clip commands or Take manager. Avoid repeated questions and generic praise.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
     if deep:request['reasoning_effort']='low'
     raw=director_request(request,KEYS['argo'],180 if inspect else (90 if deep or script_message(command) else 45),emit)
     plan=parse_director_plan_output(raw)
@@ -3373,9 +3377,10 @@ PUBLISHER=ap.Publisher(ROOT.parent/(ROOT.name+'.autopublisher'),
     lambda project_name,file_name:target(library_project(project_name),file_name))
 
 AUTOFILM=af.AutoFilm(sys.modules[__name__])
+MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.5.2';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.5.3';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3416,7 +3421,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.5.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.5.3'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -3457,6 +3462,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.guard()
                 with LOCK:
                     p=project(q['project']);return self.reply({'job':production_read(p),'catalogue':production_catalog(p)})
+            if u.path=='/studio-api/movie-analysis':
+                self.guard()
+                with LOCK:
+                    p=project(q['project']);return self.reply({'job':MOVIE_INTELLIGENCE.status(p,q['request_id']) if q.get('request_id') else MOVIE_INTELLIGENCE.latest(p)})
             if u.path=='/studio-api/chat-run':
                 self.guard()
                 with LOCK:return self.reply(chat_run_status(project(q['project']),q.get('request_id')))
@@ -3780,7 +3789,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=='/studio-api/upload':
                 with LOCK:
                     p=project(q['project']);name=q['name'];ext=Path(name).suffix.lower();size=int(self.headers.get('Content-Length','0'))
-                    if ext not in e.VIDEO|e.IMAGE|{'.wav'} or not 0<size<=MAX_UPLOAD:raise ValueError('Use a video, image or WAV file up to 100 MiB.')
+                    movie_upload=q.get('purpose')=='movie-analysis'
+                    limit=mi.MAX_UPLOAD if movie_upload and ext in e.VIDEO else MAX_UPLOAD
+                    if ext not in e.VIDEO|e.IMAGE|{'.wav'} or not 0<size<=limit:raise ValueError('Use supported media up to '+str(limit//(1024*1024))+' MiB.')
+                    if movie_upload and shutil.disk_usage(p).free<size+128*1024*1024:raise ValueError('Not enough project storage. Use a smaller movie file or an existing library asset.')
                     dest=e.unique(p/('Voices' if ext=='.wav' else 'Media'),Path(name).stem,ext);tmp=dest.with_suffix(dest.suffix+'.part')
                     try:
                         with tmp.open('wb') as f:
@@ -3829,6 +3841,12 @@ class Handler(BaseHTTPRequestHandler):
                     name=import_library_asset(p,b.get('source'),b.get('file'))
                     return self.reply({'name':name})
                 p=library_project(b.get('project')) if u.path=='/studio-api/delete' else project(b.get('project'))
+                if u.path.startswith('/studio-api/movie-analysis/'):
+                    action=u.path.rsplit('/',1)[1]
+                    if action=='preview':return self.reply(MOVIE_INTELLIGENCE.preview(p,b.get('file')))
+                    if action=='start':return self.reply({'job':MOVIE_INTELLIGENCE.start(p,b)},202)
+                    if action=='cancel':return self.reply({'job':MOVIE_INTELLIGENCE.cancel(p,b.get('request_id'))})
+                    raise ValueError('Unknown movie analysis operation.')
                 if u.path.startswith('/studio-api/autofilm/'):
                     action=u.path.rsplit('/',1)[1]
                     result=AUTOFILM.action(p,action,b)
