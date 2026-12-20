@@ -1076,6 +1076,13 @@ function autoFilmStatusView(p,j){
    box.append(field('Correction for failed quality gate',correction));
    actions.append(btn('Approve one extra retry within existing cap',safe(async()=>{if(confirm('Allow one more attempt, only if the existing authorised budget covers it?'))await call('retry-quality',{confirm:true,correction:correction.value||'Focus on exact original identity and corrected acting.'})}),'chip'));
  }else if(j.state==='paused')actions.append(btn('Resume safely',safe(()=>call('resume')),'solid'));
+ if(['paused','uncertain'].includes(j.state)&&j.phase==='references'&&j.scenes.length===j.durations.length&&!j.scenes.some(r=>r.takes.length)&&j.scenes.slice(1).some(r=>!r.continuation)){
+   actions.append(btn('Use native extension across clips',safe(async()=>{if(confirm('Set Clip 1 to fresh generation and every following clip to native video extension? Choose this only for a continuous story, including flashbacks within clips. Existing references and budget remain unchanged; no media is submitted by this action.'))await call('extend-continuous-film',{confirm:true})}),'chip'));
+ }
+ if(j.state==='uncertain'&&j.phase==='references'&&j.inflight?.kind==='image'&&/^API returned HTTP (?:400|401|403|422)\b/.test(j.error||'')){
+   box.append(el('p','notice','The reference image request was rejected. Check your provider dashboard before retrying. Completed reference sheets and the reserved budget estimate are retained.'));
+   actions.append(btn('Resolve rejected reference',safe(async()=>{if(confirm('Confirm you checked the provider dashboard and found no accepted or successful image for this rejected request. This unlocks Resume safely without submitting or refunding anything.'))await call('reconcile-rejected-reference',{confirm:true})}),'solid'));
+ }
  if(['paused','uncertain'].includes(j.state))actions.append(btn('End production',safe(async()=>{if(confirm('End this production? Existing reference sheets and clips are retained.'))await call('cancel',{confirm:true})}),'chip'));
  if(['done','cancelled'].includes(j.state))actions.append(btn('New autonomous production',safe(()=>openAutoFilm('',false,true)),'solid'));
  box.append(actions);return box;

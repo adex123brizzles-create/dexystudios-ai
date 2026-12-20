@@ -202,10 +202,21 @@ def join(paths,ratio,out):
         manifest=td/'list.txt'; manifest.write_text('\n'.join("file '"+p.name+"'" for p in parts),encoding='utf-8')
         ff(['-f','concat','-safe','1','-i',manifest,'-c','copy','-movflags','+faststart',out]); return out
 
-def check(r):
+def check(r,endpoint=None):
     if not r.ok:
-        # Avoid echoing provider responses that may contain credentials or signed URLs.
-        raise RuntimeError(f'API returned HTTP {r.status_code}. Check credentials, balance, model access and provider dashboard.')
+        # Raw provider error messages can include user prompts, credentials or URLs.
+        # Expose only narrowly validated machine-readable code/field values, and the known route.
+        parts=[]
+        if endpoint in ('/images/edits','/images/generations','/videos/generations','/media/uploads'):parts.append(endpoint)
+        try:
+            data=r.json();err=data.get('error',data) if isinstance(data,dict) else {}
+            if isinstance(err,dict):
+                for key in ('code','type','param'):
+                    val=err.get(key)
+                    if isinstance(val,str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,59}',val) and not re.search(r'(?i)sk-|token|secret|bearer|key_',val):parts.append(key+'='+val)
+        except (ValueError,TypeError,AttributeError):pass
+        detail=(' ('+' · '.join(parts)+')') if parts else ''
+        raise RuntimeError(f'API returned HTTP {r.status_code}{detail}. Check the provider dashboard for the rejected request, credentials, balance and model access.')
     return r
 
 def api(base,path,key,body=None,timeout=120):
@@ -213,7 +224,7 @@ def api(base,path,key,body=None,timeout=120):
     h={'Authorization':'Bearer '+key.strip()}
     r=requests.request('POST' if body is not None else 'GET',base+path,headers=h,json=body,timeout=timeout,allow_redirects=False)
     if 300<=r.status_code<400: raise RuntimeError('Unexpected API redirect.')
-    return check(r).json()
+    return check(r,path).json()
 
 def voice_duration(path):
     with wave.open(str(path),'rb') as w:

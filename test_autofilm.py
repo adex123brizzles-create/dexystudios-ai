@@ -32,7 +32,7 @@ class AutoFilmTests(unittest.TestCase):
             return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door'],assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next(x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),requires_original=True)],description='A mystery',tags=['film']))
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
         if 'exactly one for every requested' in system:
-            return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',location=self.locations[x['number']-1],story_time=self.story_times[x['number']-1],transition_reason='Direct continuation',continuation=x['number']>1) for x in data['requested_clips']]})
+            return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',location=self.locations[x['number']-1],story_time=self.story_times[x['number']-1],ending_location=self.locations[x['number']-1],ending_story_time=self.story_times[x['number']-1],transition_reason='Direct continuation',continuation=x['number']>1) for x in data['requested_clips']]})
         if 'Examine only supplied stills' in system:return json.dumps(self.image_reviews.pop(0) if self.image_reviews else dict(pass_=True,score=95,reason='Consistent reference').__or__({'pass':True}))
         if 'strict visual continuity supervisor' in system:return json.dumps(self.clip_reviews.pop(0) if self.clip_reviews else {'pass':True,'score':92,'reason':'Visible identity consistent'})
         raise AssertionError(system)
@@ -83,6 +83,7 @@ class AutoFilmTests(unittest.TestCase):
         def request(req,key,timeout):
             payload=json.loads(req['messages'][1]['content'][0]['text']);requests.append(payload)
             result=json.loads(json.dumps(payload['draft']))
+            for row in result['scenes']:row.update(ending_location=row['location'],ending_story_time=row['story_time'])
             if len(requests)==1:result['scenes'][0].pop('location')
             if len(requests)==2:self.assertIn('Clip 1 location',payload['validation_error'])
             return json.dumps(result)
@@ -108,9 +109,32 @@ class AutoFilmTests(unittest.TestCase):
 
     def test_multicultural_scene_can_keep_eight_named_references(self):
         j=self.create();j.update(visual_style='Photorealistic',assets=[{'id':'A'+str(n),'name':'Actor'+str(n),'kind':'character','source':None,'appearance':'Distinctive wardrobe'} for n in range(1,9)])
-        row=dict(number=1,title='Crowd',cast_assets=[a['id'] for a in j['assets']],speakers=[],dialogue='',prompt='Eight distinct actors form a quiet crowd around the central character, with all identities clearly preserved.',ending='Crowd stands still',location='City street',story_time='Afternoon',transition_reason='Opening shot',continuation=False)
+        row=dict(number=1,title='Crowd',cast_assets=[a['id'] for a in j['assets']],speakers=[],dialogue='',prompt='Eight distinct actors form a quiet crowd around the central character, with all identities clearly preserved.',ending='Crowd stands still',location='City street',story_time='Afternoon',ending_location='City street',ending_story_time='Afternoon',transition_reason='Opening shot',continuation=False)
         result=self.af.validate_scenes(j,{'scenes':[row]},0,1,None)
         self.assertEqual(len(result[0]['cast_assets']),8)
+
+    def test_flashbacks_inside_clip_do_not_break_native_extension(self):
+        j=self.create();j.update(visual_style='Cinematic realism',assets=[{'id':'A1','name':'Dexy','kind':'character','source':None,'appearance':'Exact original face'},{'id':'A2','name':'Street','kind':'location','source':None,'appearance':'Modern street'},{'id':'A3','name':'Office','kind':'location','source':None,'appearance':'Earlier office'}])
+        row=dict(number=1,title='Accusation',cast_assets=['A1','A2'],speakers=[],dialogue='',prompt='Dexy calmly holds the stone out to the crowd in the street, then waits for their response.',ending='Dexy extends his hand.',location='Street',story_time='Present',ending_location='Street',ending_story_time='Present',transition_reason='Opening',continuation=False)
+        second=dict(row,number=2,title='Memory',cast_assets=['A1','A2','A3'],prompt='Continue on Dexy in the street, cut to an earlier office flashback, then return to the exact present-day street and extended hand.',continuation=True,transition_reason='Same opening, includes flashback')
+        result=self.af.validate_scenes(j,{'scenes':[row,second]},0,2,None)
+        self.assertTrue(result[1]['continuation']);self.assertIn('Native extension',result[1]['transition_reason'])
+        row.update(ending_location='Office',ending_story_time='Past')
+        result=self.af.validate_scenes(j,{'scenes':[row,second]},0,2,None)
+        self.assertFalse(result[1]['continuation'])
+
+    def test_existing_paused_film_override_and_rejected_reference_reconciliation(self):
+        j=self.create(duration=120,budget=60.0);j.update(phase='references',state='uncertain',images_done=2,spent_estimate=.045,error='API returned HTTP 400. Check credentials, balance, model access and provider dashboard.',inflight={'kind':'image','at':1})
+        j['scenes']=[{'number':n,'continuation':False,'transition_reason':'Fresh generation','state':'pending','takes':[]} for n in range(1,5)]
+        j['assets']=[{'name':'Dexy','sheet':'Saved1.png'},{'name':'Other actor','sheet':'Saved2.png'}];self.af.save(self.p,j,False)
+        with self.assertRaises(ValueError):self.af.action(self.p,'extend-continuous-film',{'id':j['id']})
+        j=self.af.action(self.p,'extend-continuous-film',{'id':j['id'],'confirm':True})
+        self.assertEqual([r['continuation'] for r in j['scenes']],[False,True,True,True]);self.assertEqual(j['state'],'uncertain');self.assertEqual(j['images_done'],2);self.assertEqual(j['spent_estimate'],.045)
+        self.assertEqual(j['inflight']['kind'],'image')
+        with self.assertRaises(ValueError):self.af.action(self.p,'reconcile-rejected-reference',{'id':j['id']})
+        j=self.af.action(self.p,'reconcile-rejected-reference',{'id':j['id'],'confirm':True});self.assertEqual(j['state'],'paused');self.assertIsNone(j['inflight']);self.assertEqual(j['spent_estimate'],.045);self.assertEqual(j['images_done'],2);self.assertEqual(self.calls,[])
+        j.update(state='uncertain',inflight={'kind':'image'},error='Unconfirmed provider call');self.af.save(self.p,j,False)
+        with self.assertRaises(ValueError):self.af.action(self.p,'reconcile-rejected-reference',{'id':j['id'],'confirm':True})
 
     def test_end_to_end_cast_and_actual_extension(self):
         self.create();j=self.execute()
