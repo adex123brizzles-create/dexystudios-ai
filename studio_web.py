@@ -862,9 +862,10 @@ def production_status(p, jobs=None, history=None, include_wallet=False):
     groups={}; by_file={}; planned={}; auto={}
     for journal,kind in ((production_read(p),'sequence'),(AUTOFILM.read(p),'autofilm')):
         if not journal:continue
-        if kind=='autofilm':expected.update(range(1,len(journal.get('durations',[]))+1))
+        if kind=='autofilm':expected.update(range(journal.get('clip_start',1),journal.get('clip_start',1)+len(journal.get('durations',[]))))
         for scene in journal.get('scenes',[]):
             n=scene.get('number')
+            if kind=='autofilm' and type(n) is int:n+=journal.get('clip_start',1)-1
             if type(n) is not int or not 1<=n<=9999:continue
             expected.add(n);planned[n]=scene.get('state')
             tid=scene.get('selected_task') if kind=='autofilm' else scene.get('task_id')
@@ -3380,7 +3381,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.8';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.9';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3421,7 +3422,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.8'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.9'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':

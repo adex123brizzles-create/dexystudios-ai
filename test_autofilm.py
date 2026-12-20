@@ -87,6 +87,39 @@ class AutoFilmTests(unittest.TestCase):
             stack.enter_context(patch.object(s.PUBLISHER,'register_finished',return_value=j['id']))
             s.ACTIVE[self.p.name]=j['id'];self.af.worker(self.p,j['id'])
         return self.af.read(self.p)
+    def test_director_handoff_preserves_numbering_and_uses_selected_ending(self):
+        prior=self.p/'Media'/'Clip 23.mp4';prior.write_bytes(b'original')
+        script='DEXY: Use the supplied Dexy photo.\nCLIP 24 [EXTEND] — 30 seconds\nDexy continues directly from the preceding clip.\nCLIP 25 [NEW] — 30 seconds\nDexy enters a different room.'
+        self.create(brief=script,input_mode='full_script',continue_project=True,continuation_source=prior.name)
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(j['clip_start'],24)
+        videos=[v for v in self.calls if v[0]=='video'];self.assertEqual(len(videos),2)
+        self.assertEqual(videos[0][1],prior.name);self.assertIsNone(videos[1][1])
+        self.assertIn('EXTEND CLIP 23',videos[0][3])
+        self.assertEqual([r['takes'][0]['record']['clip_number'] for r in j['scenes']],[24,25])
+        self.assertEqual(prior.read_bytes(),b'original')
+        self.assertNotIn('publisher_id',j)
+    def test_no_paid_retake_until_draft_done(self):
+        j=self.create()
+        j['state']='paused';self.af.save(self.p,j,False)
+        for action in ('retry-quality','retry-draft-clip'):
+            with self.assertRaisesRegex(ValueError,'first pass|draft to finish'):
+                self.af.action(self.p,action,{'id':j['id'],'number':1,'confirm':True})
+        self.assertEqual(self.calls,[])
+    def test_select_previous_saved_take_without_generation(self):
+        self.clip_reviews=[{'pass':False,'score':70,'reason':'Slight continuity problem'}]
+        self.create();j=self.execute()
+        old=j['scenes'][0]['selected_task']
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'retry-draft-clip',{'id':j['id'],'number':1,'confirm':True})
+        j=self.execute();self.assertEqual(j['state'],'done',j.get('error'))
+        new_movie=j['movie'];count=len([v for v in self.calls if v[0]=='video'])
+        self.assertEqual(count,3)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'select-draft-take',{'id':j['id'],'number':1,'task_id':old,'confirm':True})
+        j=self.execute();self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(len([v for v in self.calls if v[0]=='video']),count)
+        self.assertEqual(j['scenes'][0]['selected_task'],old)
+        self.assertTrue(s.target(self.p,new_movie).exists())
     def test_full_script_exact_sections_timing_and_routing(self):
         shared='Dexy wears the original charcoal coat. No earrings. Exactly fifty people in the crowd.'
         first='CLIP 1 [NEW] — 30 seconds\nDexy stands in the hallway holding a stone; hold the exact composition. Keep his left hand still.'
@@ -574,20 +607,32 @@ class AutoFilmTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'already been submitted'):
             self.af.action(self.p,'set-clip-route',{'id':j['id'],'confirm':True,'number':1,'mode':'new_scene'})
 
-    def test_automatic_retake_uses_original_and_previous(self):
-        self.clip_reviews=[{'pass':True,'score':90,'reason':'Good'},{'pass':False,'score':20,'reason':'Face changed'},{'pass':True,'score':92,'reason':'Fixed'}]
+    def test_single_pass_flags_bad_review_even_legacy_settings(self):
+        self.clip_reviews=[{'pass':True,'score':90,'reason':'Good'},{'pass':False,'score':20,'reason':'Face changed'}]
+        j=self.create(retakes=2);self.assertEqual(j['retakes'],0)
+        j['retakes']=2
+        self.af.save(self.p,j,False)
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        videos=[x for x in self.calls if x[0]=='video'];self.assertEqual(len(videos),2)
+        self.assertEqual(videos[1][1],j['scenes'][0]['file'])
+        self.assertEqual([len(r['takes']) for r in j['scenes']],[1,1])
+        self.assertEqual(j['scenes'][1]['state'],'provisional')
+        self.assertIn('Face changed',af.review_items(j)[0]['reason'])
+    def test_minor_flagged_take_can_continue_without_new_generation_or_retake(self):
+        self.clip_reviews=[{'pass':False,'score':89,'reason':'Minor prop placement mismatch'}]
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'))
-        videos=[x for x in self.calls if x[0]=='video'];self.assertEqual(len(videos),3)
-        self.assertEqual(videos[1][1],videos[2][1])
-        self.assertIn('Face changed',videos[2][3])
-        self.assertEqual(len(j['scenes'][1]['takes']),2)
+        self.assertEqual(j['scenes'][0]['state'],'provisional')
+        videos=[v for v in self.calls if v[0]=='video'];self.assertEqual(len(videos),2)
+        self.assertEqual(videos[1][1],j['scenes'][0]['file'])
+        self.assertTrue(j['review_required'])
     def test_persistent_identity_failure_finishes_flagged_review_cut_safely(self):
-        self.clip_reviews=[{'pass':False,'score':30,'reason':'Wrong face'},{'pass':False,'score':35,'reason':'Wrong face again'}]
+        self.clip_reviews=[{'pass':False,'score':30,'reason':'Wrong face'}]
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(j['scenes'][0]['state'],'provisional')
         videos=[x for x in self.calls if x[0]=='video']
-        self.assertEqual(len(videos),3);self.assertIsNone(videos[-1][1])
+        self.assertEqual(len(videos),2);self.assertIsNone(videos[-1][1])
         self.assertEqual(j['scenes'][1]['state'],'done')
         self.assertTrue(j['review_required']);self.assertFalse(j['partial_cut']);self.assertNotIn('publisher_id',j)
         self.assertEqual([x['number'] for x in af.review_items(j)],[1,2])
@@ -608,13 +653,13 @@ class AutoFilmTests(unittest.TestCase):
 
     def test_confirmed_failed_clip_keeps_rendering_and_labels_partial_cut(self):
         self.create()
-        j=self.execute(status=lambda key,tid:{'status':'failed' if tid in ('task-2','task-3') else 'done'},info=lambda path:{'duration':30,'fps':25,'audio':True})
+        j=self.execute(status=lambda key,tid:{'status':'failed' if tid=='task-2' else 'done'},info=lambda path:{'duration':30,'fps':25,'audio':True})
         self.assertEqual(j['state'],'done',j.get('error'))
         self.assertEqual(j['scenes'][0]['state'],'missing');self.assertEqual(j['scenes'][1]['state'],'done')
         self.assertTrue(j['partial_cut']);self.assertTrue(j['review_required']);self.assertNotIn('publisher_id',j)
         self.assertIn('missing',af.review_items(j)[0]['reason'].lower())
         self.assertEqual(j['actual_duration'],30)
-        videos=[v for v in self.calls if v[0]=='video'];self.assertEqual(len(videos),3);self.assertIsNone(videos[-1][1])
+        videos=[v for v in self.calls if v[0]=='video'];self.assertEqual(len(videos),2);self.assertIsNone(videos[-1][1])
 
     def test_existing_rejected_location_falls_back_to_written_reference(self):
         j=self.create()
@@ -718,21 +763,22 @@ class AutoFilmTests(unittest.TestCase):
         for v in [x for x in self.calls if x[0]=='video']:self.assertEqual(v[4],[old.name])
     def test_uncertain_speaker_flags_clip_but_locks_later_accepted_voice(self):
         self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
-        self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}] for _ in range(2)]
+        self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}] for _ in range(1)]
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(j['scenes'][0]['state'],'provisional');self.assertEqual(j['scenes'][1]['state'],'done')
         self.assertEqual(j['assets'][0]['voice_lock']['source_clip'],2)
         self.assertEqual(len(list((self.p/'Voices').glob('*.wav'))),1)
-        self.assertEqual(len(self.voice_calls),3);self.assertEqual(len([v for v in self.calls if v[0]=='video']),3)
+        self.assertEqual(len(self.voice_calls),2);self.assertEqual(len([v for v in self.calls if v[0]=='video']),2)
         self.assertTrue(j['review_required'])
-    def test_bad_first_voice_retake_uses_accepted_take_only(self):
+    def test_bad_first_voice_does_not_trigger_paid_retake(self):
         self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
         self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}]]
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(len(self.voice_calls),2)
-        self.assertEqual(j['assets'][0]['voice_lock']['source_task'],j['scenes'][0]['takes'][1]['task_id'])
-        self.assertEqual(j['assets'][0]['voice_lock']['source_file'],j['scenes'][0]['file'])
-        self.assertIn('No confidently isolated', [v for v in self.calls if v[0]=='video'][1][3])
+        self.assertEqual(j['assets'][0]['voice_lock']['source_task'],j['scenes'][1]['takes'][0]['task_id'])
+        self.assertEqual(j['assets'][0]['voice_lock']['source_file'],j['scenes'][1]['file'])
+        self.assertEqual(j['scenes'][0]['state'],'provisional')
+        self.assertEqual(len([v for v in self.calls if v[0]=='video']),2)
     def test_legacy_job_backfills_first_accepted_speech(self):
         self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
         self.create();j=self.execute();self.assertEqual(j['state'],'done',j.get('error'))

@@ -51,11 +51,12 @@ CRITIC_SYSTEM += " " + ROUTING_RULES
 SCRIPT_HEADING=re.compile(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)*clip[ \t]*#?[ \t]*(\d{1,3})(?=[ \t*:.–—-]|\[|\(|$)')
 SCRIPT_DURATION=re.compile(r'(?i)\b(\d{1,3})[ \t]*(?:seconds?|secs?|s)\b')
 SCRIPT_RANGE=re.compile(r'(?i)\b(\d{1,3})[ \t]*s?[ \t]*[–—-][ \t]*(\d{1,3})[ \t]*(?:seconds?|secs?|s)\b')
-def full_script_parts(raw,default):
+def full_script_parts(raw,default,continuing=False,source=None):
     if type(default) is not int or not 4<=default<=30:raise ValueError('Choose a 4–30 second default for clips without an explicit duration.')
     heads=list(SCRIPT_HEADING.finditer(raw))
     if not heads or len(heads)>MAX_CLIPS:raise ValueError('Full Script requires 1–120 numbered CLIP headings, starting at Clip 1. No screenplay will be invented.')
-    if [int(m[1]) for m in heads]!=list(range(1,len(heads)+1)):raise ValueError('Use one heading for each consecutive clip starting at Clip 1; place transition instructions in its heading or body.')
+    first=int(heads[0][1]) if continuing else 1
+    if first<1 or [int(m[1]) for m in heads]!=list(range(first,first+len(heads))):raise ValueError('Use consecutive CLIP headings; new movies start at Clip 1, continuations start at the next original clip number.')
     preamble=raw[:heads[0].start()].strip()
     if len(preamble)>6500:raise ValueError('Shared script instructions exceed 6,500 characters. Shorten them without changing your story.')
     rows=[];assembly=''
@@ -83,7 +84,7 @@ def full_script_parts(raw,default):
                 mode=declared if method_mode=='extend' else 'NEW SCENE'
         route='new_scene' if mode and mode.upper().startswith('NEW') else 'extend' if mode else None
         explicit_source=re.search(r'(?i)\b(?:extend|extension\s+(?:of|from))\s+clip\s*#?\s*(\d+)',mode or '')
-        if route=='extend' and (not i or explicit_source and int(explicit_source[1])!=i):raise ValueError(f'Clip {i+1}: extend only the immediately preceding clip.')
+        if route=='extend' and ((not i and not (continuing and source)) or explicit_source and int(explicit_source[1])!=first+i-1):raise ValueError(f'Clip {first+i}: extend only the immediately preceding clip. Select the saved ending clip for a Director handoff.')
         rows.append(dict(number=i+1,text=part,title=title[:160],seconds=sec,route=route))
     return preamble,rows,assembly
 
@@ -107,6 +108,7 @@ def boundary_route(j,row,prior):
     leading=re.match(r'(?i)^\s*(?:\*\*)?(?:transition\s*:\s*)?(new\s+scene|extend(?:\s+clip\s+\d+)?)\b',row.get('prompt',''))
     if not directive and leading:directive='new_scene' if leading.group(1).lower().startswith('new') else 'extend'
     if not prior:
+        if directive=='extend' and j.get('continuation_source'):return True,'Explicit native extension of the selected saved Director ending.'
         if directive=='extend':raise ValueError('Clip 1 must be a new scene.')
         return False,'Opening clip — new scene.'
     before=(normalize(prior.get('ending_location') or prior.get('location')),normalize(prior.get('ending_story_time') or prior.get('story_time')))
@@ -195,7 +197,7 @@ class AutoFilm:
     def summary(self,p):
         j=self.read(p)
         if not j:return None
-        return {**{k:j.get(k) for k in ('id','state','phase','message','title','input_mode','durations','images_done','spent_estimate','budget','pause_requested','crowd_size','partial_cut','review_required')},
+        return {**{k:j.get(k) for k in ('id','state','phase','message','title','input_mode','durations','images_done','spent_estimate','budget','pause_requested','crowd_size','partial_cut','review_required','clip_start','continue_project')},
                 'review_items':review_items(j),'reference_notes':[a['reference_note'] for a in j.get('assets',[]) if a.get('reference_note')],
                 'voice_count':sum(bool(a.get('voices')) for a in j.get('assets',[])),
                 'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'ending_location':r.get('ending_location'),'ending_story_time':r.get('ending_story_time'),'extension_source_clip':r.get('extension_source_clip'),'actual_route':r.get('actual_route'),'visual_reference_clip':r.get('visual_reference_clip'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and r.get('continuation') and not r.get('continuity_review')),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
@@ -211,15 +213,22 @@ class AutoFilm:
             raise ValueError('Autonomous native video extension currently uses Seedance 2.5 only. A different engine must be integrated and tested; no silent substitution.')
         input_mode=b.get('input_mode','creative_brief')
         if input_mode not in ('creative_brief','full_script'):raise ValueError('Choose Creative Brief or Full Script.')
+        continuing=b.get('continue_project') is True
+        source=b.get('continuation_source') if continuing else None
+        if source is not None and (not isinstance(source,str) or len(source)>255):raise ValueError('Choose a saved video in this project.')
+        if continuing and input_mode!='full_script':raise ValueError('Paste the exact remaining Full Script for a Director handoff.')
         script_data={}
         if input_mode=='full_script':
-            shared,sections,assembly=full_script_parts(brief,b.get('default_clip_seconds',30))
+            shared,sections,assembly=full_script_parts(brief,b.get('default_clip_seconds',30),continuing,source)
             script_data=dict(script_global=shared,script_sections=sections,script_assembly=assembly)
+            if continuing:script_data.update(continue_project=True,continuation_source=source,clip_start=int(SCRIPT_HEADING.search(brief)[1]))
             duration=sum(x['seconds'] for x in sections)
         else:duration=b.get('duration',180)
         res=b.get('resolution','1080p');ratio=b.get('ratio','16:9')
-        retakes=b.get('retakes',1);mode='scene';kind=b.get('kind','film')
-        if type(duration) is not int or not 4<=duration<=3600 or type(retakes) is not int or not 0<=retakes<=2 or kind not in ('film','ad') or mode not in ('all','scene'):raise ValueError('Choose a 4–3600 second duration, 0–2 retakes and a valid production mode.')
+        # A first-pass production is never authorisation for replacement videos.
+        # Ignore legacy clients' retake counts, including saved values of 1 or 2.
+        retakes=0;mode='scene';kind=b.get('kind','film')
+        if type(duration) is not int or not 4<=duration<=3600 or kind not in ('film','ad') or mode not in ('all','scene'):raise ValueError('Choose a 4–3600 second duration and a valid production mode.')
         if res not in ('480p','720p','1080p') or ratio not in ('16:9','9:16','1:1'):raise ValueError('Choose supported resolution and format.')
         count=len(sections) if input_mode=='full_script' else math.ceil(duration/30)
         if count>MAX_CLIPS:raise ValueError('Maximum 120 clips.')
@@ -229,12 +238,12 @@ class AutoFilm:
         if type(cap) not in (int,float) or not math.isfinite(cap) or cap<=0 or cap>100000:raise ValueError('Enter your maximum estimated media spend in USD.')
         selected=b.get('references',[])
         if not isinstance(selected,list) or len(selected)>20 or any(not isinstance(x,str) for x in selected):raise ValueError('Invalid attached reference selection.')
-        max_costs=[max(self.e.MODELS[MODEL][res]*n,self.e.extension_estimate(20,n,res)[1]) if i else self.e.MODELS[MODEL][res]*n for i,n in enumerate(durations)]
+        max_costs=[max(self.e.MODELS[MODEL][res]*n,self.e.extension_estimate(20,n,res)[1]) if i or source and sections[0].get('route')=='extend' else self.e.MODELS[MODEL][res]*n for i,n in enumerate(durations)]
         base=round(sum(max_costs)+MAX_ASSETS*self.e.IMAGE_RATES[IMAGE_MODEL],4)
         if cap+1e-8<base:raise ValueError(f'Budget must cover estimated first-pass media: up to ${base:.2f} including {MAX_ASSETS} reference sheets. Reduce duration or resolution.')
         crowd=re.search(r'(?i)\b(?:crowd|mob)\s+(?:of|around|approximately|about)\s+(\d{1,3})\s+(?:people|persons|adults|extras)\b',brief)
         crowd_size=int(crowd.group(1)) if crowd and 5<=int(crowd.group(1))<=200 else None
-        return dict(input_mode=input_mode,**script_data,brief=brief,crowd_size=crowd_size,kind=kind,duration=duration,durations=durations,model=MODEL,resolution=res,ratio=ratio,retakes=retakes,continuity=mode,continuity_policy='director',budget=round(float(cap),4),base_estimate=base,recommended_cap=round(base+sum(max_costs)*retakes,4),max_costs=max_costs,selected=list(dict.fromkeys(selected)),allow_reencode=b.get('allow_reencode') is True,prepare_publisher=b.get('prepare_publisher') is True)
+        return dict(input_mode=input_mode,**script_data,brief=brief,crowd_size=crowd_size,kind=kind,duration=duration,durations=durations,model=MODEL,resolution=res,ratio=ratio,retakes=retakes,continuity=mode,continuity_policy='director',budget=round(float(cap),4),base_estimate=base,recommended_cap=round(base+sum(max_costs)*retakes,4),max_costs=max_costs,selected=list(dict.fromkeys(selected)),allow_reencode=b.get('allow_reencode') is True,prepare_publisher=b.get('prepare_publisher') is True and not continuing)
     def catalogue(self,p,selected):
         # AutoFilm uses this project's originals only. Other project catalogues are never enumerated.
         rows=[]; seen=set()
@@ -315,6 +324,19 @@ class AutoFilm:
             # Only these originals enter the cast index; no previous library photos.
             j['catalog']=[{'id':'R1','project':p.name,'alias':'Dexy','files':group['files'],'local':True,'selected':True}]
         return group
+    def check_handoff(self,p,settings):
+        if not settings.get('continue_project'):return
+        start=settings['clip_start'];source=settings.get('continuation_source')
+        jobs=self.s.clip_jobs(p)
+        existing=[self.s.clip_job_number(r) for tid,r in jobs.items() if self.s.saved_clip(p,tid,r)]
+        existing=[n for n in existing if n]
+        if existing and start<=max(existing):raise ValueError('Continue after the last saved numbered clip (Clip '+str(max(existing))+'). Existing footage cannot be regenerated by a handoff.')
+        if source:
+            path=self.s.target(p,source)
+            if path.suffix.lower() not in self.e.VIDEO:raise ValueError('The selected ending must be a saved video in this project.')
+            self.s.check_current_sources(p,[source])
+            for tid,r in jobs.items():
+                if self.s.saved_clip(p,tid,r)==source and self.s.clip_job_number(r) and self.s.clip_job_number(r)!=start-1:raise ValueError('Choose the immediately preceding numbered video for this handoff.')
     def begin(self,p,b):
         if b.get('confirm') is not True:raise ValueError('Confirm the one-time production budget before starting.')
         if not self.s.KEYS['argo']:raise ValueError('Connect ArgoLink first.')
@@ -323,7 +345,7 @@ class AutoFilm:
             if p.name in self.s.ACTIVE or p.name in self.s.CHAT_ACTIVE or current and current['state'] not in TERMINAL:raise ValueError('Finish, resume or end the current production first.')
             numbered=self.s.production_read(p)
             if numbered and numbered['state'] not in TERMINAL:raise ValueError('End or complete the existing numbered production first.')
-            settings=self.settings(b);catalog=self.catalogue(p,settings['selected'])
+            settings=self.settings(b);self.check_handoff(p,settings);catalog=self.catalogue(p,settings['selected'])
             ident=secrets.token_hex(16)
             job=dict(settings, id=ident, state='running',phase='outline',created=time.time(),spent_estimate=0.0,text_calls=0,images_done=0,assets=[],scenes=[],catalog=catalog,pause_requested=False,inflight=None,warnings=[],message='Reading your exact script and identifying cast references.' if settings['input_mode']=='full_script' else 'Planning the story and locking cast identities.')
             self.refresh_cast_catalogue(p,job)
@@ -337,7 +359,7 @@ class AutoFilm:
         except BaseException:self.s.ACTIVE.pop(p.name,None);raise
     def action(self,p,action,b):
         if action=='preview':
-            s=self.settings(b);return {k:s[k] for k in ('base_estimate','recommended_cap','duration','resolution','durations','budget','input_mode')}
+            s=self.settings(b);self.check_handoff(p,s);return {k:s[k] for k in ('base_estimate','recommended_cap','duration','resolution','durations','budget','input_mode')}
         if action=='start':return self.begin(p,b)
         with self.s.LOCK:
             j=self.read(p)
@@ -451,33 +473,48 @@ class AutoFilm:
                 if type(count) is not int or not 5<=count<=200:raise ValueError('Choose an approximate crowd size between 5 and 200.')
                 j['crowd_size']=count
                 j['message']=f'Crowd direction saved: approximately {count} anonymous extras in the public crowd scenes only. Existing takes are unchanged; no media submitted.'
-            elif action=='retry-draft-clip':
-                if j['state']!='done' or p.name in self.s.ACTIVE or j.get('inflight') or b.get('confirm') is not True:raise ValueError('Wait for the draft to finish before authorising a retake.')
+            elif action in ('retry-draft-clip','select-draft-take'):
+                if j['state']!='done' or p.name in self.s.ACTIVE or p.name in self.s.CHAT_ACTIVE or j.get('inflight') or b.get('confirm') is not True:raise ValueError('Wait for the draft to finish before authorising a retake.')
                 n=b.get('number')
                 if type(n) is not int or not 1<=n<=len(j['scenes']):raise ValueError('Choose a numbered clip.')
                 r=j['scenes'][n-1]
-                if not any(x['number']==n for x in review_items(j)):raise ValueError('Only flagged clips can be retaken from this review list.')
+                if r.get('state') not in FINISHED_CLIPS:raise ValueError('This clip has not finished its first pass.')
+                if action=='select-draft-take':
+                    t=next((x for x in r.get('takes',[]) if x.get('task_id')==b.get('task_id') and x.get('technical_ok') and x.get('file') and x.get('review')),None)
+                    if not t:raise ValueError('Choose a technically usable saved take from this clip.')
+                    self.s.target(p,t['file'])
+                    if r.get('selected_task')==t['task_id']:return j
+                    if j.get('movie'):j.setdefault('movie_versions',[]).append({'file':j['movie'],'at':time.time(),'review_items':review_items(j)})
+                    j.pop('publisher_id',None)
+                    r.setdefault('selection_history',[]).append({'previous_task':r.get('selected_task'),'selected_task':t['task_id'],'at':time.time()})
+                    good=t['review']['pass'] and t['review']['score']>=75
+                    r.update(state='done' if good else 'provisional',file=t['file'],selected_task=t['task_id'])
+                    if good:r.pop('draft_review',None)
+                    else:r['draft_review']='You selected this saved take. Original AI review: '+str(t['review']['reason'])[:800]
+                    record=t.get('record',{});r['actual_route']='extend' if record.get('source') else 'reference' if record.get('continuity_reference') else 'new_scene'
+                    r['visual_reference_clip']=(record.get('continuity_reference') or {}).get('clip')
+                    if record.get('continuity_fallback'):r['continuity_review']=record['continuity_fallback']
+                    else:r.pop('continuity_review',None)
+                    j['assembly_revision']=j.get('assembly_revision',0)+1
+                    j.update(state='running',phase='assembly',pause_requested=False,error=None,message='Rebuilding with your chosen saved take for Clip '+str(n)+'. No video generation.')
+                    self.save(p,j,False);self.start(p,j);return j
                 if r.get('draft_retake_count',0)>=3:raise ValueError('Three operator-requested retakes for this clip are already recorded.')
-                if j['spent_estimate']+j['max_costs'][n-1]>j['budget']+1e-7:raise ValueError('The remaining authorised budget cannot cover this retake. No media submitted.')
+                needed=round(j['spent_estimate']+j['max_costs'][n-1],4)
+                if needed>j['budget']+1e-7:
+                    cap=b.get('new_budget')
+                    if type(cap) not in (int,float) or not math.isfinite(cap) or cap+1e-7<needed or cap>100000 or cap>math.ceil(needed*100)/100+1e-7:raise ValueError('Explicitly approve the extra estimated budget for this one retake. No media submitted.')
+                    j['budget']=round(float(cap),4)
                 if j.get('movie'):j.setdefault('movie_versions',[]).append({'file':j['movie'],'at':time.time(),'review_items':review_items(j)})
+                j.pop('publisher_id',None)
                 r['draft_retake_count']=r.get('draft_retake_count',0)+1
                 r['revision_start']=len(r['takes'])
-                r['operator_correction']=string(b.get('correction') or r.get('draft_review') or r.get('continuity_review') or 'Correct the flagged continuity issue.',1000)
+                r['operator_correction']=string(b.get('correction') or r.get('draft_review') or r.get('continuity_review') or 'Improve the take while preserving the exact script and locked identities.',1000)
                 r['state']='pending'
                 j['assembly_revision']=j.get('assembly_revision',0)+1
                 j.update(state='running',phase='render',pause_requested=False,error=None,message='Retaking Clip '+str(n)+' and rebuilding a new movie version; prior draft preserved.')
                 self.save(p,j,False);self.start(p,j);return j
             elif action=='retry-quality':
-                if j['state']!='paused' or p.name in self.s.ACTIVE or j['inflight'] or b.get('confirm') is not True:raise ValueError('Confirm a retry of the paused quality failure.')
-                index=next((i for i,r in enumerate(j['scenes']) if r['state']=='needs_review'),None)
-                if index is None:raise ValueError('No quality-failed clip to retry.')
-                r=j['scenes'][index]
-                if r.get('extra_retry'):raise ValueError('One additional operator-authorised retry per clip is allowed.')
-                if j['spent_estimate']+j['max_costs'][index]+self.first_pass_left(j,index)>j['budget']+1e-7:raise ValueError('Remaining authorised media budget cannot cover the retry plus unrendered clips.')
-                r['extra_retry']=1;r['state']='pending'
-                r['operator_correction']=string(b.get('correction','Focus on exact original identity and corrected acting.'),1000)
-                j.update(state='running',pause_requested=False,error=None)
-                self.save(p,j,False);self.start(p,j);return j
+                raise ValueError('Video retakes are only authorised after the entire first pass. Resume safely to keep the current take and finish the draft.')
             elif action=='cancel':
                 if j['state']=='running' or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Pause first and confirm. Completed files remain.')
                 j.update(state='cancelled',pause_requested=False)
@@ -504,7 +541,7 @@ class AutoFilm:
         j['spent_estimate']=round(j['spent_estimate']+amount,4)
         if kind in ('planning','review'):
             # Fixed bounded number of text/vision calls. Their actual provider charges are separate.
-            if j['text_calls']>=5+math.ceil(len(j['durations'])/SCENE_BATCH)*3+len(j['durations'])*(j['retakes']+2)*4+MAX_ASSETS*3:raise ValueError('AI analysis call limit reached.')
+            if j['text_calls']>=5+math.ceil(len(j['durations'])/SCENE_BATCH)*3+len(j['durations'])*(j['retakes']+2)*4+MAX_ASSETS*3+sum(r.get('draft_retake_count',0)*4 for r in j['scenes']):raise ValueError('AI analysis call limit reached.')
             j['text_calls']+=1
         j['inflight']={'kind':kind,'at':time.time()};self.save(p,j)
     def text(self,p,j,system,payload,images=(),maximum=5000,kind='planning'):
@@ -608,7 +645,7 @@ class AutoFilm:
         if faithful:
             # Restore deterministic method directives in already-paused, unrendered
             # journals created before Generation method: was recognized.
-            shared,sections,assembly=full_script_parts(j['brief'],30 if not j.get('script_sections') else j['script_sections'][0]['seconds'])
+            shared,sections,assembly=full_script_parts(j['brief'],30 if not j.get('script_sections') else j['script_sections'][0]['seconds'],j.get('continue_project',False),j.get('continuation_source'))
             if [x['seconds'] for x in sections]==j['durations'] and not j.get('scenes') and not j.get('assets') and not j.get('spent_estimate'):
                 j.update(script_global=shared,script_sections=sections,script_assembly=assembly)
                 self.save(p,j)
@@ -1393,7 +1430,7 @@ class AutoFilm:
             row['visual_reference_clip']=(record.get('continuity_reference') or {}).get('clip')
         row.pop('revision_start',None)
         self.save(p,j)
-        if chosen:self.s.director_note(p,'AutoFilm '+('selected' if row['state']=='done' else 'saved provisional')+' Clip '+str(row['number'])+' after review.',outputs=[chosen['file']],task_id=chosen['task_id'])
+        if chosen:self.s.director_note(p,'AutoFilm '+('selected' if row['state']=='done' else 'saved provisional')+' Clip '+str(row['number']+j.get('clip_start',1)-1)+' after review.',outputs=[chosen['file']],task_id=chosen['task_id'])
     def render(self,p,j):
         index=next((i for i,r in enumerate(j['scenes']) if r['state'] not in FINISHED_CLIPS),len(j['scenes']))
         if index==len(j['scenes']):
@@ -1408,22 +1445,34 @@ class AutoFilm:
                 self.review_audio(p,j,row,take);return
             self.accept_best(p,j,row);return
         if take and (take.get('review') or take.get('provider_failed')):
-            if take.get('review_unavailable') or (revision is not None and len(row['takes'])>revision) or len(row['takes'])>=j['retakes']+1+row.get('extra_retry',0) or j['spent_estimate']+j['max_costs'][index]+self.first_pass_left(j,index)>j['budget']+1e-7:
-                self.accept_best(p,j,row);return
-            take=None
+            # Hard server-side one-pass gate, even for legacy jobs with a saved
+            # retake allowance, failed quality checks or confirmed provider failure.
+            # Only retry-draft-clip creates a new revision AFTER the draft ends.
+            self.accept_best(p,j,row);return
         if not take:
             prior=j['scenes'][index-1] if index else None
             if 'director_transition_reason' not in row:row['director_transition_reason']=row.get('transition_reason','')
             extend=set_boundary(j,row,prior)
+            external=bool(index==0 and extend and j.get('continuation_source'))
             fallback=None
             explicit=j.get('input_mode')=='full_script' and j['script_sections'][index].get('route')=='extend'
             unverified=bool(explicit and prior and prior.get('state')=='provisional' and any(t.get('file')==prior.get('file') and t.get('technical_ok') and t.get('review_unavailable') for t in prior.get('takes',[])))
-            if extend and (not prior or (prior.get('state')!='done' and not unverified) or not prior.get('file') or prior.get('lineage_stale')):
+            # Minor visual review flags must not automatically break a continuous
+            # scene. A technically valid high-scoring take can carry the action
+            # forward; the original master identity and voice references still apply.
+            usable_flagged=bool(prior and prior.get('state')=='provisional' and any(
+                t.get('file')==prior.get('file') and t.get('technical_ok')
+                and t.get('review',{}).get('score',0)>=80
+                and not re.search(r'(?i)wrong (?:face|actor|character|location)|identity (?:swap|mismatch|changed)|face (?:changed|distorted)|severe|unusable|incoherent|missing (?:main|principal) character',t.get('review',{}).get('reason',''))
+                for t in prior.get('takes',[])))
+            if extend and not external and (not prior or (prior.get('state')!='done' and not unverified and not usable_flagged) or not prior.get('file') or prior.get('lineage_stale')):
                 fallback=f'Clip {row["number"]-1} did not pass review. This clip was generated fresh from locked references to avoid propagating its defect; review the join after correction.'
                 extend=False
             elif extend and unverified:
                 row['metadata_review']='Explicit native extension used a technically valid preceding clip whose optional visual review was unavailable. Review this join.'
-            source=prior['file'] if extend else None
+            elif extend and usable_flagged:
+                row['metadata_review']='Native extension retained a technically usable preceding take with review flags. Review the join after the first draft.'
+            source=j['continuation_source'] if external else prior['file'] if extend else None
             self.save(p,j)
             self.backfill_voices(p,j,index)
             imgs,voices,mapping,ip,vp=self.render_refs(p,j,row)
@@ -1446,7 +1495,7 @@ class AutoFilm:
                 correction+=f"\nCURRENT PRODUCTION CROWD DIRECTION (overrides sparse crowd in prior text/reference): Whenever the public confrontation/mob scene is present, stage a substantial crowd of approximately {j['crowd_size']} diverse people, spread in a naturally dense semicircle, multiple depth layers and realistic varied ordinary clothing. Wide establishing shots must convey the scale. The named principal characters are separately locked and remain prominently identifiable; anonymous background extras do not require individual reference sheets. No cloned faces or artificial identical extras. Preserve the crowd's geography and density across continuing scenes. Do not insert this crowd into private flashbacks, offices, homes or unrelated scenes. Tight close-ups need not show everyone."
             if j.get('clarifications'):correction+='\nPRODUCTION CLARIFICATIONS (future shots only; preserve exact screenplay and approved budget): '+ ' | '.join(x['message'] for x in j['clarifications'][-3:])[:1200]
             if row.get('operator_correction'):correction+='\nOperator-approved correction: '+row['operator_correction']
-            routing=("EXTEND CLIP "+str(index)+": begin exactly where the supplied accepted preceding clip ends; internal scene cuts are timed within this clip." if source else "NEW SCENE: generate a fresh opening in the specified location/time; do not extend any previous video. Preserve locked faces, wardrobe, props and voices.")
+            routing=("EXTEND CLIP "+str(index+j.get("clip_start",1)-1)+": begin exactly where the supplied accepted preceding clip ends; internal scene cuts are timed within this clip." if source else "NEW SCENE: generate a fresh opening in the specified location/time; do not extend any previous video. Preserve locked faces, wardrobe, props and voices.")
             action_text=re.sub(r'(?im)^(?:TRANSITION|OPENING MODE)\s*:\s*(?:NEW SCENE|EXTEND(?: CLIP \d+)?)[^\n]*\n','',row['prompt'],count=1)
             if faithful:
                 section=j['script_sections'][index]
@@ -1475,7 +1524,7 @@ class AutoFilm:
             plan={'action':'extend' if source else 'video','model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'input_mode':'reference','prompt':prompt}
             if source:plan.update(source=source,direction='forward',context=context)
             if visual_ref:plan.update(visual_sources=[visual_ref['source_file']],reference_video_seconds=visual_ref['seconds'])
-            record={'task_id':tid,'submitted_at':time.time(),'model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices+([visual_ref['file']] if visual_ref else []),prompt),'submission_receipt':receipt}
+            record={'task_id':tid,'submitted_at':time.time(),'model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number']+j.get('clip_start',1)-1,'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices+([visual_ref['file']] if visual_ref else []),prompt),'submission_receipt':receipt}
             if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=row['seconds'])
             if visual_ref:record['continuity_reference']=visual_ref
             if fallback:record['continuity_fallback']=fallback
@@ -1499,7 +1548,7 @@ class AutoFilm:
                 time.sleep(self.poll_delay);return
             with self.s.LOCK:
                 old=self.s.saved_clip(p,tid,self.s.records(p)[tid])
-                path=self.s.target(p,old) if old else self.s.reserve_numbered_output(p,tid,self.s.records(p)[tid],row['number'])
+                path=self.s.target(p,old) if old else self.s.reserve_numbered_output(p,tid,self.s.records(p)[tid],row['number']+j.get('clip_start',1)-1)
             if not old:self.e.download(self.s.KEYS['argo'],tid,path)
             with self.s.LOCK:self.s.production_record(p,dict(record,saved=path.name,**({'extension':path.name} if record['kind']=='extension' else {}),provider_usage=self.s.provider_usage(status)))
             take['file']=path.name;row['state']='reviewing';self.save(p,j)
@@ -1518,15 +1567,15 @@ class AutoFilm:
             with tempfile.TemporaryDirectory() as td:
                 images=[('Locked original reference '+n,self.s.target(p,n)) for n in take['refs'][:12]]
                 for stamp,img in self.e.samples(path,6,td):images.append((f'Generated video frame at {stamp:.2f}s',img))
-                if index and j['scenes'][index-1].get('state')=='done' and j['scenes'][index-1].get('file'):
-                    previous=self.s.target(p,j['scenes'][index-1]['file']);frame=Path(td)/'previous.jpg'
+                if take.get('record',{}).get('source'):
+                    previous=self.s.target(p,take['record']['source']);frame=Path(td)/'previous.jpg'
                     self.e.frame(previous,max(0,self.e.info(previous)['duration']-.15),frame)
                     images.append(('Previous accepted clip, near final frame: movement/setting boundary only, not a master identity reference',frame))
                 try:
                     result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled locked master references, not merely the preceding clip; material accumulated facial drift, warped or degraded facial detail relative to the masters in an adequately visible shot is a defect even if the previous clip already had it. Check face, physique, complexion, wardrobe, product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Compare the exact submitted prompt to the observed sampled frames, including required sequence of actions, visible props and specific continuity details such as scars, location, emotional reactions, and planned ending. Fail material visible deviations, omitted required action when evidence supports omission, identity swaps, unrelated actors, inconsistent wardrobe, wrong product, or incoherent action. Distinguish an unobservable detail from a proven mismatch; do not claim unverifiable requirements passed. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. For a specified crowd size, assess whether a visible wide establishing view conveys the requested approximate scale and density; do not require exact head counts or judge hidden extras from close-ups. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':take['record'].get('production',{}).get('submitted_prompt',row['prompt']),'dialogue_expected':row['dialogue'],'reference_mapping':self.render_refs(p,j,row)[2],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
                     take['review']=self.verdict(result)
                 except Exception:
-                    if j.get('input_mode')!='full_script' or (j.get('inflight') or {}).get('kind') not in (None,'review'):raise
+                    if (j.get('inflight') or {}).get('kind') not in (None,'review'):raise
                     j['inflight']=None
                     take['review_unavailable']=True
                     take['review']={'pass':False,'score':0,'reason':'Optional AI visual review unavailable; technically valid footage retained. No retake solely for missing analysis.'}
@@ -1587,7 +1636,9 @@ class AutoFilm:
                 row['continuity_review']='This take extends an earlier version of its preceding clip. Review or remake this join after the targeted retake.'
         self.save(p,j)
         names=[r['file'] for r in j['scenes'] if r.get('file')]
-        if not names:raise ValueError('No usable video to assemble. Review the flagged missing clips; existing media and budget are preserved.')
+        if not names:
+            j.update(movie=None,actual_duration=0,review_required=True,partial_cut=True,phase='done',assembly_quality='No technically usable video to assemble. All attempted clips are retained for end-of-production review.')
+            self.save(p,j);return
         self.s.check_current_sources(p,names,assembly=True,draft_stale={r['file'] for r in j['scenes'] if r.get('lineage_stale') and r.get('file')})
         paths=[self.s.target(p,n) for n in names]
         suffix=' - v'+str(j.get('assembly_revision',0)+1) if j.get('assembly_revision') else ''
@@ -1655,8 +1706,9 @@ class AutoFilm:
                 elif phase=='done':
                     issues=review_items(j)
                     message=('Partial review cut saved; missing clips and other review items are listed at the top.' if j.get('partial_cut') else 'Full-length review cut saved. Flagged clips can be reviewed or retaken; no publishing draft created.') if issues else 'Movie completed and saved. Nothing has been publicly posted.'
+                    if not j.get('movie'):message='First pass completed; no technically usable video. Missing clips can be retaken after your explicit approval. No further video was submitted.'
                     j.update(state='done',message=message,review_required=bool(issues),error=None);self.save(p,j)
-                    self.s.director_note(p,('AutoFilm review cut: ' if issues else 'AutoFilm completed: ')+j['title']+'. '+j.get('assembly_quality',''),outputs=[j['movie']]);return
+                    self.s.director_note(p,('AutoFilm review cut: ' if issues else 'AutoFilm completed: ')+j['title']+'. '+j.get('assembly_quality',''),outputs=[j['movie']] if j.get('movie') else []);return
                 else:raise ValueError('Unknown production phase.')
         except Exception as ex:
             if j:
