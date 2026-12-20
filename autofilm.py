@@ -88,7 +88,7 @@ class AutoFilm:
         if cap+1e-8<base:raise ValueError(f'Budget must cover estimated first-pass media: up to ${base:.2f} including {MAX_ASSETS} reference sheets. Reduce duration or resolution.')
         return dict(brief=brief,kind=kind,duration=duration,durations=durations,model=MODEL,resolution=res,ratio=ratio,retakes=retakes,continuity=mode,continuity_policy='director',budget=round(float(cap),4),base_estimate=base,recommended_cap=round(base+sum(max_costs)*retakes,4),max_costs=max_costs,selected=list(dict.fromkeys(selected)),allow_reencode=b.get('allow_reencode') is True,prepare_publisher=b.get('prepare_publisher') is True)
     def catalogue(self,p,selected):
-        # Prefer exact current-project alias matches; other projects are read, never mutated.
+        # Current production uploads take precedence over catalogue defaults. Other projects are read-only.
         rows=[]; seen=set()
         def add(source,alias,names):
             valid=[]
@@ -100,26 +100,37 @@ class AutoFilm:
             if not any(Path(n).suffix.lower() in self.e.IMAGE for n in valid):return
             key=(source.name,alias.casefold(),tuple(valid))
             if key in seen:return
-            seen.add(key);rows.append({'id':'R'+str(len(rows)+1),'project':source.name,'alias':alias[:80],'files':valid[:12],'local':source==p})
+            seen.add(key);rows.append({'id':'R'+str(len(rows)+1),'project':source.name,'alias':alias[:80],'files':valid[:12],'local':source==p,'selected':source==p and any(n in selected for n in valid)})
         for alias,refs in self.s.memory(p).items():
             if isinstance(alias,str) and not alias.startswith('AutoFilm ') and isinstance(refs,list):add(p,alias,refs)
         for n in selected:
             path=self.s.target(p,n)
             if path.suffix.lower() not in self.e.IMAGE|{'.wav'}:raise ValueError('Attach original stills or WAV references only.')
             if path.suffix.lower() in self.e.IMAGE:add(p,Path(n).stem,[n])
+        # Include ordinary current-project uploads, including camera filenames.
+        for f in self.s.files(p):
+            if len(rows)>=120:break
+            n=f['name']
+            if Path(n).suffix.lower() in self.e.IMAGE and not re.search(r'(?i)frame|autofilm|thumbnail',n) and not any(r['local'] and n in r['files'] for r in rows):
+                add(p,Path(n).stem,[n])
+        # If the production has supplied photos, never consult another movie's
+        # catalogue. Explicit attachments narrow the source to those supplied files.
+        supplied=[n for n in selected if Path(n).suffix.lower() in self.e.IMAGE]
+        if supplied:
+            filtered=[]
+            for row in rows:
+                kept=[n for n in row['files'] if n in selected]
+                if any(Path(n).suffix.lower() in self.e.IMAGE for n in kept):
+                    filtered.append(dict(row,files=kept,selected=True))
+            return filtered
+        if rows:return rows
         for name in self.s.project_names():
             if name==p.name:continue
             other=self.s.project(name)
             for alias,refs in self.s.memory(other).items():
-                if len(rows)>=100:break
+                if len(rows)>=120:break
                 if isinstance(alias,str) and not alias.startswith('AutoFilm ') and isinstance(refs,list):add(other,alias,refs)
-            if len(rows)>=100:break
-        # Include explicitly named image files in current project, useful for uncatalogued originals.
-        for f in self.s.files(p):
             if len(rows)>=120:break
-            n=f['name']
-            if Path(n).suffix.lower() in self.e.IMAGE and re.search(r'(?i)original|reference|portrait|headshot|full.?body|catalog|cast',n) and not re.search(r'(?i)frame|autofilm|thumbnail',n) and not any(r['local'] and n in r['files'] for r in rows):
-                add(p,Path(n).stem,[n])
         return rows
     def begin(self,p,b):
         if b.get('confirm') is not True:raise ValueError('Confirm the one-time production budget before starting.')
@@ -163,6 +174,45 @@ class AutoFilm:
                     r['continuation']=i>0
                     r['transition_reason']='Operator-approved native extension of the preceding clip; internal flashbacks are intentional.' if i else 'Opening clip — fresh generation.'
                 j['continuity']='scene';j['operator_continuity']='all_clip_boundaries';j['message']='Continuity updated: Clip 1 fresh, subsequent clips use native extension. No new media submitted.'
+            elif action=='select-project-original':
+                if j['state']!='paused' or j['phase']!='outline' or j.get('inflight') or p.name in self.s.ACTIVE:raise ValueError('Pause planning before selecting the original.')
+                path=self.s.target(p,string(b.get('file'),255))
+                if path.suffix.lower() not in self.e.IMAGE:raise ValueError('Choose an original project photo.')
+                j['selected']=[path.name];j['catalog']=self.catalogue(p,j['selected']);j['error']=None
+                j['message']='Selected '+path.name+' as the only supplied visual reference. Resume safely to plan the cast.'
+            elif action in ('replace-cast-reference','correct-cast-appearance'):
+                if j['state'] not in ('paused','uncertain') or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Pause safely before replacing a cast reference.')
+                if j['phase'] not in ('scripts','references','render') or any(r.get('takes') for r in j['scenes']) or (j.get('inflight') or {}).get('kind')=='video':raise ValueError('Cast replacement is only available before video submission.')
+                a=next((x for x in j['assets'] if x['id']==b.get('asset_id') and x['kind']=='character'),None)
+                if not a:raise ValueError('Choose a valid cast member.')
+                correction=string(b.get('correction'),600)
+                previous_sheet=a.get('sheet')
+                prior_originals=list(a.get('originals',[]))
+                source=a.get('source')
+                if action=='replace-cast-reference':
+                    path=self.s.target(p,string(b.get('file'),255))
+                    if path.suffix.lower() not in self.e.IMAGE:raise ValueError('Choose an original image in this project.')
+                    originals=[path.name]
+                    source={'project':p.name,'alias':a['name'],'files':originals,'local':True,'selected':True}
+                else:
+                    if not previous_sheet or not a.get('use_sheet'):raise ValueError('An accepted reference sheet is required for a targeted edit.')
+                    self.s.target(p,previous_sheet)
+                    # If the operator supplied exactly one new project image, keep
+                    # that as the sole facial anchor rather than the older library.
+                    supplied=[n for n in j.get('selected',[]) if Path(n).suffix.lower() in self.e.IMAGE]
+                    if len(supplied)==1:
+                        self.s.target(p,supplied[0]);originals=supplied
+                        source={'project':p.name,'alias':a['name'],'files':originals,'local':True,'selected':True}
+                    else:originals=prior_originals
+                a.setdefault('reference_history',[]).append({**{k:a.get(k) for k in ('source','originals','sheet','review','appearance','appearance_override','voices','voice_lock','rejected_sheets','sheet_edit_source','sheet_only_render')},'at':time.time()})
+                a.update(source=source,originals=originals,voices=[],sheet=None,sheet_attempts=0,appearance_override=correction,use_sheet=False)
+                for k in ('review','sheet_feedback','rejected_sheets','voice_lock','reference_correction_failed','sheet_edit_source','sheet_only_render'):a.pop(k,None)
+                if action=='correct-cast-appearance':
+                    a['sheet_edit_source']=previous_sheet
+                    # Do not let an older photo with conflicting jewelry undo the edit.
+                    a['sheet_only_render']=len(supplied)!=1
+                if j['phase']=='render':j['phase']='references'
+                j['message']='Corrected '+a['name']+' in this production only. Replacement sheet pending; earlier files and authorised estimate preserved. No new media submitted.'
             elif action=='reconcile-rejected-reference':
                 if not self.rejected_reference(j) or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Confirm the provider dashboard shows no accepted or successful image for the rejected request.')
                 # The operator reconciles the known rejection; never erase the estimate
@@ -222,7 +272,7 @@ class AutoFilm:
         if not isinstance(obj,dict):raise ValueError('AI returned invalid structured production data.')
         return obj
     def make_outline(self,p,j):
-        obj=self.text(p,j,"Return JSON title, logline, story (full story with beginning, middle, ending), visual_style, assets (1–12 objects with name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean), and beats (one concise plot beat for EVERY clip in order). Also return description and tags for publishing. Use exact supplied names; one consistent asset per identity/wardrobe. For real or existing actors including Dexy, choose the original catalogue image group or mark requires_original=true; never invent their identity. Invent fictional characters only where appropriate. Assign visually distinctive descriptions to every cast member. Use a unique asset name. Do not select unrelated assets.",{'brief':j['brief'],'duration':j['duration'],'clip_durations':j['durations'],'kind':j['kind'],'catalogue':j['catalog'],'ratio':j['ratio']},maximum=11000)
+        obj=self.text(p,j,"Return JSON title, logline, story (full story with beginning, middle, ending), visual_style, assets (1–12 objects with name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean), and beats (one concise plot beat for EVERY clip in order). Also return description and tags for publishing. Use exact supplied names; one consistent asset per identity/wardrobe. For real or existing actors including Dexy, choose the original catalogue image group or mark requires_original=true; never invent their identity. Invent fictional characters only where appropriate. Assign visually distinctive descriptions to every cast member. Use a unique asset name. Prioritize explicitly selected CURRENT PROJECT originals for their intended characters; use older project aliases only as fallback. Never inherit another film's clothes, earrings, jewelry or styling; use this production's specified appearance and do not invent accessories. Do not select unrelated assets.",{'brief':j['brief'],'duration':j['duration'],'clip_durations':j['durations'],'kind':j['kind'],'catalogue':j['catalog'],'ratio':j['ratio']},maximum=11000)
         title=string(obj.get('title'),100);story=string(obj.get('story'),10000);style=string(obj.get('visual_style'),2500)
         beats=obj.get('beats');items=obj.get('assets')
         if not isinstance(beats,list) or len(beats)!=len(j['durations']) or not isinstance(items,list) or not 1<=len(items)<=MAX_ASSETS:raise ValueError('Incomplete story or cast bible. No video has been generated.')
@@ -236,12 +286,35 @@ class AutoFilm:
             exact=[r for r in j['catalog'] if r['alias'].casefold()==name.casefold()]
             local=[r for r in exact if r['local']]
             chosen=next((r for r in j['catalog'] if r['id']==a.get('catalogue_id')),None)
-            if local:chosen=local[0]
+            required=a.get('requires_original') is True or (kind=='character' and bool(re.search(r'\bdexy\b',name,re.I)))
+            selected_images=[n for n in j['selected'] if Path(n).suffix.lower() in self.e.IMAGE]
+            if not selected_images:
+                current_images=list(dict.fromkeys(n for r in j['catalog'] if r['local'] for n in r['files'] if Path(n).suffix.lower() in self.e.IMAGE))
+                if len(current_images)==1: selected_images=current_images
+            selected_local=[r for r in j['catalog'] if r['local'] and any(n in selected_images for n in r['files'])]
+            selected_exact=[r for r in selected_local if r['alias'].casefold()==name.casefold()]
+            # A file selected explicitly is stronger than an old alias. Limit the
+            # implicit single-photo shortcut to Dexy, never other characters.
+            new_single=(kind=='character' and bool(re.search(r'\bdexy\b',name,re.I)) and len(selected_images)==1 and not any(other is not a and other.get('catalogue_id') in {r['id'] for r in selected_local} for other in items if isinstance(other,dict)))
+            if new_single:
+                chosen=next((r for r in selected_local if r['files']==selected_images),None) or (dict(selected_local[0],files=selected_images) if selected_local else None)
+            elif selected_exact:chosen=selected_exact[0]
+            elif chosen in selected_local:pass
+            elif local:chosen=local[0]
+            elif required and kind=='character' and selected_images:
+                raise ValueError('Multiple or ambiguous selected originals for '+name+'. Select its exact named original; no media submitted.')
+            elif chosen and chosen['local'] and (chosen['alias'].casefold()==name.casefold() or re.search(re.escape(name),chosen['alias'],re.I)):pass
+            elif required and kind=='character' and any(r['local'] and r['alias'].casefold()!=name.casefold() for r in j['catalog']):
+                raise ValueError('Current-project images exist for '+name+'. Select its exact original explicitly rather than reusing another film’s reference.')
             elif len(exact)==1:chosen=exact[0]
             elif exact and (not chosen or chosen not in exact):raise ValueError('Several original catalogue groups match '+name+'. Add the correct original to this project before resuming.')
-            required=a.get('requires_original') is True or (kind=='character' and bool(re.search(r'\bdexy\b',name,re.I)))
             if required and not chosen:raise ValueError('Original identity reference missing for '+name+'. Save its original face in the character catalogue first.')
-            if chosen and kind=='character' and chosen['alias'].casefold()!=name.casefold() and not re.search(re.escape(name),chosen['alias'],re.I) and not any(n in j['selected'] for n in chosen['files']):raise ValueError('Ambiguous cast reference for '+name+'. Use the correct named catalogue entry.')
+            if chosen and kind=='character' and chosen['alias'].casefold()!=name.casefold() and not re.search(re.escape(name),chosen['alias'],re.I) and not (chosen['local'] and any(n in selected_images for n in chosen['files'])):raise ValueError('Ambiguous cast reference for '+name+'. Use the correct named catalogue entry.')
+            # Explicitly selected originals exclude older photos and saved voices
+            # accidentally bundled under the same alias.
+            if chosen and chosen['local'] and any(n in selected_images for n in chosen['files']):
+                chosen=dict(chosen,files=[n for n in chosen['files'] if n in selected_images or n in j['selected']])
+            if chosen and kind=='character' and any(x['kind']=='character' and x['source'] and x['source']['project']==chosen['project'] and set(x['source']['files'])&set(chosen['files']) for x in assets):raise ValueError('One original photo was assigned to multiple characters. Assign exact separate references before rendering.')
             assets.append(dict(id='A'+str(i+1),name=name,kind=kind,appearance=appearance,source=chosen,originals=[],sheet=None,voices=[],requires_original=required))
         if re.search(r'\b(?:starr(?:ing|s)|feature|featuring|cast|actor)\s+(?:me\s+as\s+)?dexy\b',j['brief'],re.I) and not any(a['kind']=='character' and re.search(r'\bdexy\b',a['name'],re.I) for a in assets):raise ValueError('The screenplay omitted the requested Dexy cast member.')
         tags=obj.get('tags',[]);tags=[t[:60] for t in tags if isinstance(t,str)][:12] if isinstance(tags,list) else []
@@ -253,7 +326,7 @@ class AutoFilm:
         prev=j['scenes'][-1] if start else None
         requested=[{'number':i+1,'seconds':j['durations'][i],'beat':j['beats'][i]} for i in range(start,end)]
         wanted={x['number'] for x in requested}
-        cast=[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']]
+        cast=[{**{k:a[k] for k in ('id','name','kind','appearance')},'appearance_override':a.get('appearance_override')} for a in j['assets']]
         # Old paused jobs may contain a saved draft of 3–6 scenes. Reuse the requested
         # portion rather than discard it or re-plan the whole film. Preserve the rest.
         saved=j.get('scene_draft') or {}
@@ -360,8 +433,14 @@ class AutoFilm:
             instruction='A coherent environment sheet: wide establishing view, opposite angle, key spatial details and lighting. Same location geometry, colour palette and time of day in every panel. No characters, no text.'
         else:instruction='Premium clear product/prop reference sheet: front, rear, side and close detail, preserve shape, finish, label and proportions in every view. No invented logo, extra object or text.'
         prompt=f"Photorealistic professional film reference catalogue for {a['name']}. {a['appearance']}. {instruction} No stylistic variation. This is a reference sheet, not a movie shot."
+        if a['kind']=='character':prompt+=' Original photographs establish facial identity and physique; follow this production’s appearance for wardrobe and accessories. Do not invent earrings, piercings, jewelry or other unrequested accessories.'
+        if a.get('appearance_override'):prompt+=' CURRENT PRODUCTION OVERRIDE (takes precedence over every conflicting earlier instruction): '+a['appearance_override']
         if a.get('sheet_feedback'):prompt+=' Correct prior sheet: '+a['sheet_feedback']
-        item={'name':'AutoFilm_'+j['id'][:8]+'_'+a['id'],'model':IMAGE_MODEL,'ratio':'1:1','prompt':prompt,'references':a['originals']}
+        inputs=a['originals']
+        if a.get('sheet_edit_source'):
+            prompt+=' Edit the supplied previous approved collage. Change ONLY the specified correction, keeping every facial feature, pose, body, outfit, color, lighting, watch and layout otherwise identical. Do not copy the prohibited accessory from any old image.'
+            inputs=([a['sheet_edit_source']]+a['originals'][:1]) if not a.get('sheet_only_render') else [a['sheet_edit_source']]
+        item={'name':'AutoFilm_'+j['id'][:8]+'_'+a['id'],'model':IMAGE_MODEL,'ratio':'1:1','prompt':prompt,'references':inputs}
         j['message']='Creating reference sheet for '+a['name']+' ('+IMAGE_MODEL+' · '+('edit original reference' if a['originals'] else 'new image')+').'
         self.reserve(p,j,'image',self.e.IMAGE_RATES[IMAGE_MODEL])
         result=self.s.director_image(p,item,self.s.KEYS['argo'])
@@ -371,14 +450,17 @@ class AutoFilm:
         self.s.remember(p,'AutoFilm '+j['id'][:8]+' '+a['name'],a['originals']+[result]+a['voices'])
     def review_reference(self,p,j,a):
         imgs=[('Original identity '+a['name'],self.s.target(p,n)) for n in a['originals']]
+        if a.get('sheet_edit_source'):imgs.append(('Previous approved sheet — compare only unchanged details',self.s.target(p,a['sheet_edit_source'])))
         imgs.append(('New reference sheet '+a['name'],self.s.target(p,a['sheet'])))
         j['message']='Reviewing reference sheet for '+a['name']+'.'
-        result=self.text(p,j,"Examine only supplied stills. Return JSON pass (boolean), score (integer 0–100), reason (short). For a cast sheet, check whether all panels plausibly show the same person, match the supplied original face, complexion and body, exact wardrobe, clear full-body and face. For location/product check consistency and reference usefulness. Reject major identity differences or confusing multiple characters. Never assert identity certainty; mark uncertain if not visible.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance']},imgs,maximum=600,kind='review')
+        result=self.text(p,j,"Examine only supplied stills. Return JSON pass (boolean), score (integer 0–100), reason (short). For a cast sheet, check whether all panels plausibly show the same person, match the supplied original face, complexion and body, exact wardrobe, clear full-body and face. For location/product check consistency and reference usefulness. Reject major identity differences or confusing multiple characters. Explicit current-production appearance_override takes priority over earlier appearance or photos: reject visible violations, including forbidden earrings or jewelry. Do not silently pass an unverifiable required accessory detail. Never assert identity certainty; mark uncertain if not visible.",{'name':a['name'],'kind':a['kind'],'appearance':a['appearance'],'appearance_override':a.get('appearance_override')},imgs,maximum=600,kind='review')
         verdict=self.verdict(result);a['review']=verdict
         if not verdict['pass'] or verdict['score']<75:
             remaining=sum(j['max_costs'])+sum(1 for other in j['assets'] if not other.get('sheet') and other is not a)*self.e.IMAGE_RATES[IMAGE_MODEL]
             if a.get('sheet_attempts',1)<2 and j['spent_estimate']+self.e.IMAGE_RATES[IMAGE_MODEL]+remaining<=j['budget']+1e-7:
                 a.setdefault('rejected_sheets',[]).append(a['sheet']);a['sheet_feedback']=verdict['reason'];a['sheet']=None;a.pop('review',None);self.save(p,j);return
+            if a.get('appearance_override'):
+                a['use_sheet']=False;a['reference_correction_failed']=True;self.save(p,j);raise ValueError('Corrected reference sheet did not pass review for '+a['name']+'. Replace the reference or correct appearance before retrying; no video submitted.')
             if a['originals']:
                 a['use_sheet']=False;j['warnings'].append('Reference sheet for '+a['name']+' failed visual review; using locked original photos only.')
             else:
@@ -511,10 +593,11 @@ class AutoFilm:
             if a['id'] not in row['cast_assets']:continue
             start=len(imgs)
             # Original facial stills precede AI sheets: identity anchors are never taken from video frames.
-            for n in a['originals'][:2]+([a['sheet']] if a.get('use_sheet') else []):
+            for n in ([] if a.get('sheet_only_render') else a['originals'][:2])+([a['sheet']] if a.get('use_sheet') else []):
                 if n not in imgs:imgs.append(n)
             if len(imgs)==start:raise ValueError('No usable visual identity for '+a['name'])
             mapping.append(a['name']+' ('+(a['kind']+', locked appearance in reference' if compact else a['appearance'])+'): '+', '.join('@Image'+str(i+1) for i in range(start,len(imgs))))
+            if a.get('appearance_override'):mapping.append('CURRENT PRODUCTION OVERRIDE for '+a['name']+' (supersedes conflicting earlier appearance, prompt and reference styling): '+a['appearance_override'])
             if a['id'] in speakers:
                 for n in a['voices']:
                     if n not in voices:voices.append(n);mapping.append(a['name']+' LOCKED voice: @Audio'+str(len(voices))+' (only '+a['name']+' may speak with this voice; preserve timbre, accent, cadence and pitch, never swap voices)')
@@ -707,6 +790,7 @@ class AutoFilm:
                 if phase=='outline':self.make_outline(p,j)
                 elif phase=='scripts':self.write_scenes(p,j)
                 elif phase=='references':
+                    if any(a.get('reference_correction_failed') for a in j['assets']):raise ValueError('Correct the rejected cast reference before continuing; no media submitted.')
                     a=next((a for a in j['assets'] if not a.get('sheet') or not a.get('review')),None)
                     if a:
                         if not a.get('sheet'):self.reference(p,j,a)

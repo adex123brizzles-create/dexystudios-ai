@@ -29,7 +29,7 @@ class AutoFilmTests(unittest.TestCase):
         system=req['messages'][0]['content'];data=json.loads(req['messages'][1]['content'][0]['text'])
         self.plan_calls+=1
         if 'full story with beginning' in system:
-            return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door'],assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next(x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),requires_original=True)],description='A mystery',tags=['film']))
+            return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door'],assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film']))
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
         if 'exactly one for every requested' in system:
             return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',location=self.locations[x['number']-1],story_time=self.story_times[x['number']-1],ending_location=self.locations[x['number']-1],ending_story_time=self.story_times[x['number']-1],transition_reason='Direct continuation',continuation=x['number']>1) for x in data['requested_clips']]})
@@ -135,6 +135,74 @@ class AutoFilmTests(unittest.TestCase):
         j=self.af.action(self.p,'reconcile-rejected-reference',{'id':j['id'],'confirm':True});self.assertEqual(j['state'],'paused');self.assertIsNone(j['inflight']);self.assertEqual(j['spent_estimate'],.045);self.assertEqual(j['images_done'],2);self.assertEqual(self.calls,[])
         j.update(state='uncertain',inflight={'kind':'image'},error='Unconfirmed provider call');self.af.save(self.p,j,False)
         with self.assertRaises(ValueError):self.af.action(self.p,'reconcile-rejected-reference',{'id':j['id'],'confirm':True})
+
+    def test_explicit_new_dexy_face_overrides_old_named_catalogue(self):
+        new=self.p/'Media'/'Phone portrait.jpg'
+        Image.new('RGB',(100,100),'#505050').save(new)
+        j=self.create(references=[new.name]);j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(self.calls[0],('image',(new.name,)))
+        self.assertTrue(all(new.name in c[2] and self.original.name not in c[2] for c in self.calls if c[0]=='video'))
+        self.assertEqual(s.memory(self.library)['Dexy'],[self.original.name])
+
+    def test_only_project_image_is_used_even_without_checkbox(self):
+        new=self.p/'Media'/'Phone portrait.jpg'
+        Image.new('RGB',(100,100),'#505050').save(new)
+        j=self.create()
+        self.assertTrue(all(r['project']==self.p.name for r in j['catalog']))
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(self.calls[0],('image',(new.name,)))
+
+    def test_replace_cast_reference_preserves_history_and_budget(self):
+        new=self.p/'Media'/'New face.jpg'
+        j=self.create()
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j);self.af.write_scenes(self.p,j)
+        Image.new('RGB',(100,100),'#505050').save(new)
+        a=j['assets'][0]
+        with patch.object(s,'director_image',side_effect=self.image):self.af.reference(self.p,j,a)
+        old_sheet=a['sheet'];old_spend=j['spent_estimate']
+        j.update(state='paused');self.af.save(self.p,j,False)
+        j=self.af.action(self.p,'replace-cast-reference',{'id':j['id'],'asset_id':a['id'],'file':new.name,'correction':'No earrings or ear studs in any shot.','confirm':True})
+        a=j['assets'][0]
+        self.assertEqual(a['originals'],[new.name]);self.assertEqual(a['voices'],[]);self.assertIsNone(a['sheet'])
+        self.assertEqual(a['reference_history'][0]['sheet'],old_sheet);self.assertTrue(s.target(self.p,old_sheet).exists())
+        self.assertEqual(j['spent_estimate'],old_spend);self.assertEqual(j['state'],'paused')
+        captured=[]
+        def image(p,item,key):
+            captured.append(item)
+            return self.image(p,item,key)
+        with patch.object(s,'director_image',side_effect=image):self.af.reference(self.p,j,a)
+        self.assertEqual(captured[0]['references'],[new.name])
+        self.assertIn('No earrings or ear studs',captured[0]['prompt'])
+        a['use_sheet']=True;a['review']={'pass':True,'score':95,'reason':'Correct'}
+        imgs,_,mapping,*_=self.af.render_refs(self.p,j,j['scenes'][0],compact=True)
+        self.assertIn(new.name,imgs);self.assertNotIn(old_sheet,imgs);self.assertNotIn(self.original.name,imgs)
+        self.assertIn('No earrings or ear studs',' '.join(mapping))
+        j['scenes'][0]['takes']=[{'task_id':'already-submitted'}];self.af.save(self.p,j,False)
+        with self.assertRaisesRegex(ValueError,'before video submission'):
+            self.af.action(self.p,'replace-cast-reference',{'id':j['id'],'asset_id':a['id'],'file':new.name,'correction':'No earrings','confirm':True})
+
+    def test_earring_only_edit_preserves_accepted_sheet_and_does_not_render_old_image(self):
+        j=self.create()
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j);self.af.write_scenes(self.p,j)
+        a=j['assets'][0]
+        with patch.object(s,'director_image',side_effect=self.image):self.af.reference(self.p,j,a)
+        a.update(use_sheet=True,review={'pass':True,'score':94,'reason':'Accepted'})
+        previous=a['sheet'];j.update(state='paused');self.af.save(self.p,j,False)
+        j=self.af.action(self.p,'correct-cast-appearance',{'id':j['id'],'asset_id':a['id'],'correction':'No earrings; preserve everything else.','confirm':True})
+        a=j['assets'][0];self.assertEqual(a['sheet_edit_source'],previous);self.assertEqual(a['reference_history'][0]['sheet'],previous)
+        captured=[]
+        def image(p,item,key):
+            captured.append(item)
+            return self.image(p,item,key)
+        with patch.object(s,'director_image',side_effect=image):self.af.reference(self.p,j,a)
+        self.assertEqual(captured[0]['references'],[previous])
+        self.assertIn('Change ONLY',captured[0]['prompt'])
+        a['use_sheet']=True;a['review']={'pass':True,'score':95,'reason':'Correct'}
+        imgs,_,mapping,*_=self.af.render_refs(self.p,j,j['scenes'][0])
+        self.assertEqual(imgs,[a['sheet']]);self.assertIn('No earrings',' '.join(mapping))
+        self.assertTrue(s.target(self.p,previous).exists())
 
     def test_end_to_end_cast_and_actual_extension(self):
         self.create();j=self.execute()
