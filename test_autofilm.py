@@ -71,6 +71,47 @@ class AutoFilmTests(unittest.TestCase):
             stack.enter_context(patch.object(s.PUBLISHER,'register_finished',return_value=j['id']))
             s.ACTIVE[self.p.name]=j['id'];self.af.worker(self.p,j['id'])
         return self.af.read(self.p)
+    def test_legacy_paused_four_clip_draft_is_repaired_in_small_batches(self):
+        j=self.create(duration=120,budget=60.0)
+        # Reproduce an existing journal after outline, draft and failed critique.
+        j.update(phase='scripts',state='paused',text_calls=3,title='Who wants the stone?',story='A crowd learns mercy.',visual_style='Cinematic realism',beats=['Accusation','Memory','Truth','Mercy'])
+        j['assets']=[{'id':'A1','name':'Dexy','kind':'character','appearance':'Exact original face','source':None,'originals':[],'sheet':None,'voices':[]}]
+        draft=[dict(number=n,title='Clip '+str(n),cast_assets=['A1'],speakers=[],dialogue='',prompt='Dexy looks around the multicultural crowd and calmly extends the stone, realistic cinematic acting.',ending='Dexy looks at the crowd',location='Shopping street',story_time='Afternoon',transition_reason='Direct continuation',continuation=n>1) for n in range(1,5)]
+        j['scene_draft']={'scenes':draft};j['error']='AI returned incomplete or oversized production text.';self.af.save(self.p,j,False)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        requests=[]
+        def request(req,key,timeout):
+            payload=json.loads(req['messages'][1]['content'][0]['text']);requests.append(payload)
+            result=json.loads(json.dumps(payload['draft']))
+            if len(requests)==1:result['scenes'][0].pop('location')
+            if len(requests)==2:self.assertIn('Clip 1 location',payload['validation_error'])
+            return json.dumps(result)
+        with patch.object(s,'director_request',side_effect=request):
+            self.af.write_scenes(self.p,j)
+            self.assertEqual([r['number'] for r in j['scenes']],[1,2]);self.assertEqual([r['number'] for r in j['scene_draft']['scenes']],[3,4])
+            self.af.write_scenes(self.p,j)
+        self.assertEqual([r['number'] for r in j['scenes']],[1,2,3,4]);self.assertEqual(j['phase'],'references')
+        self.assertEqual([len(x['requested_clips']) for x in requests],[2,2,2]);self.assertNotIn('scene_draft',j)
+        self.assertEqual(j['spent_estimate'],0);self.assertEqual(j['text_calls'],6)
+        self.assertEqual(self.calls,[])
+
+    def test_persistent_malformed_critic_is_bounded_and_actionable(self):
+        j=self.create()
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j)
+        def request(req,key,timeout):
+            if 'corrected JSON scenes' in req['messages'][0]['content']:
+                data=json.loads(req['messages'][1]['content'][0]['text']);result=data['draft'];result['scenes'][0]['prompt']='x'*7000;return json.dumps(result)
+            return self.request(req,key,timeout)
+        with patch.object(s,'director_request',side_effect=request):
+            with self.assertRaisesRegex(ValueError,'Clip 1 prompt.*7000 characters'):self.af.write_scenes(self.p,j)
+        self.assertEqual(j['text_calls'],4);self.assertEqual(j['spent_estimate'],0);self.assertEqual(j['scenes'],[]);self.assertIn('scene_draft',j)
+
+    def test_multicultural_scene_can_keep_eight_named_references(self):
+        j=self.create();j.update(visual_style='Photorealistic',assets=[{'id':'A'+str(n),'name':'Actor'+str(n),'kind':'character','source':None,'appearance':'Distinctive wardrobe'} for n in range(1,9)])
+        row=dict(number=1,title='Crowd',cast_assets=[a['id'] for a in j['assets']],speakers=[],dialogue='',prompt='Eight distinct actors form a quiet crowd around the central character, with all identities clearly preserved.',ending='Crowd stands still',location='City street',story_time='Afternoon',transition_reason='Opening shot',continuation=False)
+        result=self.af.validate_scenes(j,{'scenes':[row]},0,1,None)
+        self.assertEqual(len(result[0]['cast_assets']),8)
+
     def test_end_to_end_cast_and_actual_extension(self):
         self.create();j=self.execute()
         self.assertEqual(j['state'],'done',j.get('error'))
