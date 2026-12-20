@@ -960,7 +960,7 @@ def production_status(p, jobs=None, history=None, include_wallet=False):
     return {'clips':list(rows.values()),'next_step':next_step,'wallet':wallet,
             'note':'Dependency checks use saved file lineage, not visual inspection. Fresh scenes may still need a character, voice, or story continuity review. No paid work is started.'}
 
-def check_current_sources(p,names,assembly=False):
+def check_current_sources(p,names,assembly=False,draft_stale=()):
     # Before paid submission or assembly, reject a known superseded/rejected
     # source or a stale selected parent. Unknown imported files are allowed.
     names=set(x for x in names if isinstance(x,str) and Path(x).suffix.lower() in e.VIDEO)
@@ -973,7 +973,7 @@ def check_current_sources(p,names,assembly=False):
         parent=states.get(n,{})
         if review['status'].get(tid) in ('rejected','superseded') or (parent.get('selection')=='user approved' and parent.get('task_id')!=tid):
             raise ValueError(f'Clip {n} uses a rejected or superseded take. Select its currently approved source and request a new review before '+('assembly.' if assembly else 'rendering.'))
-        if parent.get('task_id')==tid and parent.get('state')=='stale':
+        if parent.get('task_id')==tid and parent.get('state')=='stale' and not (assembly and saved_clip(p,tid,record) in draft_stale):
             raise ValueError(f'Clip {n} depends on superseded footage. Repair its continuity before '+('assembly.' if assembly else 'rendering.'))
 
 def status_message(status):
@@ -3380,7 +3380,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.5.9';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.0';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3421,7 +3421,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.5.9'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.0'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':

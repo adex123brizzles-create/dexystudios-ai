@@ -329,12 +329,68 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(videos[1][1],videos[2][1])
         self.assertIn('Face changed',videos[2][3])
         self.assertEqual(len(j['scenes'][1]['takes']),2)
-    def test_persistent_identity_failure_stops_before_next_clip(self):
+    def test_persistent_identity_failure_finishes_flagged_review_cut_safely(self):
         self.clip_reviews=[{'pass':False,'score':30,'reason':'Wrong face'},{'pass':False,'score':35,'reason':'Wrong face again'}]
         self.create();j=self.execute()
-        self.assertEqual(j['state'],'paused');self.assertEqual(j['scenes'][0]['state'],'needs_review')
-        self.assertEqual(len([x for x in self.calls if x[0]=='video']),2)
-        self.assertEqual(j['scenes'][1]['state'],'pending')
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(j['scenes'][0]['state'],'provisional')
+        videos=[x for x in self.calls if x[0]=='video']
+        self.assertEqual(len(videos),3);self.assertIsNone(videos[-1][1])
+        self.assertEqual(j['scenes'][1]['state'],'done')
+        self.assertTrue(j['review_required']);self.assertFalse(j['partial_cut']);self.assertNotIn('publisher_id',j)
+        self.assertEqual([x['number'] for x in af.review_items(j)],[1,2])
+        self.assertIn('Wrong face',af.review_items(j)[0]['reason']);self.assertTrue(s.target(self.p,j['movie']).exists())
+
+    def test_post_draft_retake_keeps_original_movie_and_reassembles(self):
+        self.clip_reviews=[{'pass':False,'score':30,'reason':'Wrong face'},{'pass':False,'score':35,'reason':'Wrong face again'}]
+        self.create();j=self.execute();old=j['movie']
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'retry-draft-clip',{'id':j['id'],'number':1,'confirm':True,'correction':'Exact face.'})
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(j['scenes'][0]['state'],'done')
+        self.assertNotEqual(j['movie'],old);self.assertTrue(s.target(self.p,old).exists());self.assertEqual(j['movie_versions'][0]['file'],old)
+        self.assertEqual([x['number'] for x in af.review_items(j)],[2])
+        self.assertNotIn('publisher_id',j)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'retry-draft-clip',{'id':j['id'],'number':2,'confirm':True,'correction':'Match the corrected previous clip.'})
+        j=self.execute();self.assertEqual(j['state'],'done',j.get('error'));self.assertFalse(j['review_required'])
+        self.assertEqual(len(j['movie_versions']),2);self.assertEqual(j['publisher_id'],j['id'])
+
+    def test_confirmed_failed_clip_keeps_rendering_and_labels_partial_cut(self):
+        self.create()
+        j=self.execute(status=lambda key,tid:{'status':'failed' if tid in ('task-2','task-3') else 'done'},info=lambda path:{'duration':30,'fps':25,'audio':True})
+        self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(j['scenes'][0]['state'],'missing');self.assertEqual(j['scenes'][1]['state'],'done')
+        self.assertTrue(j['partial_cut']);self.assertTrue(j['review_required']);self.assertNotIn('publisher_id',j)
+        self.assertIn('missing',af.review_items(j)[0]['reason'].lower())
+        self.assertEqual(j['actual_duration'],30)
+        videos=[v for v in self.calls if v[0]=='video'];self.assertEqual(len(videos),3);self.assertIsNone(videos[-1][1])
+
+    def test_existing_rejected_location_falls_back_to_written_reference(self):
+        j=self.create()
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j);self.af.write_scenes(self.p,j)
+        room={'id':'A2','name':'Workplace Break Room','kind':'location','appearance':'Quiet break room, cream wall and tables','originals':[],'voices':[],'source':None,'requires_original':False,'use_sheet':False,'review':{'pass':False,'score':61,'reason':'Incorrect number of chairs'}}
+        with patch.object(s,'director_image',side_effect=self.image):
+            room['sheet']=self.image(self.p,{'references':[]},'offline')
+        j['assets'].append(room);j['scenes'][0]['cast_assets'].append('A2')
+        j.update(state='paused');self.af.save(self.p,j,False)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertTrue(j['assets'][1]['text_only'])
+        self.assertIn('Workplace Break Room',j['assets'][1]['reference_note'])
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertIn('written visual reference',videos[0][3]);self.assertNotIn(room['sheet'],videos[0][2])
+
+    def test_current_project_crowd_direction_uses_text_for_50_anonymous_extras(self):
+        j=self.create()
+        with patch.object(s,'director_request',side_effect=self.request):self.af.make_outline(self.p,j);self.af.write_scenes(self.p,j)
+        j['assets'].append({'id':'A2','name':'The Crowd','kind':'character','appearance':'Multicultural anonymous bystanders','originals':[],'voices':[],'source':None,'requires_original':False,'sheet':None})
+        j['scenes'][0]['cast_assets'].append('A2')
+        j.update(state='paused');self.af.save(self.p,j,False)
+        j=self.af.action(self.p,'set-crowd-size',{'id':j['id'],'count':50})
+        self.assertEqual(j['crowd_size'],50);self.assertEqual(j['spent_estimate'],0)
+        with patch.object(self.af,'start'):j=self.af.action(self.p,'resume',{'id':j['id']})
+        j=self.execute();self.assertEqual(j['state'],'done',j.get('error'))
+        self.assertEqual(len([v for v in self.calls if v[0]=='image']),1)
+        video=[v for v in self.calls if v[0]=='video'][0]
+        self.assertIn('approximately 50 diverse people',video[3]);self.assertIn('Do not insert this crowd into private flashbacks',video[3]);self.assertIn('anonymous extras only',video[3])
     def test_ambiguous_submission_not_retried(self):
         self.create()
         def fail(*a,**kw):raise TimeoutError('Unconfirmed provider call')
@@ -387,13 +443,15 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(self.voice_calls,[])
         self.assertEqual(j['assets'][0]['voices'],[old.name]);self.assertNotIn('voice_lock',j['assets'][0])
         for v in [x for x in self.calls if x[0]=='video']:self.assertEqual(v[4],[old.name])
-    def test_uncertain_speaker_retakes_then_pauses_without_wrong_sample(self):
+    def test_uncertain_speaker_flags_clip_but_locks_later_accepted_voice(self):
         self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
         self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}] for _ in range(2)]
         self.create();j=self.execute()
-        self.assertEqual(j['state'],'paused');self.assertEqual(j['scenes'][1]['state'],'pending')
-        self.assertEqual(j['assets'][0]['voices'],[]);self.assertEqual(list((self.p/'Voices').glob('*.wav')),[])
-        self.assertEqual(len(self.voice_calls),2);self.assertEqual(len([v for v in self.calls if v[0]=='video']),2)
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(j['scenes'][0]['state'],'provisional');self.assertEqual(j['scenes'][1]['state'],'done')
+        self.assertEqual(j['assets'][0]['voice_lock']['source_clip'],2)
+        self.assertEqual(len(list((self.p/'Voices').glob('*.wav'))),1)
+        self.assertEqual(len(self.voice_calls),3);self.assertEqual(len([v for v in self.calls if v[0]=='video']),3)
+        self.assertTrue(j['review_required'])
     def test_bad_first_voice_retake_uses_accepted_take_only(self):
         self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
         self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}]]
