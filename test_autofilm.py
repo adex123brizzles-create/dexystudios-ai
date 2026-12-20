@@ -29,7 +29,7 @@ class AutoFilmTests(unittest.TestCase):
         system=req['messages'][0]['content'];data=json.loads(req['messages'][1]['content'][0]['text'])
         self.plan_calls+=1
         if 'full story with beginning' in system:
-            return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door'],assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film']))
+            return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door']+['Continue through the door']*(len(data['clip_durations'])-2),assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next((x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),None),requires_original=True)],description='A mystery',tags=['film']))
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
         if 'exactly one for every requested' in system:
             return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',location=self.locations[x['number']-1],story_time=self.story_times[x['number']-1],ending_location=self.locations[x['number']-1],ending_story_time=self.story_times[x['number']-1],transition_reason='Direct continuation',continuation=x['number']>1) for x in data['requested_clips']]})
@@ -429,6 +429,26 @@ class AutoFilmTests(unittest.TestCase):
         self.assertIn('Dexy LOCKED voice: @Audio1',videos[1][3])
         self.assertEqual(s.e.voice_duration(self.p/'Voices'/lock['file']),3)
         self.assertIn(lock['file'],s.memory(self.p)['Dexy'])
+    def test_multiple_native_extensions_reuse_same_master_face_sheet_and_voice(self):
+        self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand what happened.','Dexy: We must go together now.']
+        self.locations=['Hallway']*3;self.story_times=['Night one']*3
+        self.create(duration=90);j=self.execute(info=lambda path:dict(self.info(path),duration=90 if 'AutoFilm ' in path.name or '.autofilm-' in path.name else 30))
+        self.assertEqual(j['state'],'done',j.get('error'))
+        a=j['assets'][0];lock=a['voice_lock']
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(len(videos),3)
+        self.assertEqual([v[1] for v in videos],[None,j['scenes'][0]['file'],j['scenes'][1]['file']])
+        for v in videos:
+            self.assertEqual(v[2],a['originals'][:2]+[a['sheet']])
+        self.assertEqual(videos[0][4],[])
+        for v in videos[1:]:
+            self.assertEqual(v[4],[lock['file']])
+            self.assertIn('MASTER REFERENCE PRIORITY',v[3])
+            self.assertIn('not a softened or distorted copy of the preceding video',v[3])
+            self.assertIn('not any vocal drift from @Video1',v[3])
+        self.assertEqual(lock['source_clip'],1)
+        self.assertEqual(len(self.voice_calls),1)
+        self.assertEqual(len([v for v in self.calls if v[0]=='image']),1)
     def test_silent_intro_locks_only_first_speaking_clip(self):
         self.dialogues=['','Dexy: I have been waiting for this moment.']
         self.create();j=self.execute()

@@ -42,10 +42,24 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(job['state'],'done',job.get('error'))
         self.assertEqual([x[0] for x in self.calls],['source.mp4','Clip 7.mp4','Clip 8.mp4'])
         self.assertTrue(all(x[1]==['actor.png'] for x in self.calls))
+        self.assertTrue(all('MASTER REFERENCE PRIORITY' in x[2] and 'identity drift or voice drift' in x[2] for x in self.calls))
         self.assertTrue(all('FINAL ASSEMBLY' not in x[2] for x in self.calls))
         self.assertEqual([r['file'] for r in job['scenes']],['Clip 7.mp4','Clip 8.mp4','Clip 9.mp4'])
         self.assertTrue((self.p/'Media'/'assembled.mp4').is_file())
         self.assertAlmostEqual(job['spent_estimate'],job['estimated_cap'])
+    def test_provider_native_extension_payload_contains_source_images_and_audio(self):
+        source=self.p/'Media'/'source.mp4';image=self.p/'Media'/'actor.png';voice=self.p/'Voices'/'voice.wav'
+        voice.write_bytes(b'fake WAV')
+        receipt={}
+        with patch.object(s.e,'voice_duration',return_value=3),patch.object(s.e,'argo_video_upload',return_value={'url':'https://example.test/clip.mp4'}),patch.object(s.e,'argo_upload',return_value={'url':'https://example.test/master.png'}),patch.object(s.e,'argo_audio_upload',return_value={'url':'https://example.test/master.wav'}),patch.object(s.e,'api',return_value={'request_id':'offline-extension'}) as api:
+            tid=s.e.submit_extension('offline',source,'Preserve master identity and voice.',30,'480p',context_seconds=30,refs=[image],audio_refs=[voice],receipt=receipt)
+        self.assertEqual(tid,'offline-extension')
+        body=api.call_args.args[3]
+        self.assertEqual(body['omni_reference_task_type'],'extend')
+        self.assertEqual(body['reference_videos'],[{'url':'https://example.test/clip.mp4'}])
+        self.assertEqual(body['reference_images'],[{'url':'https://example.test/master.png'}])
+        self.assertEqual(body['reference_audios'],[{'url':'https://example.test/master.wav'}])
+        self.assertEqual([receipt[k] for k in ('video_count','image_count','audio_count')],[1,1,1])
     def test_approval_and_source_required(self):
         with self.assertRaises(ValueError):s.production_action(self.p,'start',self.payload)
         with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,source=None))
