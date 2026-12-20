@@ -1,0 +1,12 @@
+const assert=require('node:assert/strict'),fs=require('node:fs');
+const html=fs.readFileSync(__dirname+'/studio.html','utf8');
+const start=html.indexOf('<section class="page home active" id="home">'),end=html.indexOf('<section class="page ',start+20),home=html.slice(start,end);
+const hero=home.indexOf('class="studio-hero"'),video=home.indexOf('class="showcase-video"'),composer=home.indexOf('data-composer="home"'),projects=home.indexOf('class="home-projects"'),rail=home.indexOf('class="spaces-grid home-project-rail"'),tools=home.indexOf('class="home-tools"'),autofilm=home.indexOf('class="studio-shortcut autofilm"'),inspiration=home.indexOf('id="creativeGrid"');
+assert.ok(hero<video&&video<composer&&composer<projects&&projects<rail&&rail<tools&&tools<autofilm&&autofilm<inspiration);
+assert.match(home,/<div class="studio-hero-copy"><h1>AI Director<\/h1>[\s\S]*?data-composer="home"/);
+assert.equal((home.match(/data-composer="home"/g)||[]).length,1);
+assert.ok(!home.slice(composer,projects).includes('data-page="autofilm"'));
+assert.match(html,/#home \.home-project-rail\{[^}]*grid-auto-flow:column[^}]*overflow-x:auto[^}]*scroll-snap-type:x proximity/);
+assert.match(html,/#home \.home-project-rail \.project-card \.space\{touch-action:pan-x pan-y\}/);
+for(const id of ['spaces','projectCount','projectSearch','refreshProjects','projectTrash','showcaseManage','showcasePause','newSpace','creativeGrid'])assert.equal((home.match(new RegExp('id="'+id+'"','g'))||[]).length,1,id);
+console.log('Director-first homepage layout and swipe rail regression tests passed.');
