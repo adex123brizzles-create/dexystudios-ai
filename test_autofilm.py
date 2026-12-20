@@ -1,5 +1,6 @@
 """Offline AutoFilm tests. No real provider requests or paid jobs."""
-import json, os, shutil, tempfile, unittest
+import json, os, shutil, tempfile, unittest, wave, math
+from array import array
 from pathlib import Path
 from unittest.mock import patch
 from contextlib import ExitStack
@@ -19,7 +20,7 @@ class AutoFilmTests(unittest.TestCase):
         self.original=self.library/'Media'/'Dexy Original.png'
         Image.new('RGB',(100,100),'#826749').save(self.original)
         s.remember(self.library,'Dexy',[self.original.name])
-        self.calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0
+        self.calls=[];self.clip_reviews=[];self.image_reviews=[];self.plan_calls=0;self.dialogues=['',''];self.voice_calls=[];self.voice_results=[]
         self.payload=dict(brief='Produce a one-minute supernatural movie starring Dexy.',duration=60,resolution='480p',ratio='16:9',retakes=1,continuity='all',budget=45.0,confirm=True,prepare_publisher=True)
     def create(self,**kw):
         with patch.object(self.af,'start'):
@@ -31,7 +32,7 @@ class AutoFilmTests(unittest.TestCase):
             return json.dumps(dict(title='The Lost Key',logline='A key reveals a secret.',story='Dexy finds a mysterious key and opens the locked door.',visual_style='cinematic naturalistic',beats=['Find the key','Open the door'],assets=[dict(name='Dexy',kind='character',appearance='Dark complexion, original face, cream shirt',catalogue_id=next(x['id'] for x in data['catalogue'] if x['alias']=='Dexy'),requires_original=True)],description='A mystery',tags=['film']))
         if 'corrected JSON scenes' in system:return json.dumps(data['draft'])
         if 'exactly one for every requested' in system:
-            return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],dialogue='',prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',continuation=x['number']>1) for x in data['requested_clips']]})
+            return json.dumps({'scenes':[dict(number=x['number'],title=x['beat'],cast_assets=['A1'],speakers=['A1'] if self.dialogues[x['number']-1] else [],dialogue=self.dialogues[x['number']-1],prompt='Dexy cautiously walks through the hallway holding the old key, looking into the shadows. Cinematic realistic action.',ending='Dexy looks at the door',continuation=x['number']>1) for x in data['requested_clips']]})
         if 'Examine only supplied stills' in system:return json.dumps(self.image_reviews.pop(0) if self.image_reviews else dict(pass_=True,score=95,reason='Consistent reference').__or__({'pass':True}))
         if 'strict visual continuity supervisor' in system:return json.dumps(self.clip_reviews.pop(0) if self.clip_reviews else {'pass':True,'score':92,'reason':'Visible identity consistent'})
         raise AssertionError(system)
@@ -40,19 +41,29 @@ class AutoFilmTests(unittest.TestCase):
         f=s.e.unique(p/'Media','Sheet','.png')
         Image.new('RGB',(100,100),'#826749').save(f);return f.name
     def submit(self,key,model,prompt,seconds,res,ratio,refs,mode,audio_refs,receipt):
-        self.calls.append(('video',None,[x.name for x in refs],prompt));return 'task-'+str(len(self.calls))
+        self.calls.append(('video',None,[x.name for x in refs],prompt,[x.name for x in audio_refs]));return 'task-'+str(len(self.calls))
     def extend(self,key,path,prompt,seconds,res,direction,context,refs,voices,generate_audio,receipt):
-        self.calls.append(('video',path.name,[x.name for x in refs],prompt));return 'task-'+str(len(self.calls))
+        self.calls.append(('video',path.name,[x.name for x in refs],prompt,[x.name for x in voices]));return 'task-'+str(len(self.calls))
     def info(self,path):
         return {'duration':60 if 'AutoFilm ' in path.name or '.autofilm-' in path.name else 30,'fps':25,'audio':True}
+    def voice_analysis(self,p,source,aliases,history,key,**kwargs):
+        self.voice_calls.append((source.name,list(aliases),kwargs))
+        if self.voice_results:return self.voice_results.pop(0),30
+        return [{'alias':name,'start':2+i*4,'end':5+i*4,'confirmed':True,'reason':'Clear spoken line corresponding to character dialogue'} for i,name in enumerate(aliases)],30
+    def voice_extract(self,source,start,end,out,clean=False):
+        with wave.open(str(out),'wb') as f:
+            f.setnchannels(1);f.setsampwidth(2);f.setframerate(24000)
+            data=array('h',(int(3000*math.sin(2*math.pi*220*i/24000)) for i in range(round(24000*(end-start)))))
+            f.writeframes(data.tobytes())
+        return out
     def execute(self,**overrides):
         j=self.af.read(self.p)
         def download(key,tid,out):out.write_bytes(b'fake valid video');return out
         def join(paths,out):out.write_bytes(b'fake joined video');return out
         def sample(path,count,td):return [(7,self.original),(15,self.original)]
         def frame(path,t,out):shutil.copyfile(self.original,out);return t
-        defaults=dict(director_request=self.request,director_image=self.image)
-        eng=dict(submit=self.submit,submit_extension=self.extend,status=lambda *a:{'status':'done'},download=download,copy_join=join,info=self.info,probe=lambda *a:[{'codec_type':'video','width':854,'height':480}],samples=sample,frame=frame,ff=lambda *a,**kw:None)
+        defaults=dict(director_request=self.request,director_image=self.image,identify_voice_segments=self.voice_analysis)
+        eng=dict(submit=self.submit,submit_extension=self.extend,status=lambda *a:{'status':'done'},download=download,copy_join=join,info=self.info,probe=lambda *a:[{'codec_type':'video','width':854,'height':480}],samples=sample,frame=frame,extract_voice=self.voice_extract,ff=lambda *a,**kw:None)
         eng.update(overrides)
         with ExitStack() as stack:
             for name,fn in defaults.items():stack.enter_context(patch.object(s,name,side_effect=fn))
@@ -110,6 +121,74 @@ class AutoFilmTests(unittest.TestCase):
         self.assertFalse(j['assets'][0]['use_sheet'])
         self.assertEqual(j['assets'][0]['sheet_attempts'],2)
         for v in [x for x in self.calls if x[0]=='video']:self.assertEqual(v[2],['Dexy Original.png'])
+    def test_first_speaking_take_voice_locked_and_reused(self):
+        self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand what happened.']
+        self.create();j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'))
+        a=j['assets'][0];lock=a['voice_lock']
+        self.assertEqual(lock['source_clip'],1)
+        self.assertEqual(lock['source_file'],j['scenes'][0]['file'])
+        self.assertEqual(len(self.voice_calls),1)
+        self.assertTrue(self.voice_calls[0][2]['strict'])
+        videos=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(videos[0][4],[])
+        self.assertEqual(videos[1][4],[lock['file']])
+        self.assertIn('Dexy LOCKED voice: @Audio1',videos[1][3])
+        self.assertEqual(s.e.voice_duration(self.p/'Voices'/lock['file']),3)
+        self.assertIn(lock['file'],s.memory(self.p)['Dexy'])
+    def test_silent_intro_locks_only_first_speaking_clip(self):
+        self.dialogues=['','Dexy: I have been waiting for this moment.']
+        self.create();j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(j['assets'][0]['voice_lock']['source_clip'],2)
+        self.assertEqual(len(self.voice_calls),1)
+        self.assertEqual(self.voice_calls[0][0],j['scenes'][1]['file'])
+    def test_existing_voice_is_never_replaced(self):
+        old=self.library/'Voices'/'Dexy original voice.wav';self.voice_extract(None,0,3,old)
+        s.remember(self.library,'Dexy',[old.name])
+        self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
+        self.create();j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(self.voice_calls,[])
+        self.assertEqual(j['assets'][0]['voices'],[old.name]);self.assertNotIn('voice_lock',j['assets'][0])
+        for v in [x for x in self.calls if x[0]=='video']:self.assertEqual(v[4],[old.name])
+    def test_uncertain_speaker_retakes_then_pauses_without_wrong_sample(self):
+        self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
+        self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}] for _ in range(2)]
+        self.create();j=self.execute()
+        self.assertEqual(j['state'],'paused');self.assertEqual(j['scenes'][1]['state'],'pending')
+        self.assertEqual(j['assets'][0]['voices'],[]);self.assertEqual(list((self.p/'Voices').glob('*.wav')),[])
+        self.assertEqual(len(self.voice_calls),2);self.assertEqual(len([v for v in self.calls if v[0]=='video']),2)
+    def test_bad_first_voice_retake_uses_accepted_take_only(self):
+        self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
+        self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':False,'reason':'Overlapping'}]]
+        self.create();j=self.execute()
+        self.assertEqual(j['state'],'done',j.get('error'));self.assertEqual(len(self.voice_calls),2)
+        self.assertEqual(j['assets'][0]['voice_lock']['source_task'],j['scenes'][0]['takes'][1]['task_id'])
+        self.assertEqual(j['assets'][0]['voice_lock']['source_file'],j['scenes'][0]['file'])
+        self.assertIn('No confidently isolated', [v for v in self.calls if v[0]=='video'][1][3])
+    def test_legacy_job_backfills_first_accepted_speech(self):
+        self.dialogues=['Dexy: I have been waiting for this moment.','Dexy: Now I understand.']
+        self.create();j=self.execute();self.assertEqual(j['state'],'done',j.get('error'))
+        old=j['assets'][0]['voice_lock']['file'];(self.p/'Voices'/old).unlink()
+        j['assets'][0]['voices']=[];j['assets'][0].pop('voice_lock')
+        j['scenes'][0]['takes'][0].pop('voice_analysis',None)
+        self.af.save(self.p,j);self.voice_calls=[]
+        with patch.object(s,'identify_voice_segments',side_effect=self.voice_analysis),patch.object(s.e,'info',side_effect=self.info),patch.object(s.e,'extract_voice',side_effect=self.voice_extract):
+            self.af.backfill_voices(self.p,j,1)
+        self.assertEqual(j['assets'][0]['voice_lock']['source_clip'],1);self.assertEqual(len(self.voice_calls),1)
+    def test_overlapping_two_speakers_never_commit_either_sample(self):
+        j=self.create();a1={'id':'A1','name':'Dexy','kind':'character','appearance':'Actor A','voices':[]};a2={'id':'A2','name':'Nicole','kind':'character','appearance':'Actor B','voices':[]}
+        j['assets']=[a1,a2];row={'number':1,'cast_assets':['A1','A2'],'speakers':['A1','A2'],'dialogue':'Dexy: Good morning. Nicole: I am fine.','prompt':'Two actors speak.'}
+        clip=self.p/'Media'/'first.mp4';clip.write_bytes(b'fake');take={'file':clip.name,'task_id':'task-voice','review':{'pass':True,'score':95,'reason':'Good'}}
+        self.voice_results=[[{'alias':'Dexy','start':2,'end':5,'confirmed':True},{'alias':'Nicole','start':3,'end':6,'confirmed':True}]]
+        with patch.object(s.e,'info',side_effect=self.info),patch.object(s,'identify_voice_segments',side_effect=self.voice_analysis):
+            self.assertFalse(self.af.lock_voices(self.p,j,row,take))
+        self.assertEqual(a1['voices'],[]);self.assertEqual(a2['voices'],[]);self.assertEqual(list((self.p/'Voices').glob('*.wav')),[])
+    def test_actual_ffmpeg_voice_sample_preserves_original(self):
+        clip=self.p/'Media'/'audio fixture.mp4';sample=self.p/'Voices'/'voice sample.wav'
+        s.e.ff(['-f','lavfi','-i','color=c=blue:s=320x180:r=25','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','5','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac',clip])
+        original=clip.read_bytes();s.e.extract_voice(clip,1,4,sample,False)
+        self.assertAlmostEqual(s.e.voice_duration(sample),3,delta=.03)
+        self.assertTrue(self.af.audible_wav(sample));self.assertEqual(original,clip.read_bytes())
     def test_real_ffmpeg_assembly(self):
         paths=[]
         for i in range(2):

@@ -2,7 +2,8 @@
 No browser session is required. Existing projects and original assets are never overwritten.
 Provider prices are estimates; text/vision requests have independent bounded counts.
 """
-import json, math, os, re, secrets, shutil, tempfile, threading, time
+import hashlib, json, math, os, re, secrets, shutil, tempfile, threading, time, wave
+from array import array
 from pathlib import Path
 
 MODEL='seedance-2.5'
@@ -19,6 +20,10 @@ natural acting, emotional stakes, tight pacing, no filler, and a satisfying earn
 Keep exact cast names, facial identity, complexion, height, physique, wardrobe, props, geography,
 lighting, voices and screen direction. No unrequested brands or unsupported advertising claims.
 Use supplied story and dialogue when present. Never invent a real person's reference photo.
+First speaking scene for every newly voiced character must provide a clean, continuous 2–3 second solo spoken line
+with the correct character visible if possible, no overlapping speaker, no prominent music and minimal background noise.
+Preserve explicitly supplied dialogue; if too short, use natural timing without inventing user-forbidden lines.
+Reuse that exact voice for the rest of the film; do not generate a different voice for later scenes.
 """
 def string(v,limit,minimum=1):
     if not isinstance(v,str) or not minimum<=len(v.strip())<=limit:raise ValueError('AI returned incomplete or oversized production text.')
@@ -47,6 +52,7 @@ class AutoFilm:
         j=self.read(p)
         if not j:return None
         return {**{k:j.get(k) for k in ('id','state','phase','message','title','durations','images_done','spent_estimate','budget','pause_requested')},
+                'voice_count':sum(bool(a.get('voices')) for a in j.get('assets',[])),
                 'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'takes':[None]*len(r['takes'])} for r in j['scenes']]}
     def save(self,p,j,worker=True):
         with self.s.LOCK:
@@ -173,7 +179,7 @@ class AutoFilm:
         j['spent_estimate']=round(j['spent_estimate']+amount,4)
         if kind in ('planning','review'):
             # Fixed bounded number of text/vision calls. Their actual provider charges are separate.
-            if j['text_calls']>=5+math.ceil(len(j['durations'])/6)*2+len(j['durations'])*(j['retakes']+2)*2+MAX_ASSETS*2:raise ValueError('AI analysis call limit reached.')
+            if j['text_calls']>=5+math.ceil(len(j['durations'])/6)*2+len(j['durations'])*(j['retakes']+2)*4+MAX_ASSETS*3:raise ValueError('AI analysis call limit reached.')
             j['text_calls']+=1
         j['inflight']={'kind':kind,'at':time.time()};self.save(p,j)
     def text(self,p,j,system,payload,images=(),maximum=5000,kind='planning'):
@@ -217,10 +223,10 @@ class AutoFilm:
     def write_scenes(self,p,j):
         start=len(j['scenes']);end=min(start+6,len(j['durations']))
         prev=j['scenes'][-1] if start else None
-        obj=j.get("scene_draft") or self.text(p,j,"Return JSON scenes, exactly one for every requested numbered clip, with number, title, cast_assets (array of the exact A IDs of all and ONLY characters, locations and products visibly present), dialogue (exact words and speaker), prompt (complete timed cinematic action and acting directions), ending (precise final visual pose/location for continuity), continuation (boolean: true only for the same continuous action as prior clip). Include shot-by-shot timing for exact duration, camera direction, emotional expression and sound design; no black frame, no repeated footage. Preserve supplied dialogue, wardrobe, real-world physical logic, realistic reactions and story payoff. Do not assign speech to an absent character. For ads use product appearance and truthful copy.",{'brief':j['brief'][:18000],'title':j['title'],'story':j['story'],'style':j['visual_style'],'assets':[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']],'previous_scene':{k:prev[k] for k in ('number','prompt','ending')} if prev else None,'requested_clips':[{'number':i+1,'seconds':j['durations'][i],'beat':j['beats'][i]} for i in range(start,end)],'remaining_beats':j['beats'][end:end+3]},maximum=8500)
+        obj=j.get("scene_draft") or self.text(p,j,"Return JSON scenes, exactly one for every requested numbered clip, with number, title, cast_assets (array of exact A IDs of all and only characters, products and locations visibly present or performing audible dialogue/voiceover), speakers (array of exact A IDs of character assets who actually speak, including offscreen dialogue; [] for silent scenes), dialogue (exact words, each labeled with the speaker name followed by a colon), prompt (complete timed cinematic action and acting directions), ending (precise final visual pose/location for continuity), continuation (boolean: true only for the same continuous action as prior clip). Include shot-by-shot timing for exact duration, camera direction, emotional expression and sound design; no black frame, no repeated footage. Preserve supplied dialogue, wardrobe, real-world physical logic, realistic reactions and story payoff. Do not assign speech to an absent character. For ads use product appearance and truthful copy.",{'brief':j['brief'][:18000],'title':j['title'],'story':j['story'],'style':j['visual_style'],'assets':[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']],'previous_scene':{k:prev[k] for k in ('number','prompt','ending')} if prev else None,'requested_clips':[{'number':i+1,'seconds':j['durations'][i],'beat':j['beats'][i]} for i in range(start,end)],'remaining_beats':j['beats'][end:end+3]},maximum=8500)
         if not j.get('scene_draft'):
             j['scene_draft']=obj;self.save(p,j)
-        obj=self.text(p,j,"Act as an independent script critic and continuity supervisor. Return corrected JSON scenes in the SAME schema and order as the draft. Check for plot holes, repeated or omitted action, unrealistic dialogue, robotic delivery, inconsistent character names, wrong casting, wardrobe, location, screen direction, pacing, abrupt endings and continuity. Preserve user dialogue when explicitly supplied. Make corrections directly. Each scene must preserve exact number, duration and valid A asset IDs. No explanatory prose.",{'story':j['story'],'style':j['visual_style'],'assets':[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']],'prior_ending':prev['ending'] if prev else None,'draft':obj,'requested_clips':[{'number':i+1,'seconds':j['durations'][i],'beat':j['beats'][i]} for i in range(start,end)]},maximum=8500)
+        obj=self.text(p,j,"Act as an independent script critic and continuity supervisor. Return corrected JSON scenes in the SAME schema and order as the draft. Check for plot holes, repeated or omitted action, unrealistic dialogue, robotic delivery, inconsistent character names, wrong casting, wardrobe, location, screen direction, pacing, abrupt endings and continuity. Preserve user dialogue when explicitly supplied. Make corrections directly. Each scene must preserve exact number, duration and valid A asset IDs. Ensure speakers contains every speaking character ID, no silent character IDs, and labels every line with the exact character name. Ensure first-speaking lines have at least 2–3 clean solo seconds without other voices or loud music. No explanatory prose.",{'story':j['story'],'style':j['visual_style'],'assets':[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']],'prior_ending':prev['ending'] if prev else None,'draft':obj,'requested_clips':[{'number':i+1,'seconds':j['durations'][i],'beat':j['beats'][i]} for i in range(start,end)]},maximum=8500)
         rows=obj.get('scenes')
         if not isinstance(rows,list) or len(rows)!=end-start:raise ValueError('Incomplete screenplay batch. No video generation started.')
         clean=[];ids={a['id'] for a in j['assets']}
@@ -232,7 +238,10 @@ class AutoFilm:
             for asset in j['assets']:
                 if asset['kind']=='character' and re.search(r'(?<!\w)'+re.escape(asset['name'])+r'(?!\w)',prompt,re.I) and asset['id'] not in cast:
                     raise ValueError('Clip '+str(i+1)+' mentions '+asset['name']+' in action without its locked cast reference. Screenplay needs correction.')
-            clean.append(dict(number=i+1,title=string(r.get('title'),160),prompt=prompt,dialogue=dialogue,ending=string(r.get('ending'),1000),cast_assets=cast,continuation=r['continuation'],seconds=j['durations'][i],state='pending',takes=[]))
+            candidate=dict(number=i+1,title=string(r.get('title'),160),prompt=prompt,dialogue=dialogue,ending=string(r.get('ending'),1000),cast_assets=cast,continuation=r['continuation'],seconds=j['durations'][i],state='pending',takes=[])
+            if 'speakers' in r:candidate['speakers']=r['speakers']
+            candidate['speakers']=self.speaker_ids(j,candidate)
+            clean.append(candidate)
         j['scenes'].extend(clean);j.pop('scene_draft',None)
         if len(j['scenes'])==len(j['durations']):
             used={aid for row in j['scenes'] for aid in row['cast_assets']}
@@ -286,8 +295,123 @@ class AutoFilm:
     def verdict(result):
         if not isinstance(result,dict) or type(result.get('pass')) is not bool or type(result.get('score')) is not int or not 0<=result['score']<=100:raise ValueError('AI quality review returned an invalid verdict.')
         return {'pass':result['pass'],'score':result['score'],'reason':string(result.get('reason'),1000,1)}
+    @staticmethod
+    def has_dialogue(row):
+        return bool(row.get('dialogue','').strip()) and not re.fullmatch(r'(?i)\s*(?:none|no dialogue|silent|n/a|no spoken dialogue|no speech)(?:[.!]|[;—–:-]\s*(?:natural|ambient|nonverbal|music|sound effects|no narration)[^\n]*)?\s*',row['dialogue'])
+    def speaker_ids(self,j,row):
+        chars={a['id']:a for a in j['assets'] if a['kind']=='character' and a['id'] in row['cast_assets']}
+        dialogue=row.get('dialogue','')
+        named=[aid for aid,a in chars.items() if re.search(r'(?im)(?<!\w)'+re.escape(a['name'])+r'\s*(?:\([^\n)]{1,50}\))?\s*:',dialogue)]
+        if 'speakers' in row:
+            speakers=row['speakers']
+            if not isinstance(speakers,list) or any(not isinstance(a,str) or a not in chars for a in speakers) or len(speakers)!=len(set(speakers)) or any(a not in speakers for a in named):
+                raise ValueError('Clip '+str(row['number'])+' contains invalid or inconsistent speaker assignments.')
+        else:
+            # Backward compatibility: only infer a labeled speaker, or a single cast
+            # character when the original script has dialogue. Never guess which of
+            # multiple unnamed characters speaks.
+            speakers=named or (list(chars) if self.has_dialogue(row) and len(chars)==1 else [])
+        if self.has_dialogue(row)!=bool(speakers):
+            raise ValueError('Clip '+str(row['number'])+' requires exact speaker IDs and labeled dialogue before voice locking.')
+        return speakers
+    @staticmethod
+    def audible_wav(path):
+        with wave.open(str(path),'rb') as f:
+            if f.getsampwidth()!=2:return False
+            data=array('h',f.readframes(f.getnframes()))
+        if not data:return False
+        # Reject empty/silent extraction. Actual speaker validation is audiovisual,
+        # not a biometric or identity claim; RMS is just a technical silence guard.
+        rms=math.sqrt(sum(v*v for v in data)/len(data))
+        return rms>=100 and max(abs(v) for v in data)>=400
+    def lock_voices(self,p,j,row,take,historical=False):
+        speakers=self.speaker_ids(j,row)
+        new=[a for a in j['assets'] if a['id'] in speakers and not a.get('voices')]
+        if not new:return True
+        source=self.s.target(p,take['file'])
+        if not self.e.info(source)['audio']:raise ValueError('First speaking clip has no usable audio.')
+        names=[a['name'] for a in new]
+        # Persist confirmed provider result before local extraction. Restarts reuse
+        # the same analysis and never repeat an unconfirmed paid request.
+        if take.get('voice_analysis') is None:
+            j['message']='Locking first-clip voices: '+', '.join(names)
+            self.reserve(p,j,'review')
+            try:
+                segments,duration=self.s.identify_voice_segments(p,source,names,[],self.s.KEYS['argo'],extra_context={'clip':row['number'],'dialogue':row['dialogue'],'prompt':row['prompt'],'speakers':[{'id':a['id'],'name':a['name'],'appearance':a['appearance']} for a in j['assets'] if a['id'] in speakers]},strict=True)
+            except Exception:
+                # The provider might have charged; do not automatically repeat or
+                # generate another video because audio analysis was unavailable.
+                j['inflight']=None;j['voice_analysis_error']='Voice identification request failed. Check Gemini/ArgoLink audio analysis, then resume; the accepted take is retained.'
+                self.save(p,j);raise ValueError(j['voice_analysis_error'])
+            take['voice_analysis']={'segments':segments,'duration':duration,'requested':names};j['inflight']=None;j.pop('voice_analysis_error',None);self.save(p,j)
+        analysis=take['voice_analysis'];used=[];locks=[]
+        for a in new:
+            matches=[x for x in analysis['segments'] if isinstance(x,dict) and isinstance(x.get('alias'),str) and x['alias'].casefold()==a['name'].casefold()]
+            x=matches[0] if len(matches)==1 else {}
+            start,end=x.get('start'),x.get('end')
+            valid=x.get('confirmed') is True and type(start) in (int,float) and type(end) in (int,float) and math.isfinite(start) and math.isfinite(end) and 0<=start<end<=analysis['duration'] and 2<=end-start<=3.1
+            if valid:valid=not any(start<b and end>c for c,b in used)
+            if not valid:
+                reason='No confidently isolated 2–3 second first-clip sample for '+a['name']+'. Require a clean solo line; never substitute another speaker.'
+                if historical:raise ValueError(reason+' Existing accepted clips are preserved.')
+                take['visual_review']=take['review'];take['review']={'pass':False,'score':min(74,take['review']['score']),'reason':reason};row['state']='reviewing';self.save(p,j);return False
+            used.append((start,end));locks.append((a,start,end,str(x.get('reason') or '')[:300]))
+        # Extract all samples first. Do not commit any voice from a rejected take
+        # or create a partial/mixed identity lock when another cast member fails.
+        planned=[];created=[]
+        try:
+            for a,start,end,reason in locks:
+                task_tag=hashlib.sha256(take['task_id'].encode()).hexdigest()[:10]
+                filename=f"AutoFilm {j['id'][:12]} {a['id']} Clip {row['number']} {task_tag} Voice.wav"
+                out=p/'Voices'/filename
+                if out.is_symlink():raise ValueError('Invalid voice output path.')
+                temp=out.with_name('.'+out.stem+'-'+secrets.token_hex(4)+'.wav')
+                try:
+                    self.e.extract_voice(source,start,end,temp,False)
+                    if not self.audible_wav(temp):
+                        why='Extracted first-clip sample for '+a['name']+' is silent or too quiet.'
+                        if historical:raise ValueError(why)
+                        take['visual_review']=take['review'];take['review']={'pass':False,'score':min(74,take['review']['score']),'reason':why};self.save(p,j)
+                        for made in created:made.unlink(missing_ok=True)
+                        return False
+                    self.e.validate_voice_refs(MODEL,[temp],['identity'],'reference')
+                    # Never overwrite an existing original or established voice.
+                    if out.exists():
+                        # Same task-specific WAV can exist after interruption
+                        # between local rename and journal commit. Verify bytes.
+                        if out.read_bytes()!=temp.read_bytes():raise ValueError('Voice output already exists with different content; no overwrite.')
+                    else:temp.replace(out);created.append(out)
+                finally:temp.unlink(missing_ok=True)
+                planned.append((a,filename,{'file':filename,'source_clip':row['number'],'source_file':source.name,'source_task':take['task_id'],'start':start,'end':end,'evidence':reason,'duration':round(end-start,3)}))
+            for a,filename,lock in planned:a['voices']=[filename];a['voice_lock']=lock
+            take['voice_lock_complete']=True
+            self.save(p,j)
+        except Exception:
+            for out in created:out.unlink(missing_ok=True)
+            raise
+        # Journal is the authority. Also save a discoverable catalogue entry
+        # without replacing an earlier, user-supplied voice.
+        for a,filename,lock in planned:
+            alias='AutoFilm '+j['id'][:8]+' '+a['name']
+            stills=a.get('originals',[])+([a['sheet']] if a.get('use_sheet') else [])
+            with self.s.LOCK:
+                self.s.remember(p,alias,stills+[filename])
+                old=next((v for k,v in self.s.memory(p).items() if k.casefold()==a['name'].casefold()),[])
+                if stills and not any(isinstance(n,str) and n.lower().endswith('.wav') for n in (old if isinstance(old,list) else [])):
+                    self.s.remember(p,a['name'],stills+[filename])
+        return True
+    def backfill_voices(self,p,j,index):
+        # Upgrade existing, partially-produced movies without forgetting voices
+        # established in already accepted clips. First chronological speaking
+        # take wins; no regenerated footage and no duplicate render charges.
+        for row in j['scenes'][:index]:
+            missing=[a for a in j['assets'] if a['id'] in self.speaker_ids(j,row) and not a.get('voices')]
+            if not missing:continue
+            take=next((t for t in row['takes'] if t.get('task_id')==row.get('selected_task') and t.get('file')==row.get('file')),None)
+            if not take:raise ValueError('Cannot recover the accepted first-speaking take for Clip '+str(row['number']))
+            self.lock_voices(p,j,row,take,historical=True)
     def render_refs(self,p,j,row):
-        imgs=[];voices=[];mapping=[]
+        imgs=[];voices=[];mapping=[];speakers=self.speaker_ids(j,row)
         for a in j['assets']:
             if a['id'] not in row['cast_assets']:continue
             start=len(imgs)
@@ -296,8 +420,9 @@ class AutoFilm:
                 if n not in imgs:imgs.append(n)
             if len(imgs)==start:raise ValueError('No usable visual identity for '+a['name'])
             mapping.append(a['name']+' ('+a['appearance']+'): '+', '.join('@Image'+str(i+1) for i in range(start,len(imgs))))
-            for n in a['voices']:
-                if n not in voices:voices.append(n);mapping.append(a['name']+' voice: @Audio'+str(len(voices)))
+            if a['id'] in speakers:
+                for n in a['voices']:
+                    if n not in voices:voices.append(n);mapping.append(a['name']+' LOCKED voice: @Audio'+str(len(voices))+' (only '+a['name']+' may speak with this voice; preserve timbre, accent, cadence and pitch, never swap voices)')
         ip=[self.s.target(p,n) for n in imgs];vp=[self.s.target(p,n) for n in voices]
         self.e.validate_video_settings(MODEL,row['seconds'],j['resolution'],j['ratio'],ip,vp,[])
         self.e.validate_voice_refs(MODEL,vp,ip,'reference')
@@ -314,6 +439,7 @@ class AutoFilm:
         if not good:
             row['state']='needs_review';self.save(p,j);raise ValueError('Clip '+str(row['number'])+' failed quality/identity checks after authorised attempts. The best take and originals are saved; no further video was submitted.')
         chosen=max(good,key=lambda x:x['review']['score'])
+        if not self.lock_voices(p,j,row,chosen):return
         row.update(state='done',file=chosen['file'],selected_task=chosen['task_id'])
         self.save(p,j)
         self.s.director_note(p,'AutoFilm selected Clip '+str(row['number'])+' after visual review.',outputs=[chosen['file']],task_id=chosen['task_id'])
@@ -333,6 +459,7 @@ class AutoFilm:
                 self.accept_best(p,j,row);return
             take=None
         if not take:
+            self.backfill_voices(p,j,index)
             imgs,voices,mapping,ip,vp=self.render_refs(p,j,row)
             source=j['scenes'][index-1]['file'] if index>0 and (j['continuity']=='all' or row['continuation']) else None
             context=min(20,self.e.info(self.s.target(p,source))['duration']) if source else None
@@ -340,6 +467,9 @@ class AutoFilm:
             correction=''
             if row['takes']:
                 last=row['takes'][-1];correction='\nRetake correction: '+str(last.get('review',{}).get('reason','Provider failed; regenerate this exact scene.'))[:1000]
+            new_speakers=[a['name'] for a in j['assets'] if a['id'] in self.speaker_ids(j,row) and not a.get('voices')]
+            if new_speakers:correction+='\nFirst-speaking voice anchor for '+', '.join(new_speakers)+': Each must deliver a distinct clean continuous 2–3 second solo line, no overlapping voices, music lowered during speech, natural exact dialogue, consistent accent and timbre. The source voice will be extracted from this accepted take.'
+            if voices:correction+='\nUse every named @Audio reference exclusively for its assigned speaker. Preserve vocal identity, accent, natural pacing and expressive tone; never transfer voices between cast members.'
             if row.get('operator_correction'):correction+='\nOperator-approved correction: '+row['operator_correction']
             prompt=f"CLIP {row['number']} — {row['title']}\n{row['prompt']}\nExact dialogue: {row['dialogue']}\nVisual style: {j['visual_style']}\nLocked reference mapping:\n"+'\n'.join(mapping)+("\nUse the actual supplied preceding video for continuity, preserving screen direction, movement, timing, face, wardrobe and audio atmosphere. Generate NEW footage only, no overlap, no fade to black." if source else "\nOriginal images are identity/wardrobe anchors. Start this scene exactly as described.")+correction
             if len(prompt)>12000:raise ValueError('Compiled scene prompt exceeds the provider limit.')
@@ -382,7 +512,7 @@ class AutoFilm:
             width,height=video.get('width',0),video.get('height',0);rw,rh=map(int,j['ratio'].split(':'))
             target_short=int(j['resolution'][:-1]);geometry_ok=width>0 and height>0 and min(width,height)>=target_short*.94 and abs(width/height-rw/rh)/(rw/rh)<.06
             duration_ok=abs(meta['duration']-row['seconds'])<=max(1.0,row['seconds']*.08)
-            spoken=bool(row['dialogue'].strip()) and not re.fullmatch(r'(?i)\s*(?:none|no dialogue|silent|n/a|no spoken dialogue|no speech)[.!]?\s*',row['dialogue'])
+            spoken=self.has_dialogue(row)
             audio_ok=not spoken or bool(meta['audio'])
             take['technical_ok']=geometry_ok and duration_ok and audio_ok
             if not take['technical_ok']:
@@ -411,10 +541,21 @@ class AutoFilm:
             "Expected dialogue: "+row['dialogue']+"; Scene: "+row['prompt'][:3000])
         self.reserve(p,j,'review')
         try:
-            result=self.s.native_media_review([path],command,{})
-            message=result.get('message','');raw=message.split('\n\n**Media review:**',1)[0]
-            if '**Media review:**' not in message:raise ValueError('Native review did not complete.')
-            verdict=self.verdict(self.s.parse_director_plan_output(raw))
+            speaker_assets=[a for a in j['assets'] if a['id'] in self.speaker_ids(j,row) and a.get('voices')]
+            references=[(a['name'],self.s.target(p,a['voices'][0])) for a in speaker_assets]
+            # Native review accepts four AV files: one clip and at most three
+            # voice references per call. Split larger casts into bounded groups.
+            groups=[references[i:i+3] for i in range(0,len(references),3)] or [[]]
+            verdicts=[]
+            for group_index,group in enumerate(groups):
+                if group_index:
+                    j['inflight']=None;self.reserve(p,j,'review')
+                mapping='; '.join(name+' voice reference: '+ref.name for name,ref in group)
+                result=self.s.native_media_review([path]+[ref for _,ref in group],command+' Compare each named reference to that character’s speech in this clip; do not infer real identity. Reject obvious voice swaps or material voice drift. '+mapping,{})
+                message=result.get('message','');raw=message.split('\n\n**Media review:**',1)[0]
+                if '**Media review:**' not in message:raise ValueError('Native review did not complete.')
+                verdicts.append(self.verdict(self.s.parse_director_plan_output(raw)))
+            verdict=min(verdicts,key=lambda v:(v['pass'] and v['score']>=75,v['score']))
             take['audio_review']=verdict
             if not verdict['pass'] or verdict['score']<75:
                 take['visual_review']=take['review'];take['review']={'pass':False,'score':min(verdict['score'],take['review']['score']),'reason':'Native audio review: '+verdict['reason']}
