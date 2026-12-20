@@ -1045,7 +1045,7 @@ setInterval(()=>{if(current==='autofilm'&&!busy)refreshProductionStatus()},6000)
 let autoFilmPolling=false,autoFilmStatus=null,autoFilmProject=null;
 function autoFilmReviewItems(j){
  if(j.review_items)return j.review_items;
- return j.scenes.flatMap(r=>{const reason=[r.draft_review,r.continuity_review,r.state==='needs_review'?'Earlier quality gate stopped this clip.':null].filter(Boolean).join(' ');return reason?[{number:r.number,title:r.title,state:r.state,reason,file:r.file,can_retake:['done','provisional','missing'].includes(r.state)}]:[]});
+ return j.scenes.flatMap(r=>{const reason=[r.draft_review,r.continuity_review,r.speaker_review,r.state==='needs_review'?'Earlier quality gate stopped this clip.':null].filter(Boolean).join(' ');return reason?[{number:r.number,title:r.title,state:r.state,reason,file:r.file,can_retake:['done','provisional','missing'].includes(r.state)}]:[]});
 }
 function autoFilmFinishedClip(r){return ['done','provisional','missing'].includes(r.state)}
 function autoFilmLabel(j){

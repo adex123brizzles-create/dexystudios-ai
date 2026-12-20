@@ -134,6 +134,40 @@ class AutoFilmTests(unittest.TestCase):
         self.assertTrue(af.anonymous_group(crowd));self.assertFalse(crowd['requires_original']);self.assertIsNone(crowd['source'])
         self.assertEqual(j['text_calls'],5);self.assertEqual(j['spent_estimate'],0);self.assertEqual(self.calls,[])
 
+    def test_full_script_autocorrects_speaker_ids_and_crowd_without_pausing(self):
+        script='TITLE: WHO WANTS THE STONE?\nDEXY: Use only the uploaded original.\nCLIP 1 [NEW] — 30 seconds\nDexy intervenes as the crowd chants.\nDEXY (firmly): "Leave him alone!"\nTHE ACCUSED MAN: "I stole the money."\nCROWD: "Thief!"\nCLIP 2 [EXTEND] — 30 seconds\nDexy holds the stone silently.'
+        j=self.create(brief=script,input_mode='full_script')
+        def outline(req,key,timeout):
+            data=json.loads(req['messages'][1]['content'][0]['text'])
+            return json.dumps(self.visual_fixture(data,{'assets':[dict(name=n,kind='character',appearance='Distinct contemporary wardrobe and appearance',requires_original=n=='Dexy') for n in ('Dexy','THE ACCUSED MAN','THE CROWD')]}))
+        with patch.object(s,'director_request',side_effect=outline):self.af.make_outline(self.p,j)
+        seen=[]
+        def metadata(req,key,timeout):
+            seen.append(req)
+            return json.dumps({'scenes':[dict(number=x['number'],cast_assets=['A1','A3','A3'] if x['number']==1 else ['A1'],speakers=['Dexy','A3','A999','A3'] if x['number']==1 else ['A1'],dialogue='Crowd: Thief!\nDexy: Leave him alone!\nAccused: I stole the money.' if x['number']==1 else '',ending='Dexy looks at the crowd',location='Street',story_time='Present',ending_location='Street',ending_story_time='Present',transition_reason='Direct continuation',continuation=x['number']>1,opening_mode='extend' if x['number']>1 else 'new_scene') for x in j['script_sections']]})
+        with patch.object(s,'director_request',side_effect=metadata):self.af.index_full_script(self.p,j)
+        self.assertEqual(len(seen),1)
+        self.assertEqual(j['phase'],'references')
+        r=j['scenes'][0]
+        self.assertEqual(r['speakers'],['A1','A2'])
+        self.assertNotIn('A3',r['speakers']);self.assertIn('A2',r['cast_assets'])
+        self.assertEqual(j['scenes'][1]['speakers'],[])
+        self.assertEqual(r['prompt'],j['script_sections'][0]['text'])
+        self.assertNotIn('speaker_review',r);self.assertEqual(j['spent_estimate'],0)
+        self.assertEqual(self.af.speaker_ids(j,r),['A1','A2'])
+    def test_unresolved_speaker_is_review_flag_not_production_block(self):
+        j=self.create()
+        j['assets']=[dict(id='A1',name='Dexy',kind='character'),dict(id='A2',name='Nicole',kind='character'),dict(id='A3',name='THE CROWD',kind='character')]
+        meta=self.af.normalize_speaker_metadata(j,'Unknown person: Stop!\nCrowd: Thief!',['A1','A3'],['A1','A2','A3'])
+        row=dict(meta,number=1,cast_assets=['A1','A2','A3'],dialogue='Unknown person: Stop!\nCrowd: Thief!',title='Mob',state='pending')
+        self.assertEqual(self.af.speaker_ids(j,row),[])
+        self.assertIn('Review speaker attribution',row['speaker_review'])
+        j['scenes']=[row]
+        self.assertEqual(len(af.review_items(j)),1)
+        crowd=self.af.normalize_speaker_metadata(j,'The crowd: Thief!', ['A3'], ['A3'])
+        self.assertEqual(crowd['speakers'],[])
+        self.assertNotIn('speaker_review',crowd)
+
     def test_flashback_return_references_accepted_earlier_clip_without_extension(self):
         self.create(duration=90,budget=60.0,retakes=0)
         self.locations=['Street','Office','Street'];self.story_times=['Present','Past','Present'];self.dialogues=['','','']

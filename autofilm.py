@@ -153,6 +153,7 @@ def review_items(j):
         reasons=[]
         if row.get('draft_review'):reasons.append(row['draft_review'])
         if row.get('continuity_review'):reasons.append(row['continuity_review'])
+        if row.get('speaker_review'):reasons.append(row['speaker_review'])
         if row.get('state')=='needs_review' and not reasons:reasons.append('Earlier quality gate stopped this clip; saved takes can be reviewed and used in a draft.')
         if reasons:
             items.append({'number':row['number'],'title':row.get('title',''),'state':row['state'],'reason':' '.join(reasons),'file':row.get('file'),'can_retake':row.get('state') in FINISHED_CLIPS})
@@ -774,7 +775,7 @@ class AutoFilm:
         sections=j['script_sections'][start:end]
         prev=j['scenes'][-1] if start else None
         context={'shared_instructions':j['script_global'],'clips':sections,'assets':[{k:a[k] for k in ('id','name','kind','appearance')} for a in j['assets']],'previous_boundary':{k:prev.get(k) for k in ('ending','ending_location','ending_story_time')} if prev else None}
-        system=("FULL SCRIPT METADATA ONLY. Extract cast_assets, speakers, dialogue (verbatim spoken lines with speaker labels), ending, location, story_time, ending_location, ending_story_time, continuation, opening_mode, transition_reason and number for each supplied clip, as JSON scenes. Do not return scene prompt, title, action or timings. Extract dialogue verbatim, using labels only to identify the speakers. No invented dialogue; use an empty string for silent scenes. Include all visible and audible principal characters, props and settings. Use identical location/time labels for matching boundaries. Internal flashbacks have their own time but do not alter the actual opening or ending boundary. The original script is sent verbatim to video generation. " + ROUTING_RULES)
+        system=("FULL SCRIPT METADATA ONLY. Extract cast_assets, speakers, dialogue (verbatim spoken lines with speaker labels), ending, location, story_time, ending_location, ending_story_time, continuation, opening_mode, transition_reason and number for each supplied clip, as JSON scenes. Do not return scene prompt, title, action or timings. Extract dialogue verbatim, with one utterance per line using exact canonical cast name followed by a colon. speakers is a unique array of exact A IDs of named speaking characters; never a name, location, unknown ID, or anonymous group. Keep named speakers in cast_assets including offscreen dialogue. Anonymous crowd chants, background voices and isolated unnamed incidental dialogue are preserved as descriptive labels in dialogue but do not require individual voice IDs. No invented dialogue; use an empty string for silent scenes. The original script is always authoritative; auxiliary speaker metadata is used only for voice references, never to rewrite dialogue. Include all visible and audible principal characters, props and settings. Use identical location/time labels for matching boundaries. Internal flashbacks have their own time but do not alter the actual opening or ending boundary. The original script is sent verbatim to video generation. " + ROUTING_RULES)
         for attempt in range(2):
             try:
                 obj=self.text(p,j,system,context,maximum=6000)
@@ -785,14 +786,43 @@ class AutoFilm:
                     # Never trust a returned prompt or title. Reattach the exact source.
                     row['prompt']=section['text'];row['title']=section['title']
                     dialogue=row.get('dialogue','')
-                    if not isinstance(dialogue,str):raise ValueError('Invalid extracted dialogue.')
-                    # Metadata can identify speakers but cannot add words. Check every
-                    # extracted labeled utterance against the original text.
                     source=' '.join(section['text'].split())
-                    for line in dialogue.splitlines():
-                        words=line.split(':',1)[-1].strip().strip('"“”')
-                        if words and words.casefold() not in ('none','no dialogue','silent') and ' '.join(words.split()) not in source:
-                            raise ValueError(f"Clip {section['number']}: extracted dialogue contains words not in the original script.")
+                    invalid=not isinstance(dialogue,str)
+                    if not invalid:
+                        for line in dialogue.splitlines():
+                            words=line.split(':',1)[-1].strip().strip('"“”')
+                            if words and words.casefold() not in ('none','no dialogue','silent') and ' '.join(words.split()) not in source:
+                                invalid=True;break
+                    if invalid and attempt==0:raise ValueError(f"Clip {section['number']}: extracted dialogue contains invalid or non-scripted words. Return only verbatim lines, never paraphrase.")
+                    if invalid:
+                        # The exact script will still reach Seedance. A malformed
+                        # optional dialogue index cannot be allowed to rewrite it.
+                        row['dialogue']=''
+                        row['speakers']=[]
+                        row['speaker_index_warning']='Dialogue metadata could not be verified against the supplied script. The exact original script was rendered; review speech and voice continuity.'
+                    # Recover explicit SPEAKER: "quoted dialogue" from the actual
+                    # script, even if the model gave an empty/incorrect ID list.
+                    # Only known cast roles and literal quoted utterances qualify.
+                    scripted=[]
+                    for line in section['text'].splitlines():
+                        for asset in j['assets']:
+                            if asset['kind']!='character':continue
+                            name=re.escape(re.sub(r'^the\s+','',asset['name'],flags=re.I))
+                            match=re.match(r'^\s*(?:[-*#]+\s*)?(?:the\s+)?'+name+r'\s*(?:\([^)]{1,60}\))?\s*[:–—]\s*(?:\*+)?\s*["“]([^"”]+)["”]',line,re.I)
+                            if match:
+                                scripted.append(asset['name']+': '+match[1].strip());break
+                    if scripted:
+                        existing=row.get('dialogue','')
+                        # Replace a metadata label for the same literal utterance
+                        # with its source-script label, never duplicate the line.
+                        for line in scripted:
+                            words=line.split(':',1)[1].strip()
+                            current=existing.splitlines()
+                            hit=next((k for k,x in enumerate(current) if x.split(':',1)[-1].strip().strip('"“”')==words),None)
+                            if hit is None:current.append(line)
+                            else:current[hit]=line
+                            existing='\n'.join(current)
+                        row['dialogue']=existing
                 clean=self.validate_scenes(j,obj,start,end,prev);break
             except (ValueError,RuntimeError) as ex:
                 if j.get('inflight') or 'call limit reached' in str(ex):raise
@@ -814,11 +844,20 @@ class AutoFilm:
             label='Clip '+str(i+1)+' '
             if not isinstance(r,dict) or r.get('number')!=i+1 or type(r.get('continuation')) is not bool:raise ValueError(label+'requires its exact integer number and boolean continuation.')
             cast=r.get('cast_assets')
-            if not isinstance(cast,list) or not cast or any(not isinstance(x,str) or x not in ids for x in cast) or len(set(cast))!=len(cast):raise ValueError(label+'cast_assets must contain unique known asset IDs (no missing named cast).')
+            if not isinstance(cast,list) or not cast or any(not isinstance(x,str) or x not in ids for x in cast) :raise ValueError(label+'cast_assets must contain unique known asset IDs (no missing named cast).')
+            cast=list(dict.fromkeys(cast))
             prompt=string(r.get('prompt'),6500,25 if j.get('input_mode')=='full_script' else 60,label+'prompt');dialogue=string(r.get('dialogue',''),2000,0,label+'dialogue')
+            voice_meta=self.normalize_speaker_metadata(j,dialogue,r.get('speakers'),cast,prompt)
+            # Known speaking characters (including offscreen speakers) need their
+            # original references, even if the model forgot an A ID in cast_assets.
+            cast=list(dict.fromkeys(cast+voice_meta['speakers']))
             for asset in j['assets']:
                 if asset['kind']=='character' and re.search(r'(?<!\w)'+re.escape(asset['name'])+r'(?!\w)',prompt,re.I) and asset['id'] not in cast:
-                    raise ValueError(label+'mentions '+asset['name']+' in action without its locked cast reference.')
+                    # In Full Script the exact words remain the execution contract.
+                    # Referenced actors retain their identity anchors; their visible
+                    # presence is governed by the original action, not metadata.
+                    if j.get('input_mode')=='full_script':cast.append(asset['id'])
+                    else:raise ValueError(label+'mentions '+asset['name']+' in action without its locked cast reference.')
             candidate=dict(number=i+1,title=string(r.get('title'),160,1,label+'title'),prompt=prompt,dialogue=dialogue,ending=string(r.get('ending'),1000,1,label+'ending'),cast_assets=cast,continuation=r['continuation'],seconds=j['durations'][i],state='pending',takes=[])
             if j.get('continuity_policy')=='director':
                 location=string(r.get('location'),160,1,label+'location');story_time=string(r.get('story_time'),120,1,label+'story_time')
@@ -832,12 +871,14 @@ class AutoFilm:
                 if mode is not None:candidate['opening_mode']=mode
                 # Resolve against the preceding actual ending before accepting the script.
                 set_boundary(j,candidate,prior)
-            if 'speakers' in r:candidate['speakers']=r['speakers']
+            candidate.update(voice_meta)
+            if r.get('speaker_index_warning'):
+                candidate['speaker_review']=' '.join(x for x in (candidate.get('speaker_review'),r['speaker_index_warning']) if x)
             candidate['speakers']=self.speaker_ids(j,candidate)
             # Check actual model capacity, rather than a blanket seven-asset limit.
             # Each selected asset has a sheet plus at most two preserved original stills.
             assets=[a for a in j['assets'] if a['id'] in cast]
-            image_count=sum(1+min(2,sum(Path(n).suffix.lower() in self.e.IMAGE for n in (a.get('source') or {}).get('files',[]))) for a in assets)
+            image_count=sum(1+min(2,sum(Path(n).suffix.lower() in self.e.IMAGE for n in (a.get('source') or {}).get('files',[]))) for a in assets if not anonymous_group(a))
             voice_count=len(candidate['speakers']);caps=self.e.VIDEO_CAPABILITIES[MODEL]
             if image_count>caps['reference_images'] or voice_count>caps['reference_audios'] or image_count+voice_count+1>caps['total']:
                 raise ValueError(label+'exceeds model reference capacity; preserve every principal identity but stage fewer characters in the shot.')
@@ -944,9 +985,82 @@ class AutoFilm:
     @staticmethod
     def has_dialogue(row):
         return bool(row.get('dialogue','').strip()) and not re.fullmatch(r'(?i)\s*(?:none|no dialogue|silent|n/a|no spoken dialogue|no speech)(?:[.!]|[;—–:-]\s*(?:natural|ambient|nonverbal|music|sound effects|no narration)[^\n]*)?\s*',row['dialogue'])
+    @staticmethod
+    def normalize_speaker_metadata(j,dialogue,proposed,cast,prompt=''):
+        """Reconcile text label vs model ID without allowing an uncertain voice swap.
+        The screenplay and words are immutable; the voice map is auxiliary.
+        """
+        chars={a['id']:a for a in j['assets'] if a['kind']=='character'}
+        norm=lambda x:re.sub(r'[^\w]+',' ',re.sub(r'^the\s+','',str(x).strip().casefold())).strip()
+        aliases={}
+        for aid,a in chars.items():
+            for value in (a['name'],aid):
+                aliases.setdefault(norm(value),set()).add(aid)
+        def resolve(label):
+            key=norm(re.sub(r'\([^)]*\)|\[[^]]*\]','',str(label)).strip(' *#-–—'))
+            exact=aliases.get(key,set())
+            if len(exact)==1:return next(iter(exact))
+            if not key or exact:return None
+            # Allow definite-article and unique descriptive role variations,
+            # e.g. ACCUSED vs THE ACCUSED MAN, not generic "man" or "woman".
+            if key in {'man','woman','person','actor','voice','speaker','narrator','boy','girl','male','female'}:return None
+            matches={aid for aid,a in chars.items() if re.search(r'(?<!\w)'+re.escape(key)+r'(?!\w)',norm(a['name']))}
+            return next(iter(matches)) if len(matches)==1 else None
+        def ambient(label,aid):
+            if aid and anonymous_group(chars[aid]):return True
+            return bool(re.fullmatch(r'(?:the )?(?:crowd|mob|bystanders?|onlookers?|extras?|people|voices?|background voices?|crowd voices?|crowd chant|crowd member(?: \d+)?|unnamed extras?|anonymous extras?|passersby|random bystanders?)',norm(label)))
+        if not AutoFilm.has_dialogue({'dialogue':dialogue}):
+            # A spurious nonempty speakers array cannot create spoken dialogue.
+            return {'speakers':[],'speaker_metadata_version':1}
+        # Canonical line labels, including parenthetical delivery and Markdown.
+        # Support two utterances on one metadata line when separated by punctuation.
+        labels=[]
+        for line in dialogue.splitlines():
+            line=line.strip().lstrip('-*# ').strip()
+            m=re.match(r'^([^:\n]{1,100}):',line)
+            if m:labels.append(m[1].strip(' *'))
+            # Legacy/generated text sometimes places multiple named lines inline.
+            for a in chars.values():
+                name=re.escape(a['name'])
+                if re.search(r'[.!?][ \t]+(?:\*+)?'+name+r'\s*(?:\([^)]{1,50}\))?\s*(?:\*+)?\s*:',line,re.I):
+                    labels.append(a['name'])
+        found=[];unresolved=[]
+        for label in labels:
+            aid=resolve(label)
+            if ambient(label,aid):continue
+            if aid:
+                if aid not in found:found.append(aid)
+            else:unresolved.append(label[:80])
+        # User labels trump inconsistent/duplicate suggested IDs. An unlabeled
+        # line can only be mapped via a clearly associated single named role in
+        # the original prompt, not via a guessing fallback.
+        proposed=proposed if isinstance(proposed,list) else []
+        proposed_ids=list(dict.fromkeys(aid for value in proposed if isinstance(value,str) and (aid:=resolve(value)) and not anonymous_group(chars[aid])))
+        if not labels:
+            eligible=[aid for aid in proposed_ids if aid in cast]
+            if len(eligible)==1:
+                a=chars[eligible[0]]
+                source_name=re.escape(a['name'])
+                # Direct name: line or name says/shouts/asks followed by the
+                # actual words provides corroboration independently of the array.
+                words=dialogue.strip().strip('"“”')
+                direct=re.search(r'(?i)'+source_name+r'[^\n]{0,80}(?::|says|shouts|asks|replies|whispers)\s*["“]?'+re.escape(words),prompt)
+                if direct:found=eligible
+            if not found:unresolved.append('unlabeled dialogue')
+        result={'speakers':found,'speaker_metadata_version':1}
+        if unresolved:
+            result['speaker_review']='Review speaker attribution for '+', '.join(dict.fromkeys(unresolved))[:400]+'. Exact scripted dialogue is preserved; no uncertain voice sample will be assigned to a named character.'
+        return result
+
     def speaker_ids(self,j,row):
         chars={a['id']:a for a in j['assets'] if a['kind']=='character' and a['id'] in row['cast_assets']}
         dialogue=row.get('dialogue','')
+        if row.get('speaker_metadata_version')==1:
+            speakers=row.get('speakers',[])
+            if not isinstance(speakers,list) or any(not isinstance(a,str) or a not in chars or anonymous_group(chars[a]) for a in speakers) or len(speakers)!=len(set(speakers)):raise ValueError('Saved speaker metadata has invalid character IDs.')
+            # Incidental/background or unresolved dialogue stays in the user
+            # script without creating a potentially wrong character voice lock.
+            return speakers
         named=[aid for aid,a in chars.items() if re.search(r'(?im)(?<!\w)'+re.escape(a['name'])+r'\s*(?:\([^\n)]{1,50}\))?\s*:',dialogue)]
         if 'speakers' in row:
             speakers=row['speakers']
