@@ -168,4 +168,52 @@ class IndependentBatchTests(unittest.TestCase):
             self.assertEqual(s.production_action(self.p,'start',approved)['id'],job['id'])
             start.assert_called_once()
 
+
+class RenderSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.p=s.project(self.id().split('.')[-1][:65],create=True)
+        for name in ['face.png','body.png','source.mp4']:(self.p/'Media'/name).write_bytes(b'test')
+        self.prompt='DURATION: 30 seconds\nRESOLUTION: 480p\nFORMAT: 16:9\nDexy walks toward the creature.'
+        self.old=s.clean_director(self.p,dict(action='video',prompt=self.prompt,references=['face.png','body.png'],seconds=30,resolution='480p',ratio='16:9',model='seedance-2.5',clip_number=1),[],self.prompt,auto_voice=False)
+        self.settings=dict(model='seedance-2.5',seconds=20,resolution='1080p',ratio='9:16')
+    def test_change_settings_retains_prompt_and_references_and_reprices(self):
+        with patch.object(s,'director_plan') as director, patch.object(s,'start_director') as start:
+            result=s.edited_proposal(self.p,self.old,{},render_settings=self.settings)
+            self.assertEqual(result['prompt'],self.prompt)
+            self.assertEqual(result['references'],['face.png','body.png'])
+            self.assertEqual(result['clip_number'],1)
+            self.assertEqual({k:result[k] for k in self.settings},self.settings)
+            self.assertAlmostEqual(result['estimate'],20*s.e.MODELS['seedance-2.5']['1080p'])
+            approved=s.edited_proposal(self.p,result,{'prompt':self.prompt})
+            self.assertEqual(approved['estimate'],result['estimate'])
+            self.assertEqual(approved['resolution'],'1080p')
+            director.assert_not_called();start.assert_not_called()
+    def test_engine_change_validates_all_existing_references(self):
+        result=s.edited_proposal(self.p,self.old,{},render_settings=dict(model='seedance-2.0',seconds=15,resolution='720p',ratio='16:9'))
+        self.assertEqual(result['references'],self.old['references'])
+        with self.assertRaises(ValueError):
+            s.edited_proposal(self.p,self.old,{},render_settings=dict(model='kling-3.0',seconds=15,resolution='720p',ratio='16:9'))
+        for invalid in [dict(self.settings,seconds=31),dict(self.settings,resolution='8k'),dict(self.settings,seconds=True),dict(self.settings,ratio='invalid')]:
+            with self.assertRaises(ValueError):s.edited_proposal(self.p,self.old,{},render_settings=invalid)
+    def test_prompt_edits_cannot_silently_change_approved_settings(self):
+        result=s.edited_proposal(self.p,self.old,{'prompt':'DURATION: 5 seconds\nRESOLUTION: 4k\nWalk.'})
+        self.assertEqual(result['seconds'],30)
+        self.assertEqual(result['resolution'],'480p')
+        self.assertEqual(result['estimate'],self.old['estimate'])
+    def test_native_extension_keeps_source_and_original_ratio(self):
+        with patch.object(s.e,'info',return_value={'duration':20}):
+            old=s.clean_director(self.p,dict(self.old,action='extend',source='source.mp4',context=10,direction='forward'),[],self.prompt,auto_voice=False)
+            result=s.edited_proposal(self.p,old,{},render_settings=dict(self.settings,ratio='16:9'))
+            self.assertEqual(result['source'],'source.mp4');self.assertEqual(result['context'],10)
+            self.assertEqual(result['references'],self.old['references'])
+            self.assertAlmostEqual(result['estimate'],s.e.extension_estimate(10,20,'1080p')[1])
+            with self.assertRaises(ValueError):s.edited_proposal(self.p,old,{},render_settings=self.settings)
+            with self.assertRaises(ValueError):s.edited_proposal(self.p,old,{},render_settings=dict(self.settings,ratio='16:9',model='seedance-2.0'))
+    def test_saved_review_recovery_cannot_reopen_cancelled_or_approved(self):
+        history=[{'role':'assistant','proposal':self.old},{'role':'user','text':'here is another image'}]
+        self.assertEqual(s.restorable_proposal(history),0)
+        self.assertIsNone(s.restorable_proposal(history+[{'approved_proposal':self.old}]))
+        self.assertIsNone(s.restorable_proposal(history+[{'text':'Production proposal cancelled. No media generation started.'}]))
+        self.assertIsNone(s.restorable_proposal(history+[{'task_id':'existing-paid-job'}]))
+
 if __name__=='__main__':unittest.main()

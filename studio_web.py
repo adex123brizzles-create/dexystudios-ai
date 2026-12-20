@@ -2666,7 +2666,7 @@ def creative_plan(p, command, chosen, options, emit=None):
     msg=obj.get('message','')
     return {'type':key,'title':title,'ratio':ratio,'duration':duration,'message':str(msg)[:2000],'shots':shots}
 
-def clean_director(p,plan,chosen,command,auto_voice=True):
+def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings=True):
     action=plan.get('action','chat')
     if action not in {'chat','local','video','extend','image','remember'}:raise ValueError('Unknown director action.')
     def ref_list(value):
@@ -2722,11 +2722,11 @@ def clean_director(p,plan,chosen,command,auto_voice=True):
         result['estimate']=cost;return result
     sec=plan.get('seconds',30);res=plan.get('resolution','480p');ratio=plan.get('ratio','16:9');model=plan.get('model','seedance-2.5')
     explicit_seconds=re.search(r'(?:^|\n)\s*(?:\*{1,2})?duration\s*[:=]\s*(\d{1,2})\s*(?:seconds?|s)\b',command,re.I)
-    if explicit_seconds:sec=int(explicit_seconds[1])
+    if respect_prompt_settings and explicit_seconds:sec=int(explicit_seconds[1])
     explicit_ratio=re.search(r'(?:^|\n)\s*(?:\*{1,2})?(?:aspect ratio|format)\s*[:=]\s*(16:9|9:16|1:1)',command,re.I)
-    if explicit_ratio:ratio=explicit_ratio[1]
+    if respect_prompt_settings and explicit_ratio:ratio=explicit_ratio[1]
     explicit_res=re.search(r'(?:^|\n)\s*(?:\*{1,2})?resolution\s*[:=]\s*(480p|720p|1080p|1440p|2160p)\b',command,re.I)
-    if explicit_res:res=explicit_res[1].lower()
+    if respect_prompt_settings and explicit_res:res=explicit_res[1].lower()
     if action=='extend':model='seedance-2.5'
     if action=='extend' and res not in e.EXT_RATES:raise ValueError('Choose a supported extension resolution.')
     input_mode='reference' if action=='extend' else plan.get('input_mode','reference')
@@ -2873,7 +2873,7 @@ def get_proposal(p,token):
     if not entry or entry[0]!=p.name or time.time()-entry[3]>3600 or entry[1].get('action') not in ('video','extend','image'):raise ValueError('This proposal is no longer active. Ask the director to prepare it again.')
     return entry[1]
 
-def edited_proposal(p,plan,body):
+def edited_proposal(p,plan,body,render_settings=None):
     draft=dict(plan)
     if 'prompt' in body:
         prompt=body['prompt']
@@ -2883,7 +2883,31 @@ def edited_proposal(p,plan,body):
         prompts=body['image_prompts']
         if not isinstance(prompts,list) or len(prompts)!=len(plan.get('images',[])) or any(not isinstance(x,str) or not x.strip() or len(x)>6000 for x in prompts):raise ValueError('Invalid reference image prompts.')
         draft['images']=[dict(x,prompt=y.strip()) for x,y in zip(plan.get('images',[]),prompts)]
-    return clean_director(p,draft,[],draft['prompt'],auto_voice=False)
+    locked=plan.get('action') in ('video','extend') or bool(plan.get('render_settings_locked'))
+    if render_settings is not None:
+        if plan.get('action') not in ('video','extend') or not isinstance(render_settings,dict) or set(render_settings)!={'model','seconds','resolution','ratio'}:
+            raise ValueError('Select the engine, duration, resolution and aspect ratio.')
+        if any(not isinstance(render_settings[k],str) for k in ('model','resolution','ratio')) or type(render_settings['seconds']) is not int:
+            raise ValueError('Invalid render settings.')
+        if plan['action']=='extend' and (render_settings['model']!='seedance-2.5' or render_settings['ratio']!=plan['ratio']):
+            raise ValueError('Native extension must retain its engine and original aspect ratio.')
+        draft.update(render_settings)
+        locked=True
+    result=clean_director(p,draft,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not locked)
+    if locked:result['render_settings_locked']=True
+    if result['action']!=plan['action']:raise ValueError('The edited prompt is not a valid production prompt.')
+    return result
+
+def restorable_proposal(history):
+    # A saved pending review can survive a web worker restart; never reopen an
+    # already approved or cancelled production as if it were still pending.
+    for i in range(len(history)-1,-1,-1):
+        m=history[i]
+        if m.get('approved_proposal') or m.get('task_id') or str(m.get('text','')).startswith('Production proposal cancelled.'):
+            return None
+        if isinstance(m.get('proposal'),dict) and m['proposal'].get('action') in ('video','extend','image'):
+            return i
+    return None
 
 def director_note(p,text,**kwargs):
     with LOCK:append(p,{'role':'assistant','text':text,**kwargs})
@@ -3381,7 +3405,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.9';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.10';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3422,7 +3446,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.9'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.10'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -3960,11 +3984,26 @@ class Handler(BaseHTTPRequestHandler):
                     sample=next((x for m in reversed(e.read_chat(p)) for x in (m.get('voice_samples') or ([m['voice_sample']] if m.get('voice_sample') else [])) if isinstance(x,dict) and x.get('name')==b.get('file')),None)
                     if not sample:raise ValueError('Voice sample not found.')
                     target(p,sample['name']);remember(p,sample['alias'],[sample['name']]);return self.reply({'ok':True,'references':[sample['name']]})
+                if u.path=='/studio-api/update-proposal-settings':
+                    old=get_proposal(p,b.get('token'))
+                    if 'settings' not in b or b['settings'] is None:raise ValueError('Select render settings first.')
+                    result=edited_proposal(p,old,b,render_settings=b['settings'])
+                    result['message']='Render settings updated. Your prompt and selected reference files are retained. Review the new estimate before generating.'
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
+                if u.path=='/studio-api/restore-proposal':
+                    if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                    history=e.read_chat(p);index=restorable_proposal(history)
+                    if index is None or type(b.get('index')) is not int or b['index']!=index:raise ValueError('Only the latest unresolved proposal can be reopened.')
+                    if any(entry[0]==p.name and entry[1].get('action') in ('video','extend','image') and time.time()-entry[3]<=3600 for entry in PENDING.values()):
+                        raise ValueError('A current production proposal already exists. Refresh the project.')
+                    result=edited_proposal(p,history[index]['proposal'],{})
+                    result['message']='Saved proposal reopened. Review the render settings and cost before generating.'
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/remove-proposal-voice':
                     old=get_proposal(p,b.get('token'));draft=edited_proposal(p,old,b);name=b.get('file')
                     if not isinstance(name,str) or not name.lower().endswith('.wav') or name not in draft['references']:raise ValueError('Select a voice reference in this proposal.')
                     draft['references']=[x for x in draft['references'] if x!=name]
-                    result=clean_director(p,draft,[],draft['prompt'],auto_voice=False)
+                    result=edited_proposal(p,draft,{})
                     result['message']='Voice removed from this proposal. Its saved character profile is unchanged. Review again before generating.'
                     append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/revise-proposal':
@@ -3985,7 +4024,11 @@ class Handler(BaseHTTPRequestHandler):
                         if k in draft:merged[k]=draft[k]
                     if draft['action']=='extend' and revision.get('action') in ('video','extend'):
                         for k in ('action','source','direction','context','seconds','resolution','model'):merged[k]=draft[k]
-                    result=clean_director(p,merged,[],draft['prompt'],auto_voice=False)
+                    if draft.get('render_settings_locked') and draft['action'] in ('video','extend'):
+                        for k in ('model','seconds','resolution','ratio'):merged[k]=draft[k]
+                        merged['render_settings_locked']=True
+                    result=clean_director(p,merged,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not draft.get('render_settings_locked'))
+                    if draft.get('render_settings_locked'):result['render_settings_locked']=True
                     if result['action'] not in ('video','extend','image'):raise ValueError('Director did not produce a revised proposal: '+result['message'])
                     item=proposal_item(p,result);e.save_chat(p,h+[{'role':'user','text':'Correction: '+correction.strip()},item]);return self.reply({'ok':True})
                 if u.path=='/studio-api/cancel-proposal':
