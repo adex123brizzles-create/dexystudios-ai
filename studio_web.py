@@ -90,6 +90,19 @@ def project(name,create=False):
         d.mkdir(exist_ok=True)
     return p
 
+def fresh_project(name):
+    """Reserve a unique project, never reopen a prior project with the same title."""
+    if not valid_name(name):raise ValueError('Invalid project name.')
+    base=name.strip();candidate=base;n=2
+    with LOCK:
+        while True:
+            try:
+                (ROOT/candidate).mkdir(exist_ok=False)
+                break
+            except FileExistsError:
+                suffix=' '+str(n);candidate=base[:70-len(suffix)].rstrip()+suffix;n+=1
+        return project(candidate)
+
 # Sibling of the project root, on the same persistent disk in the deployed setup.
 TRASH=ROOT.parent/(ROOT.name+'.dexy-trash')
 def trash_dir():
@@ -3006,7 +3019,7 @@ PUBLISHER=ap.Publisher(ROOT.parent/(ROOT.name+'.autopublisher'),
 AUTOFILM=af.AutoFilm(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.5.1';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.5.2';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3047,7 +3060,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.5.1'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.5.2'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -3426,7 +3439,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({'connected':{k:bool(v) for k,v in KEYS.items()}})
             with LOCK:
                 if u.path=='/studio-api/project':
-                    name=b.get('project');p=project(name,create=True);return self.reply({'project':p.name})
+                    name=b.get('project');p=fresh_project(name) if b.get('fresh') is True else project(name,create=True);return self.reply({'project':p.name})
                 if u.path=='/studio-api/restore-project':
                     return self.reply({'project':restore_project(b.get('id'),b.get('name'))})
                 if u.path=='/studio-api/chat-run':
