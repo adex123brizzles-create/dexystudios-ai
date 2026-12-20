@@ -2788,7 +2788,39 @@ def production_scenes(p,text):
     if not 2<=len(rows)<=30 or [r['number'] for r in rows]!=list(range(rows[0]['number'],rows[0]['number']+len(rows))):raise ValueError('Use 2–30 consecutive, unique clip numbers in order.')
     return rows,global_prompt
 
+def production_prepare_batch(p,b):
+    # Independent requests share only explicit defaults. No previous clip is ever a source.
+    items=b.get('clips')
+    if not isinstance(items,list) or not 1<=len(items)<=30:raise ValueError('Enter 1–30 independent clips.')
+    if b.get('source') or b.get('include_earlier'):raise ValueError('Independent clips cannot extend or include a previous video.')
+    model=b.get('model','seedance-2.5');res=b.get('resolution','720p');sec=b.get('seconds',10);ratio=b.get('ratio','16:9')
+    global_prompt=b.get('text','')
+    if not isinstance(global_prompt,str) or len(global_prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Shared instructions are too long.')
+    rows=[];total=0
+    note='Generate a standalone clip. Use only its explicitly selected references. Do not extend or continue another clip.'
+    for i,item in enumerate(items):
+        if not isinstance(item,dict):raise ValueError('Each clip must be an object with its own prompt.')
+        prompt=item.get('prompt','')
+        if not isinstance(prompt,str) or not prompt.strip():raise ValueError(f'Clip {i+1}: enter a prompt.')
+        m=item.get('model',model);q=item.get('resolution',res);d=item.get('seconds',sec);a=item.get('ratio',ratio)
+        refs=item.get('references',[])
+        if not isinstance(refs,list) or len(refs)>70 or any(not isinstance(n,str) for n in refs):raise ValueError(f'Clip {i+1}: invalid reference list.')
+        refs=list(dict.fromkeys(refs));paths=[target(p,n) for n in refs]
+        imgs=[x for x in paths if x.suffix.lower() in e.IMAGE];voices=[x for x in paths if x.suffix.lower()=='.wav']
+        if len(imgs)+len(voices)!=len(paths):raise ValueError('Independent batch references must be still images or WAV files, not preceding video.')
+        estimate=e.validate_video_settings(m,d,q,a,imgs,voices,[])
+        e.validate_voice_refs(m,voices,imgs,'reference')
+        if len((global_prompt+'\n\n'+prompt+'\n\n'+note).strip())>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[m]['prompt_max']):raise ValueError(f'Clip {i+1}: shorten the prompt for the selected model.')
+        total+=estimate
+        rows.append({'number':i+1,'prompt':prompt.strip(),'state':'pending','model':m,'resolution':q,'seconds':d,'ratio':a,'references':refs,'source':None,'estimate':estimate})
+    total=round(total,4)
+    budget=b.get('budget')
+    if budget is not None and (type(budget) not in (int,float) or not math.isfinite(budget) or budget<=0 or total>budget+1e-7):raise ValueError(f'Independent batch estimate ${total:.4f} exceeds your budget or the budget is invalid.')
+    return {'mode':'independent','scenes':rows,'global_prompt':global_prompt,'source':None,'references':[],'model':model,'resolution':res,'seconds':sec,'context':20,'ratio':ratio,'assemble':False,'prefix':[],'estimated_cap':total,'spent_estimate':0.0,'instruction_queue':[],'budget':budget}
+
 def production_prepare(p,b):
+    if b.get('mode')=='independent':return production_prepare_batch(p,b)
+    if b.get('mode','sequential')!='sequential':raise ValueError('Unknown production mode.')
     rows,global_prompt=production_scenes(p,b.get('text',''))
     model=b.get('model','seedance-2.5');res=b.get('resolution','720p');sec=b.get('seconds',30);context=b.get('context',20);ratio=b.get('ratio','16:9')
     if model!='seedance-2.5':raise ValueError('Native video extension currently supports Seedance 2.5 only.')
@@ -2829,6 +2861,10 @@ def production_record(p,row):
 def production_prompt(job,i):
     row=job['scenes'][i]
     update='\n'.join(x['text'] for x in job['instruction_queue'] if x['from_index']<=i)
+    if job.get('mode')=='independent':
+        prompt=(job['global_prompt']+'\n\n'+row['prompt']+'\n\nGenerate a standalone clip. Use only its explicitly selected references. Do not extend or continue another clip.\n'+update).strip()
+        if len(prompt)>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[row['model']]['prompt_max']):raise ValueError('Independent clip prompt exceeds the selected model limit.')
+        return prompt
     prompt=(job['global_prompt']+'\n\n'+row['prompt']+'\n\nContinuity: generate only this numbered clip. Use original attached character references for identity and physique; preserve the supplied source video movement, visual continuity and existing soundtrack with no restart. No repeated source footage, no fade or cut to black.\n'+update).strip()
     if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Queued instructions exceed the prompt limit. No generation submitted.')
     return prompt
@@ -2868,17 +2904,18 @@ def production_worker(p,ident):
                         job.update(state='rendering',error=None);production_write(p,job)
                         operation='poll'
                     else:
-                        source=job['source'] if i==0 else job['scenes'][i-1]['file']
+                        source=None if job.get('mode')=='independent' else (job['source'] if i==0 else job['scenes'][i-1]['file'])
                         prompt=production_prompt(job,i)
-                        res=row.get('resolution',job['resolution']);sec=job['seconds'];context=job['context']
-                        imgs=[target(p,n) for n in job['references'] if Path(n).suffix.lower() in e.IMAGE]
-                        voices=[target(p,n) for n in job['references'] if n.lower().endswith('.wav')]
+                        res=row.get('resolution',job['resolution']);sec=row.get('seconds',job['seconds']);context=job['context'];model=row.get('model',job['model']);ratio=row.get('ratio',job['ratio']);refs=row.get('references',job['references'])
+                        imgs=[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE]
+                        voices=[target(p,n) for n in refs if n.lower().endswith('.wav')]
+                        e.validate_video_settings(model,sec,res,ratio,imgs,voices,[]);e.validate_voice_refs(model,voices,imgs,'reference')
                         key=KEYS['argo']
                         if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
                         if source:
                             source_path=target(p,source);context=min(context,e.info(source_path)['duration'])
                             _,estimate=e.extension_estimate(context,sec,res)
-                        else:estimate=sec*e.MODELS[job['model']][res]
+                        else:estimate=sec*e.MODELS[model][res]
                         if job['spent_estimate']+estimate>job['estimated_cap']+1e-7:raise ValueError('Remaining estimate exceeds the authorised sequence budget.')
                         row.update(state='submitting',resolution=res,estimate=estimate,source=source)
                         job.update(state='submitting',spent_estimate=round(job['spent_estimate']+estimate,4))
@@ -2896,11 +2933,11 @@ def production_worker(p,ident):
             if operation=='submit':
                 receipt={}
                 if source:tid=e.submit_extension(key,source_path,prompt,sec,res,'forward',context,imgs,voices,True,receipt=receipt)
-                else:tid=e.submit(key,job['model'],prompt,sec,res,job['ratio'],imgs,'reference',voices,receipt=receipt)
+                else:tid=e.submit(key,model,prompt,sec,res,ratio,imgs,'reference',voices,receipt=receipt)
                 e.job_path(tid)
-                plan={'action':'extend' if source else 'video','model':job['model'],'seconds':sec,'resolution':res,'ratio':job['ratio'],'input_mode':'reference','prompt':prompt}
+                plan={'action':'extend' if source else 'video','model':model,'seconds':sec,'resolution':res,'ratio':ratio,'input_mode':'reference','prompt':prompt}
                 if source:plan.update(source=source,direction='forward',context=context)
-                record={'task_id':tid,'submitted_at':time.time(),'model':job['model'],'seconds':sec,'resolution':res,'ratio':job['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'production_sequence':ident,'production':production_snapshot(plan,job['references'],('Extend forward: ' if source else '')+prompt),'submission_receipt':receipt}
+                record={'task_id':tid,'submitted_at':time.time(),'model':model,'seconds':sec,'resolution':res,'ratio':ratio,'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'production_sequence':ident,'production':production_snapshot(plan,refs,('Extend forward: ' if source else '')+prompt),'submission_receipt':receipt}
                 if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=sec)
                 with LOCK:
                     job=production_read(p);row=job['scenes'][i];row.update(task_id=tid,record=record,state='rendering');job.update(state='rendering');production_write(p,job)
@@ -2953,11 +2990,14 @@ def production_action(p,action,b):
     if action=='preview':return production_prepare(p,b)
     if action=='start':
         if b.get('confirm') is not True:raise ValueError('Approve the complete estimated sequence cost first.')
+        request_id=b.get('request_id')
+        if b.get('mode')=='independent' and (not isinstance(request_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',request_id)):raise ValueError('Preview and approve a fresh independent batch.')
+        if request_id and job and job.get('request_id')==request_id:return job
         if p.name in ACTIVE or p.name in CHAT_ACTIVE or (job and job['state'] not in ('done','cancelled')):raise ValueError('Finish, resume or cancel the existing sequence first.')
         if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
         new=production_prepare(p,b)
         if type(b.get('approved_cap')) not in (int,float) or not math.isfinite(b['approved_cap']) or abs(new['estimated_cap']-b['approved_cap'])>1e-6:raise ValueError('Estimate changed; review again.')
-        ident=secrets.token_hex(12);new.update(id=ident,state='queued',created=time.time(),assembly_file='Production '+ident+'.mp4',pause_requested=False)
+        ident=secrets.token_hex(12);new.update(id=ident,state='queued',created=time.time(),assembly_file='Production '+ident+'.mp4',pause_requested=False,request_id=request_id)
         production_write(p,new);production_start_worker(p,new);return new
     if not job or b.get('id')!=job['id']:raise ValueError('Sequence changed. Open Production again.')
     if action=='pause':
@@ -2974,7 +3014,8 @@ def production_action(p,action,b):
         if not row or not row.get('task_id'):raise ValueError('No confirmed failed task to retry.')
         # Retain the prior accepted provider ID; retry only this confirmed failure.
         if e.status(KEYS['argo'],row['task_id']).get('status','').lower() not in ('failed','error','cancelled','canceled','rejected','expired'):raise ValueError('Provider no longer reports a terminal failure. Do not retry.')
-        res=row.get('resolution',job['resolution']);cost=e.extension_estimate(job['context'],job['seconds'],res)[1] if row.get('source') else e.MODELS[job['model']][res]*job['seconds']
+        res=row.get('resolution',job['resolution']);sec=row.get('seconds',job['seconds']);model=row.get('model',job['model']);cost=e.extension_estimate(job['context'],sec,res)[1] if row.get('source') else e.MODELS[model][res]*sec
+        if job.get('budget') is not None and job['estimated_cap']+cost>job['budget']+1e-7:raise ValueError('Retry would exceed the original independent batch budget.')
         if type(b.get('approved_retry')) not in (int,float) or not math.isfinite(b['approved_retry']) or abs(b['approved_retry']-cost)>1e-6:raise ValueError('Retry estimate changed; refresh and approve again.')
         row.setdefault('attempts',[]).append({'task_id':row['task_id'],'estimate':row.get('estimate'),'state':'failed'})
         for k in ('task_id','record','progress','estimate'):row.pop(k,None)
@@ -2993,6 +3034,7 @@ def production_action(p,action,b):
         pending=[i for i,r in enumerate(job['scenes']) if r['state']=='pending']
         if not pending:raise ValueError('There are no unsubmitted clips left.')
         if res:
+            if job.get('mode')=='independent':raise ValueError('Independent batch quality is fixed per clip after approval. End and review a new batch to change it.')
             if res not in e.EXT_RATES or e.EXT_RATES[res]>e.EXT_RATES[job['resolution']]:raise ValueError('Only a supported quality at or below your approved cost is allowed. Higher quality needs a new review.')
             for i in pending:job['scenes'][i]['resolution']=res
         if instruction:

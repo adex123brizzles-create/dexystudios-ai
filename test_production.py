@@ -78,4 +78,55 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(job['state'],'done');self.assertEqual(len(self.calls),3)
     def test_catalogue(self):
         s.remember(self.p,'Actor',['actor.png']);self.assertEqual(s.production_catalog(self.p),{'Actor':['actor.png']})
+class IndependentBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.p=s.project(self.id().split('.')[-1][:65],create=True)
+        for name in ['perfume.png','shoe.png','watch.png','headphones.png','other.mp4']:
+            (self.p/'Media'/name).write_bytes(b'test')
+        key=patch.dict(s.KEYS,{'argo':'offline-test-key'});key.start();self.addCleanup(key.stop)
+        self.payload=dict(mode='independent',request_id='batch-test-1234567890',model='seedance-2.0-mini',resolution='720p',seconds=10,ratio='16:9',budget=3,clips=[
+            {'prompt':'Luxury perfume advertisement','references':['perfume.png']},
+            {'prompt':'Sports sneaker advertisement','references':['shoe.png']},
+            {'prompt':'Luxury wristwatch advertisement','references':['watch.png'],'model':'wan-3','seconds':8,'resolution':'720p'},
+            {'prompt':'Wireless headphones advertisement','references':['headphones.png']}])
+    def test_isolated_prompts_settings_and_media_no_join(self):
+        job=s.production_prepare(self.p,self.payload)
+        self.assertFalse(job['assemble']);self.assertAlmostEqual(job['estimated_cap'],3*.643+8*.058)
+        self.assertTrue(all(r['source'] is None for r in job['scenes']))
+        job.update(id='batch-test',state='queued',created=1,assembly_file='assembled.mp4',pause_requested=False)
+        s.production_write(self.p,job);s.ACTIVE[self.p.name]='batch-test'
+        calls=[]
+        def submit(key,model,prompt,seconds,res,ratio,imgs,mode,voices,**kwargs):
+            calls.append((model,seconds,res,ratio,prompt,[x.name for x in imgs]))
+            return 'batch-task-'+str(len(calls))
+        def download(key,tid,out):out.write_bytes(b'validated fake video');return out
+        with patch.object(s.e,'submit',side_effect=submit),patch.object(s.e,'submit_extension',side_effect=AssertionError('Independent clips cannot extend')),patch.object(s.e,'copy_join',side_effect=AssertionError('Default cannot assemble')),patch.object(s.e,'status',return_value={'status':'done'}),patch.object(s.e,'download',side_effect=download):
+            s.production_worker(self.p,'batch-test')
+        saved=s.production_read(self.p)
+        self.assertEqual(saved['state'],'done',saved.get('error'))
+        self.assertEqual(len(calls),4)
+        self.assertEqual([x[-1] for x in calls],[['perfume.png'],['shoe.png'],['watch.png'],['headphones.png']])
+        self.assertEqual(calls[2][:4],('wan-3',8,'720p','16:9'))
+        self.assertNotIn('perfume',calls[1][4])
+        self.assertEqual([r['file'] for r in saved['scenes']],['Clip 1.mp4','Clip 2.mp4','Clip 3.mp4','Clip 4.mp4'])
+        self.assertFalse((self.p/'Media'/'assembled.mp4').exists())
+        self.assertAlmostEqual(saved['spent_estimate'],saved['estimated_cap'])
+    def test_no_assembly_and_budget_validation(self):
+        self.assertFalse(s.production_prepare(self.p,dict(self.payload,assemble=True))['assemble'])
+        with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,budget=.5))
+        with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,source='other.mp4'))
+        with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,clips=[{'prompt':'new clip','references':['other.mp4']}]))
+        with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,clips=[{'prompt':'new clip','seconds':99}]))
+    def test_approval_and_duplicate_start(self):
+        plan=s.production_prepare(self.p,self.payload)
+        with self.assertRaises(ValueError):s.production_action(self.p,'start',self.payload)
+        approved=dict(self.payload,confirm=True,approved_cap=plan['estimated_cap'])
+        with patch.object(s,'production_start_worker') as start:
+            job=s.production_action(self.p,'start',approved)
+            self.assertEqual(s.production_action(self.p,'start',approved)['id'],job['id'])
+            start.assert_called_once()
+            job['state']='done';s.production_write(self.p,job)
+            self.assertEqual(s.production_action(self.p,'start',approved)['id'],job['id'])
+            start.assert_called_once()
+
 if __name__=='__main__':unittest.main()
