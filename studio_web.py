@@ -2708,6 +2708,286 @@ def start_chat_run(p,b):
         CHAT_RUNS.pop((p.name,ident),None);CHAT_ACTIVE.discard(p.name);raise
     return {'state':'running','stage':run['stage'],'text':''}
 
+# Autonomous production: one durable, explicitly approved sequence per project.
+# A known provider ID is always resumed; an ambiguous submission is never retried.
+PRODUCTION_STATES={'queued','rendering','saving','assembling','submitting'}
+def production_read(p):
+    path=p/'production_sequence.json'
+    if not path.exists():return None
+    if path.is_symlink():raise ValueError('Invalid production journal.')
+    return json.loads(path.read_text(encoding='utf-8'))
+
+def production_write(p,job):
+    job['updated']=time.time()
+    path=p/'production_sequence.json';tmp=p/('.production-'+secrets.token_hex(8)+'.tmp')
+    try:
+        with tmp.open('w',encoding='utf-8') as f:
+            json.dump(job,f,ensure_ascii=False);f.flush();os.fsync(f.fileno())
+        tmp.replace(path)
+    finally:tmp.unlink(missing_ok=True)
+
+def production_catalog(p):
+    out={}
+    for alias,names in memory(p).items():
+        if not isinstance(names,list):continue
+        valid=[]
+        for n in names:
+            try:
+                if target(p,n).suffix.lower() in e.IMAGE|{'.wav'}:valid.append(n)
+            except ValueError:pass
+        if valid:out[alias]=valid
+    return out
+
+def production_scenes(p,text):
+    if not isinstance(text,str) or not text.strip() or len(text)>MAX_CHAT_CHARS:raise ValueError('Paste a numbered script up to 60,000 characters.')
+    headings=[m for m in script_headings(text) if m[1].lower()=='clip']
+    rows=[]
+    if len(headings)>=2:
+        preamble=text[:headings[0].start()].strip()
+        for i,m in enumerate(headings):
+            end=headings[i+1].start() if i+1<len(headings) else len(text)
+            part=text[m.start():end].strip()
+            part=re.split(r'(?im)^\s*(?:FINAL ASSEMBLY|ASSEMBLY INSTRUCTIONS)\s*:',part,maxsplit=1)[0].strip()
+            if len(part)<60:raise ValueError('Write a complete scene for every numbered clip.')
+            rows.append({'number':clip_int(m[2]),'prompt':part,'state':'pending'})
+        # The global creative instructions are retained separately, and never interpreted as tool commands.
+        global_prompt=preamble
+    else:
+        m=re.search(r'(?i)\bclips?\s+(\d+)\s*(?:[-–—]|to|through)\s*(?:clip\s*)?(\d+)',text)
+        if not m:raise ValueError('Paste at least two numbered CLIP headings, or request a range from your saved script.')
+        a,b=map(int,m.groups())
+        if not 1<=a<b<=9999 or b-a>=30:raise ValueError('Choose an ascending range of 2–30 clips.')
+        index=project_script_index(e.read_chat(p))['clips']
+        for n in range(a,b+1):
+            if n not in index:raise ValueError(f'Clip {n} has no saved script. Paste its scene first.')
+            rows.append({'number':n,'prompt':index[n]['text'],'state':'pending'})
+        global_prompt=text
+    if not 2<=len(rows)<=30 or [r['number'] for r in rows]!=list(range(rows[0]['number'],rows[0]['number']+len(rows))):raise ValueError('Use 2–30 consecutive, unique clip numbers in order.')
+    return rows,global_prompt
+
+def production_prepare(p,b):
+    rows,global_prompt=production_scenes(p,b.get('text',''))
+    model=b.get('model','seedance-2.5');res=b.get('resolution','720p');sec=b.get('seconds',30);context=b.get('context',20);ratio=b.get('ratio','16:9')
+    if model!='seedance-2.5':raise ValueError('Native video extension currently supports Seedance 2.5 only.')
+    if res not in e.EXT_RATES or type(sec) is not int or type(context) is not int or not 2<=context<=30:raise ValueError('Choose supported extension quality, duration and video context.')
+    if ratio not in ('16:9','9:16','1:1'):raise ValueError('Choose a supported aspect ratio.')
+    _,ext_cost=e.extension_estimate(context,sec,res)
+    source=b.get('source') or None;first=rows[0]['number']
+    if source and target(p,source).suffix.lower() not in e.VIDEO:raise ValueError('Select an actual video as source, not a still frame.')
+    if source and e.info(target(p,source))['duration']<2:raise ValueError('The preceding video must contain at least two seconds of footage.')
+    if not source and first!=1:raise ValueError(f'Select the completed video for Clip {first-1} before continuing.')
+    refs=b.get('references',[])
+    if not isinstance(refs,list) or len(refs)>49 or any(not isinstance(n,str) for n in refs):raise ValueError('Choose original character/reference assets.')
+    refs=list(dict.fromkeys(refs))
+    imgs=[target(p,n) for n in refs if target(p,n).suffix.lower() in e.IMAGE]
+    audios=[target(p,n) for n in refs if target(p,n).suffix.lower()=='.wav']
+    if len(imgs)+len(audios)!=len(refs):raise ValueError('Use original still images or WAV references only. The video source is selected separately.')
+    if not imgs and re.search(r'(?i)\b(?:facial|face|character)\s+(?:reference|catalog)',global_prompt+' '+b['text']):raise ValueError('Select the original character catalogue images first; no generated frame will be substituted.')
+    e.validate_video_settings(model,sec,res,ratio,imgs,audios,[])
+    e.validate_voice_refs(model,audios,imgs,'reference')
+    prefix=[]
+    join=b.get('assemble') is True;include=b.get('include_earlier') is True
+    if include:
+        if not join or not source or first<=1:raise ValueError('Earlier clips require an extension source and assembly.')
+        prefix,issues=approved_selection(p,1,first-1)
+        if issues:raise ValueError('Approve earlier takes before full assembly: '+', '.join(issues))
+        if prefix[-1]!=source:raise ValueError('Use the approved preceding take as the extension source.')
+    # Conservative cap: planned tail may be shorter, never longer.
+    total=round(ext_cost*(len(rows)-(0 if source else 1))+(0 if source else sec*e.MODELS[model][res]),4)
+    for r in rows:
+        prompt=global_prompt+'\n\n'+r['prompt']
+        if len(prompt)+600>MAX_PRODUCTION_CHARS:raise ValueError(f'Clip {r["number"]} prompt is too long. Shorten shared instructions.')
+    return {'scenes':rows,'global_prompt':global_prompt,'source':source,'references':refs,'model':model,'resolution':res,'seconds':sec,'context':context,'ratio':ratio,'assemble':join,'prefix':prefix,'estimated_cap':total,'spent_estimate':0.0,'instruction_queue':[]}
+
+def production_record(p,row):
+    with (p/('extensions.jsonl' if row['kind']=='extension' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
+        f.write(json.dumps(row,ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
+
+def production_prompt(job,i):
+    row=job['scenes'][i]
+    update='\n'.join(x['text'] for x in job['instruction_queue'] if x['from_index']<=i)
+    prompt=(job['global_prompt']+'\n\n'+row['prompt']+'\n\nContinuity: generate only this numbered clip. Use original attached character references for identity and physique; preserve the supplied source video movement, visual continuity and existing soundtrack with no restart. No repeated source footage, no fade or cut to black.\n'+update).strip()
+    if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Queued instructions exceed the prompt limit. No generation submitted.')
+    return prompt
+
+def production_worker(p,ident):
+    try:
+        while True:
+            with LOCK:
+                job=production_read(p)
+                if job['id']!=ident:return
+                if job['state']=='submitting':
+                    job.update(state='uncertain',error='Studio stopped during submission. Check ArgoLink; no automatic paid retry.');production_write(p,job);return
+                if job['state'] not in PRODUCTION_STATES:return
+                i=next((i for i,r in enumerate(job['scenes']) if r['state']!='done'),len(job['scenes']))
+                if job.get('pause_requested') and (i==len(job['scenes']) or not job['scenes'][i].get('task_id')):
+                    job.update(state='paused',pause_requested=False);production_write(p,job);return
+                if i==len(job['scenes']):
+                    job.update(state='assembling' if job['assemble'] else 'done')
+                    production_write(p,job)
+                    if not job['assemble']:return
+                    names=job['prefix']+[r['file'] for r in job['scenes']]
+                    dest=p/'Media'/job['assembly_file']
+                    if dest.is_symlink():raise ValueError('Invalid assembly target.')
+                    if dest.exists():
+                        # An output created before a restart must be complete before reuse.
+                        if abs(e.info(dest)['duration']-sum(e.info(target(p,n))['duration'] for n in names))>max(.15,len(names)*.08):raise ValueError('Existing assembly duration is invalid.')
+                        job.update(state='done',error=None);production_write(p,job);return
+                    paths=[target(p,n) for n in names]
+                    operation='assemble'
+                else:
+                    row=job['scenes'][i];tid=row.get('task_id')
+                    if tid:
+                        if not KEYS['argo']:
+                            job.update(state='paused',error='Reconnect ArgoLink, then resume the recorded provider task.');production_write(p,job);return
+                        # Recover a journal interrupted immediately after persisting the provider receipt.
+                        if tid not in records(p):production_record(p,row['record'])
+                        job.update(state='rendering',error=None);production_write(p,job)
+                        operation='poll'
+                    else:
+                        source=job['source'] if i==0 else job['scenes'][i-1]['file']
+                        prompt=production_prompt(job,i)
+                        res=row.get('resolution',job['resolution']);sec=job['seconds'];context=job['context']
+                        imgs=[target(p,n) for n in job['references'] if Path(n).suffix.lower() in e.IMAGE]
+                        voices=[target(p,n) for n in job['references'] if n.lower().endswith('.wav')]
+                        key=KEYS['argo']
+                        if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
+                        if source:
+                            source_path=target(p,source);context=min(context,e.info(source_path)['duration'])
+                            _,estimate=e.extension_estimate(context,sec,res)
+                        else:estimate=sec*e.MODELS[job['model']][res]
+                        if job['spent_estimate']+estimate>job['estimated_cap']+1e-7:raise ValueError('Remaining estimate exceeds the authorised sequence budget.')
+                        row.update(state='submitting',resolution=res,estimate=estimate,source=source)
+                        job.update(state='submitting',spent_estimate=round(job['spent_estimate']+estimate,4))
+                        production_write(p,job);operation='submit'
+            if operation=='assemble':
+                # Stream copy only, atomic output; never silently recompress.
+                tmp=dest.with_name('.'+dest.stem+'.partial.mp4')
+                tmp.unlink(missing_ok=True)
+                try:e.copy_join(paths,tmp);tmp.replace(dest)
+                finally:tmp.unlink(missing_ok=True)
+                with LOCK:
+                    job=production_read(p);job.update(state='done',error=None);production_write(p,job)
+                    director_note(p,'Autonomous production complete. Original clips joined without recompression.',outputs=[dest.name],assembly_sources=names)
+                return
+            if operation=='submit':
+                receipt={}
+                if source:tid=e.submit_extension(key,source_path,prompt,sec,res,'forward',context,imgs,voices,True,receipt=receipt)
+                else:tid=e.submit(key,job['model'],prompt,sec,res,job['ratio'],imgs,'reference',voices,receipt=receipt)
+                e.job_path(tid)
+                plan={'action':'extend' if source else 'video','model':job['model'],'seconds':sec,'resolution':res,'ratio':job['ratio'],'input_mode':'reference','prompt':prompt}
+                if source:plan.update(source=source,direction='forward',context=context)
+                record={'task_id':tid,'submitted_at':time.time(),'model':job['model'],'seconds':sec,'resolution':res,'ratio':job['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'production_sequence':ident,'production':production_snapshot(plan,job['references'],('Extend forward: ' if source else '')+prompt),'submission_receipt':receipt}
+                if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=sec)
+                with LOCK:
+                    job=production_read(p);row=job['scenes'][i];row.update(task_id=tid,record=record,state='rendering');job.update(state='rendering');production_write(p,job)
+                    production_record(p,record)
+                continue
+            # Poll using the durable provider ID. Transient status failures do not submit new jobs.
+            try:status=e.status(KEYS['argo'],tid)
+            except Exception:
+                with LOCK:
+                    job=production_read(p);job.update(error='Provider status temporarily unavailable; checking again.');production_write(p,job)
+                time.sleep(20);continue
+            st=str(status.get('status','unknown')).lower()
+            if st in ('failed','error','cancelled','canceled','rejected','expired'):
+                with LOCK:
+                    job=production_read(p);job['scenes'][i]['state']='failed';job.update(state='failed',error=f'Provider reported {st} for Clip {row["number"]}. No retry was charged.');production_write(p,job)
+                return
+            if st!='done':
+                with LOCK:
+                    job=production_read(p);job['scenes'][i]['progress']=status.get('progress');job.update(error=None);production_write(p,job)
+                time.sleep(12);continue
+            with LOCK:
+                job=production_read(p);row=job['scenes'][i];record=records(p)[tid]
+                old=saved_clip(p,tid,record)
+                path=target(p,old) if old else reserve_numbered_output(p,tid,record,row['number'])
+                job.update(state='saving');production_write(p,job)
+            if not old:e.download(KEYS['argo'],tid,path)
+            with LOCK:
+                job=production_read(p);row=job['scenes'][i]
+                production_record(p,dict(record,saved=path.name,**({'extension':path.name} if record['kind']=='extension' else {}),provider_usage=provider_usage(status)))
+                row.update(state='done',file=path.name,progress=100);job.update(state='queued',error=None);production_write(p,job)
+                director_note(p,f'Clip {row["number"]} saved. Continuing the authorised sequence.',outputs=[path.name],task_id=tid)
+    except Exception as ex:
+        with LOCK:
+            job=production_read(p)
+            if job and job['id']==ident:
+                state='uncertain' if job['state']=='submitting' else 'assembly_failed' if job['state']=='assembling' else 'paused'
+                job.update(state=state,error=error_text(ex));production_write(p,job)
+    finally:
+        with LOCK:
+            if ACTIVE.get(p.name)==ident:ACTIVE.pop(p.name,None)
+
+def production_start_worker(p,job):
+    if p.name in ACTIVE or p.name in CHAT_ACTIVE:raise ValueError('Wait for the other Director request to finish.')
+    ACTIVE[p.name]=job['id']
+    try:threading.Thread(target=production_worker,args=(p,job['id']),daemon=True).start()
+    except Exception:ACTIVE.pop(p.name,None);raise
+
+def production_action(p,action,b):
+    job=production_read(p)
+    if action=='preview':return production_prepare(p,b)
+    if action=='start':
+        if b.get('confirm') is not True:raise ValueError('Approve the complete estimated sequence cost first.')
+        if p.name in ACTIVE or p.name in CHAT_ACTIVE or (job and job['state'] not in ('done','cancelled')):raise ValueError('Finish, resume or cancel the existing sequence first.')
+        if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
+        new=production_prepare(p,b)
+        if type(b.get('approved_cap')) not in (int,float) or not math.isfinite(b['approved_cap']) or abs(new['estimated_cap']-b['approved_cap'])>1e-6:raise ValueError('Estimate changed; review again.')
+        ident=secrets.token_hex(12);new.update(id=ident,state='queued',created=time.time(),assembly_file='Production '+ident+'.mp4',pause_requested=False)
+        production_write(p,new);production_start_worker(p,new);return new
+    if not job or b.get('id')!=job['id']:raise ValueError('Sequence changed. Open Production again.')
+    if action=='pause':
+        if job['state'] not in PRODUCTION_STATES:raise ValueError('No running sequence.')
+        job['pause_requested']=True;production_write(p,job);return job
+    if action=='resume':
+        if job['state'] not in ('paused','assembly_failed'):raise ValueError('Only a safely paused sequence can resume. Uncertain submissions require provider reconciliation.')
+        if p.name in ACTIVE:raise ValueError('Previous worker is still stopping; refresh and try again.')
+        job.update(state='queued',pause_requested=False,error=None);production_write(p,job);production_start_worker(p,job);return job
+    if action=='retry':
+        if job['state']!='failed' or p.name in ACTIVE:raise ValueError('Retry is available only after a confirmed provider failure.')
+        if b.get('confirm') is not True:raise ValueError('Approve the additional estimated retry cost first.')
+        row=next((r for r in job['scenes'] if r['state']=='failed'),None)
+        if not row or not row.get('task_id'):raise ValueError('No confirmed failed task to retry.')
+        # Retain the prior accepted provider ID; retry only this confirmed failure.
+        if e.status(KEYS['argo'],row['task_id']).get('status','').lower() not in ('failed','error','cancelled','canceled','rejected','expired'):raise ValueError('Provider no longer reports a terminal failure. Do not retry.')
+        res=row.get('resolution',job['resolution']);cost=e.extension_estimate(job['context'],job['seconds'],res)[1] if row.get('source') else e.MODELS[job['model']][res]*job['seconds']
+        if type(b.get('approved_retry')) not in (int,float) or not math.isfinite(b['approved_retry']) or abs(b['approved_retry']-cost)>1e-6:raise ValueError('Retry estimate changed; refresh and approve again.')
+        row.setdefault('attempts',[]).append({'task_id':row['task_id'],'estimate':row.get('estimate'),'state':'failed'})
+        for k in ('task_id','record','progress','estimate'):row.pop(k,None)
+        row['state']='pending'
+        job.update(state='queued',pause_requested=False,error=None,estimated_cap=round(job['estimated_cap']+cost,4));production_write(p,job);production_start_worker(p,job);return job
+    if action=='cancel':
+        if job['state'] in PRODUCTION_STATES or p.name in ACTIVE:raise ValueError('Pause first and wait for the in-flight clip to finish.')
+        if b.get('confirm') is not True:raise ValueError('Confirm ending the sequence; saved clips are retained.')
+        job.update(state='cancelled');production_write(p,job);return job
+    if action=='queue':
+        if job['state'] not in PRODUCTION_STATES|{'paused'}:raise ValueError('Sequence is not accepting changes.')
+        instruction=b.get('text','').strip() if isinstance(b.get('text'),str) else ''
+        res=b.get('resolution')
+        if not instruction and not res:raise ValueError('Enter an instruction or quality change.')
+        if len(instruction)>2000 or len(job['instruction_queue'])>=20:raise ValueError('Queue limit exceeded.')
+        pending=[i for i,r in enumerate(job['scenes']) if r['state']=='pending']
+        if not pending:raise ValueError('There are no unsubmitted clips left.')
+        if res:
+            if res not in e.EXT_RATES or e.EXT_RATES[res]>e.EXT_RATES[job['resolution']]:raise ValueError('Only a supported quality at or below your approved cost is allowed. Higher quality needs a new review.')
+            for i in pending:job['scenes'][i]['resolution']=res
+        if instruction:
+            job['instruction_queue'].append({'from_index':pending[0],'text':instruction})
+            for i in pending:production_prompt(job,i)
+        production_write(p,job);return job
+    raise ValueError('Unknown production action.')
+
+def production_recover():
+    for name in project_names():
+        try:
+            p=project(name);job=production_read(p)
+            if not job or job['state'] not in PRODUCTION_STATES:continue
+            if job['state']=='submitting':
+                job.update(state='uncertain',error='Restart during provider submission. No automatic retry. Check provider tasks.');production_write(p,job)
+            else:production_start_worker(p,job)
+        except Exception as ex:print('Production recovery:',error_text(ex),flush=True)
+
 # Separate persistent publishing namespace; never writes inside an existing project.
 PUBLISHER=ap.Publisher(ROOT.parent/(ROOT.name+'.autopublisher'),
     lambda:global_library(project_names())[0],
@@ -2778,6 +3058,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'job_id':job['id'],'title':job['title'],'source_duration':ap.probe(p/'movie.mp4')[2]})
                 if action=='job':return self.reply(PUBLISHER.read(PUBLISHER.folder(q.get('id'))))
                 return self.reply({'error':'Not found'},404)
+            if u.path=='/studio-api/production':
+                self.guard()
+                with LOCK:
+                    p=project(q['project']);return self.reply({'job':production_read(p),'catalogue':production_catalog(p)})
             if u.path=='/studio-api/chat-run':
                 self.guard()
                 with LOCK:return self.reply(chat_run_status(project(q['project']),q.get('request_id')))
@@ -3137,6 +3421,9 @@ class Handler(BaseHTTPRequestHandler):
                     name=import_library_asset(p,b.get('source'),b.get('file'))
                     return self.reply({'name':name})
                 p=library_project(b.get('project')) if u.path=='/studio-api/delete' else project(b.get('project'))
+                if u.path.startswith('/studio-api/production/'):
+                    action=u.path.rsplit('/',1)[1];result=production_action(p,action,b)
+                    return self.reply(result if action=='preview' else {'job':result})
                 if p.name in CHAT_ACTIVE:raise ValueError('Director is still working in this project. Wait or refresh before retrying.')
                 if u.path=='/studio-api/rename-project':
                     return self.reply({'project':rename_project(p,b.get('name'))})
@@ -3286,6 +3573,7 @@ class Handler(BaseHTTPRequestHandler):
                         append(p,{'role':'assistant','text':f'Approved Clips {first}–{last} joined in numerical order without recompression. All original takes remain in the Library.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
                     PENDING.pop(t);out=e.chat_execute(item[1],item[2],p/'Media',p/'Voices');append(p,{'role':'assistant','text':'Saved to your library.','outputs':[x.name for x in out]});return self.reply({'ok':True,'references':[x.name for x in out] if item[1]['action']=='set_reference' else []})
                 if u.path=='/studio-api/generate':
+                    if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                     if b.get('approve') is not True:raise ValueError('Approve the paid request first.')
                     req=str(b.get('request',''))
                     if not re.fullmatch(r'[A-Za-z0-9-]{12,100}',req):raise ValueError('Invalid request identifier.')
@@ -3320,6 +3608,10 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path=='/studio-api/save':
                     tid=b['task'];r=records(p).get(tid)
                     if not r:raise ValueError('Unknown task.')
+                    if r.get('production_sequence') and p.name in ACTIVE and ACTIVE[p.name]==r['production_sequence']:
+                        old=saved_clip(p,tid,r)
+                        if old:return self.reply({'name':old})
+                        raise ValueError('Production server is saving this clip automatically.')
                     if r.get('deleted_output'):raise ValueError('This output was deleted. Automatic retrieval is disabled.')
                     prefix='extension_' if r.get('kind')=='extension' or r.get('source') else 'generated_'
                     old=saved_clip(p,tid,r)
@@ -3346,4 +3638,6 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if hasattr(self,'heartbeat_stop'):self.heartbeat_stop.set()
 
-if __name__=='__main__':ThreadingHTTPServer(('127.0.0.1',8502),Handler).serve_forever()
+if __name__=='__main__':
+    production_recover()
+    ThreadingHTTPServer(('127.0.0.1',8502),Handler).serve_forever()
