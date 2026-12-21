@@ -183,6 +183,57 @@ class DirectorAutoTests(unittest.TestCase):
         self.assertIn('unverified',resets['7'])
         with self.assertRaises(ValueError):s.director_extension_guard(modes,0,3,rows)
 
+    def test_boundary_frame_passes_with_master_on_quality_reset_only_same_scene(self):
+        self.obj['scenes'][0]['reference_files']=['Dexy face.png','Dexy body.png']
+        self.obj['scenes'][1]['reference_files']=['Dexy face.png','Dexy body.png']
+        # Previous lineage is already one extension; next EXTEND triggers reset.
+        self.obj['scenes'][0]['same_scene']=True
+        plan=self.plan()
+        job=s.production_prepare(self.p,self.payload(plan,max_native_chain=1,clip_modes={'7':'extend','8':'extend'}))
+        job.update(id='director-boundary-test',state='queued',pause_requested=False,assembly_file='unused.mp4');s.production_write(self.p,job)
+        calls=[]
+        def extract(path,out):
+            out.write_bytes(b'synthetic frame');return 'last'
+        def ext(key,path,prompt,sec,res,direction,context,refs,voices,generate_audio,**kw):
+            calls.append(('extend',[x.name for x in refs],prompt));return 'boundary-seven'
+        def fresh(key,model,prompt,sec,res,ratio,imgs,mode,voices,**kw):
+            calls.append(('new',[x.name for x in imgs],prompt));return 'boundary-eight'
+        def download(key,tid,out):out.write_bytes(b'fake');return out
+        with patch.object(s.e,'last_usable_frame',side_effect=extract),patch.object(s.e,'submit_extension',side_effect=ext),patch.object(s.e,'submit',side_effect=fresh),patch.object(s.e,'status',return_value={'status':'done'}),patch.object(s.e,'download',side_effect=download):
+            s.production_worker(self.p,job['id'])
+        result=s.production_read(self.p)
+        self.assertEqual(result['state'],'done',result.get('error'))
+        self.assertEqual([x[0] for x in calls],['extend','new'])
+        self.assertEqual(calls[0][1][:2],['Dexy face.png','Dexy body.png'])
+        self.assertEqual(calls[1][1][:2],['Dexy face.png','Dexy body.png'])
+        self.assertTrue(calls[0][1][-1].startswith('reference_boundary_'))
+        self.assertTrue(calls[1][1][-1].startswith('reference_boundary_'))
+        self.assertNotEqual(calls[0][1][-1],calls[1][1][-1])
+        self.assertEqual(result['scenes'][1]['record']['boundary_reference']['source_file'],result['scenes'][0]['file'])
+        self.assertIn('BOUNDARY STILL',calls[1][2])
+        self.assertEqual(len(calls),2)
+
+    def test_new_scene_omits_boundary_even_after_a_continuation(self):
+        plan=self.plan()
+        job=s.production_prepare(self.p,self.payload(plan))
+        job.update(id='director-new-scene-test',state='queued',pause_requested=False,assembly_file='unused.mp4');s.production_write(self.p,job)
+        calls=[]
+        def extract(path,out):
+            out.write_bytes(b'frame');return 'last'
+        def ext(key,path,prompt,sec,res,direction,context,refs,voices,generate_audio,**kw):
+            calls.append([x.name for x in refs]);return 'new-scene-seven'
+        def fresh(key,model,prompt,sec,res,ratio,imgs,mode,voices,**kw):
+            calls.append([x.name for x in imgs]);return 'new-scene-eight'
+        def download(key,tid,out):out.write_bytes(b'fake');return out
+        with patch.object(s.e,'last_usable_frame',side_effect=extract) as extraction,patch.object(s.e,'submit_extension',side_effect=ext),patch.object(s.e,'submit',side_effect=fresh),patch.object(s.e,'status',return_value={'status':'done'}),patch.object(s.e,'download',side_effect=download):
+            s.production_worker(self.p,job['id'])
+        result=s.production_read(self.p)
+        self.assertEqual(result['state'],'done',result.get('error'))
+        self.assertEqual(extraction.call_count,1)
+        self.assertTrue(any(x.startswith('reference_boundary_') for x in calls[0]))
+        self.assertFalse(any(x.startswith('reference_boundary_') for x in calls[1]))
+        self.assertNotIn('boundary_reference',result['scenes'][1]['record'])
+
     def test_quality_reset_submits_fresh_without_old_video(self):
         plan=self.plan()
         job=s.production_prepare(self.p,self.payload(plan,max_native_chain=1,clip_modes={'7':'extend','8':'extend'}))

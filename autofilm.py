@@ -200,7 +200,7 @@ class AutoFilm:
         return {**{k:j.get(k) for k in ('id','state','phase','message','title','input_mode','durations','images_done','spent_estimate','budget','pause_requested','crowd_size','partial_cut','review_required','clip_start','continue_project')},
                 'review_items':review_items(j),'reference_notes':[a['reference_note'] for a in j.get('assets',[]) if a.get('reference_note')],
                 'voice_count':sum(bool(a.get('voices')) for a in j.get('assets',[])),
-                'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'ending_location':r.get('ending_location'),'ending_story_time':r.get('ending_story_time'),'extension_source_clip':r.get('extension_source_clip'),'actual_route':r.get('actual_route'),'visual_reference_clip':r.get('visual_reference_clip'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and r.get('continuation') and not r.get('continuity_review')),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
+                'scenes':[{'number':r['number'],'title':r['title'],'state':r['state'],'location':r.get('location'),'story_time':r.get('story_time'),'ending_location':r.get('ending_location'),'ending_story_time':r.get('ending_story_time'),'extension_source_clip':r.get('extension_source_clip'),'actual_route':r.get('actual_route'),'quality_reset':r.get('quality_reset'),'boundary_warning':r.get('boundary_warning'),'visual_reference_clip':r.get('visual_reference_clip'),'transition_reason':r.get('transition_reason'),'continuation':bool(i and r.get('continuation') and not r.get('continuity_review')),'takes':[None]*len(r['takes'])} for i,r in enumerate(j['scenes'])]}
     def save(self,p,j,worker=True):
         with self.s.LOCK:
             old=self.read(p)
@@ -491,7 +491,7 @@ class AutoFilm:
                     r.update(state='done' if good else 'provisional',file=t['file'],selected_task=t['task_id'])
                     if good:r.pop('draft_review',None)
                     else:r['draft_review']='You selected this saved take. Original AI review: '+str(t['review']['reason'])[:800]
-                    record=t.get('record',{});r['actual_route']='extend' if record.get('source') else 'reference' if record.get('continuity_reference') else 'new_scene'
+                    record=t.get('record',{});r['actual_route']='extend' if record.get('source') else 'reference' if record.get('continuity_reference') or record.get('boundary_reference') else 'new_scene'
                     r['visual_reference_clip']=(record.get('continuity_reference') or {}).get('clip')
                     if record.get('continuity_fallback'):r['continuity_review']=record['continuity_fallback']
                     else:r.pop('continuity_review',None)
@@ -1345,6 +1345,24 @@ class AutoFilm:
     def first_pass_left(self,j,index):
         return sum(cost for n,cost in enumerate(j['max_costs']) if n>index and j['scenes'][n]['state'] not in FINISHED_CLIPS)
 
+    def native_chain_depth(self,p,j,index,source):
+        # Trace actually submitted and selected takes, including handoff footage.
+        depth,seen=0,set()
+        by_file={r['file']:r for r in j['scenes'][:index] if r.get('file')}
+        while source and source not in seen:
+            seen.add(source);old=by_file.get(source)
+            if not old:
+                external,_=self.s.director_extension_lineage(p,source)
+                return None if external is None else depth+external
+            take=next((t for t in old.get('takes',[]) if t.get('file')==source and t.get('task_id')==old.get('selected_task')),None)
+            if not take:return None
+            record=take.get('record',{})
+            if record.get('kind')=='generation':return depth
+            parent=record.get('source')
+            if record.get('kind')!='extension' or not parent:return None
+            depth+=1;source=parent
+        return None
+
     def visual_continuity_reference(self,p,j,row,index,ip,vp):
         """For a fresh shot, choose earlier accepted footage, never a rejected
         take or an unrelated flashback. Return a silent excerpt and provenance."""
@@ -1361,6 +1379,7 @@ class AutoFilm:
             start=(norm(old.get('location')),norm(old.get('story_time')))
             end=(norm(old.get('ending_location')),norm(old.get('ending_story_time')))
             explicit=old['number']==wanted
+            if old is j['scenes'][index-1] and not explicit:continue
             if explicit or all(opening) and opening in (start,end):
                 candidates.append((explicit,old['number'],opening==end or explicit,old))
         for _,number,tail,old in sorted(candidates,key=lambda x:(x[0],x[1]),reverse=True):
@@ -1454,7 +1473,7 @@ class AutoFilm:
             if 'director_transition_reason' not in row:row['director_transition_reason']=row.get('transition_reason','')
             extend=set_boundary(j,row,prior)
             external=bool(index==0 and extend and j.get('continuation_source'))
-            fallback=None
+            fallback=None;reset=None;boundary=None
             explicit=j.get('input_mode')=='full_script' and j['script_sections'][index].get('route')=='extend'
             unverified=bool(explicit and prior and prior.get('state')=='provisional' and any(t.get('file')==prior.get('file') and t.get('technical_ok') and t.get('review_unavailable') for t in prior.get('takes',[])))
             # Minor visual review flags must not automatically break a continuous
@@ -1473,14 +1492,40 @@ class AutoFilm:
             elif extend and usable_flagged:
                 row['metadata_review']='Native extension retained a technically usable preceding take with review flags. Review the join after the first draft.'
             source=j['continuation_source'] if external else prior['file'] if extend else None
+            boundary_source=source
+            # A deliberate fresh camera setup in the same time and place can
+            # also use the last frame for geography without extending the video.
+            normalize=lambda x:' '.join(str(x or '').casefold().split())
+            opening=(normalize(row.get('location')),normalize(row.get('story_time')))
+            prior_ending=(normalize(prior.get('ending_location') or prior.get('location')),normalize(prior.get('ending_story_time') or prior.get('story_time'))) if prior else ('','')
+            explicit_new=(j.get('input_mode')=='full_script' and j['script_sections'][index].get('route')=='new_scene') or row.get('operator_route')=='new_scene' or (j.get('input_mode')!='full_script' and brief_routes(j.get('brief',''),len(j['durations'])).get(row['number'])=='new_scene')
+            if not source and not fallback and not explicit_new and prior and prior.get('state')=='done' and not prior.get('lineage_stale') and all(opening) and opening==prior_ending:
+                boundary_source=prior.get('file')
+            if source:
+                depth=self.native_chain_depth(p,j,index,source)
+                # By default reset after two actual extensions. Imported
+                # handoffs lacking provenance retain explicit routing; do not
+                # disrupt an active film solely because lineage is unavailable.
+                quality=(next((t.get('review',{}) for t in prior.get('takes',[]) if t.get('file')==source),{}) if prior else {})
+                reason=str(quality.get('reason',''))
+                degraded=bool(re.search(r'(?i)facial drift|identity drift|soften(?:ed|ing) face|face (?:distort|blur)|degraded facial|mottled|texture degradation',reason)) and quality.get('pass') is False
+                if (depth is not None and depth>=2) or degraded:
+                    reset='Quality risk in the preceding take' if degraded else 'Two consecutive native extensions reached'
+                    source=None
             self.save(p,j)
             self.backfill_voices(p,j,index)
             imgs,voices,mapping,ip,vp=self.render_refs(p,j,row)
             if source:self.s.check_current_sources(p,[source])
             context=min(20,self.e.info(self.s.target(p,source))['duration']) if source else None
             estimate=self.e.extension_estimate(context,row['seconds'],j['resolution'])[1] if source else self.e.MODELS[MODEL][j['resolution']]*row['seconds']
-            visual_ref=None if source else self.visual_continuity_reference(p,j,row,index,ip,vp)
+            visual_ref=None if source or boundary_source else self.visual_continuity_reference(p,j,row,index,ip,vp)
             if visual_ref:estimate=visual_ref['estimate']
+            if boundary_source:
+                boundary=self.s.boundary_reference(p,boundary_source,MODEL,row['seconds'],j['resolution'],j['ratio'],ip,vp,int(bool(source)))
+                if boundary:
+                    imgs.append(boundary['file']);ip.append(self.s.target(p,boundary['file']))
+                else:row['boundary_warning']='Ending still unavailable or reference capacity full; using available locked masters without a retake.'
+            if reset:row['quality_reset']=reset
             faithful=j.get('input_mode')=='full_script'
             correction=''
             if row['takes']:
@@ -1490,12 +1535,14 @@ class AutoFilm:
             if new_speakers and faithful:correction+='\nKeep the exact scripted dialogue and timing. Isolate each new speaker’s existing solo line where possible for voice sampling; never add or lengthen dialogue.'
             if voices:correction+='\nUse every named @Audio reference exclusively for its assigned speaker. Preserve vocal identity, accent, natural pacing and expressive tone; never transfer voices between cast members.'
             if visual_ref:correction+=f"\nVISUAL CONTINUITY ONLY: @Video1 is a silent excerpt from earlier accepted Clip {visual_ref['clip']}. Match the established setting, cast placement, crowd scale, props and lighting where the script returns to that scene. Do NOT extend this footage, copy its actions or dialogue, or blend it into flashbacks. Generate the exact new timed shot; original named images and audio samples remain authoritative."
+            if boundary:correction+=self.s.continuity_frame_direction(len(imgs),boundary_source)
+            if reset:correction+='\nQUALITY RESET: '+reset+'. Generate a fresh same-scene continuation. Do not extend or regenerate existing footage; preserve all action, dialogue and time/location.'
             if fallback:correction+='\nContinuity recovery: recreate the intended opening from the locked identities, environment and the intended last pose/action of the previous clip without copying its visual mistakes: '+str(prior.get('ending',''))[:1000]
             if j.get('crowd_size'):
                 correction+=f"\nCURRENT PRODUCTION CROWD DIRECTION (overrides sparse crowd in prior text/reference): Whenever the public confrontation/mob scene is present, stage a substantial crowd of approximately {j['crowd_size']} diverse people, spread in a naturally dense semicircle, multiple depth layers and realistic varied ordinary clothing. Wide establishing shots must convey the scale. The named principal characters are separately locked and remain prominently identifiable; anonymous background extras do not require individual reference sheets. No cloned faces or artificial identical extras. Preserve the crowd's geography and density across continuing scenes. Do not insert this crowd into private flashbacks, offices, homes or unrelated scenes. Tight close-ups need not show everyone."
             if j.get('clarifications'):correction+='\nPRODUCTION CLARIFICATIONS (future shots only; preserve exact screenplay and approved budget): '+ ' | '.join(x['message'] for x in j['clarifications'][-3:])[:1200]
             if row.get('operator_correction'):correction+='\nOperator-approved correction: '+row['operator_correction']
-            routing=("EXTEND CLIP "+str(index+j.get("clip_start",1)-1)+": begin exactly where the supplied accepted preceding clip ends; internal scene cuts are timed within this clip." if source else "NEW SCENE: generate a fresh opening in the specified location/time; do not extend any previous video. Preserve locked faces, wardrobe, props and voices.")
+            routing=("EXTEND CLIP "+str(index+j.get("clip_start",1)-1)+": begin exactly where the supplied accepted preceding clip ends; internal scene cuts are timed within this clip." if source else "FRESH SAME-SCENE CONTINUATION: continue the scripted action in the preceding setting and time without native video extension. Preserve locked faces, wardrobe, props and voices." if boundary_source else "NEW SCENE: generate a fresh opening in the specified location/time; do not extend any previous video. Preserve locked faces, wardrobe, props and voices.")
             action_text=re.sub(r'(?im)^(?:TRANSITION|OPENING MODE)\s*:\s*(?:NEW SCENE|EXTEND(?: CLIP \d+)?)[^\n]*\n','',row['prompt'],count=1)
             if faithful:
                 section=j['script_sections'][index]
@@ -1509,6 +1556,7 @@ class AutoFilm:
                 # only redundant appearance prose already represented by the reference sheets.
                 full_mapping='\n'.join(mapping)
                 imgs,voices,mapping,ip,vp=self.render_refs(p,j,row,compact=True)
+                if boundary:imgs.append(boundary['file']);ip.append(self.s.target(p,boundary['file']))
                 prompt=prefix+'\n'.join(mapping)+prompt[len(prefix)+len(full_mapping):]
             if len(prompt)>12000:raise ValueError('Compiled scene prompt exceeds the provider limit. No video submitted for this clip.')
             if j['spent_estimate']+estimate>j['budget']+1e-7:
@@ -1527,6 +1575,8 @@ class AutoFilm:
             record={'task_id':tid,'submitted_at':time.time(),'model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number']+j.get('clip_start',1)-1,'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices+([visual_ref['file']] if visual_ref else []),prompt),'submission_receipt':receipt}
             if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=row['seconds'])
             if visual_ref:record['continuity_reference']=visual_ref
+            if boundary:record['boundary_reference']=boundary
+            if reset:record['quality_reset']=reset
             if fallback:record['continuity_fallback']=fallback
             take={'task_id':tid,'record':record,'refs':imgs,'submitted':time.time()}
             row['takes'].append(take);row['state']='rendering';j['inflight']=None;self.save(p,j)
@@ -1565,7 +1615,7 @@ class AutoFilm:
                 take['review']={'pass':False,'score':0,'reason':'Returned media has the wrong duration, resolution, aspect ratio or missing required audio track.'};self.save(p,j);return
             j['message']='Reviewing Clip '+str(row['number'])+' for identity and continuity.';self.save(p,j)
             with tempfile.TemporaryDirectory() as td:
-                images=[('Locked original reference '+n,self.s.target(p,n)) for n in take['refs'][:12]]
+                images=[('Locked original reference '+n,self.s.target(p,n)) for n in take['refs'][:12] if not n.startswith('reference_boundary_')]
                 for stamp,img in self.e.samples(path,6,td):images.append((f'Generated video frame at {stamp:.2f}s',img))
                 if take.get('record',{}).get('source'):
                     previous=self.s.target(p,take['record']['source']);frame=Path(td)/'previous.jpg'
