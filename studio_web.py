@@ -1148,6 +1148,25 @@ def approved_extend(p,command):
 def append(p,item):
     e.save_chat(p,e.read_chat(p)+[item])
 
+def typed_approval(p,b,proposal_id=None):
+    # A chat approval authorises only the exact, latest review visible in this
+    # project. Never feed an approval phrase to the planning model or select
+    # an old token when a newer reply supersedes that review.
+    if 'approval_text' not in b:return None
+    text=b['approval_text']
+    if not isinstance(text,str) or not re.fullmatch(r'(?:please\s+)?(?:i\s+approve|approve|approved)(?:\s+please)?[.!]?',text.strip(),re.I):
+        raise ValueError('Enter an explicit approval such as “Approve”.')
+    latest=next((m for m in reversed(e.read_chat(p)) if m.get('role')=='assistant'),{})
+    if proposal_id is not None:
+        matches=latest.get('director_auto_proposal',{}).get('id')==proposal_id
+    else:
+        matches=bool(b.get('token')) and latest.get('approval')==b['token']
+    if not matches:raise ValueError('The current review changed. Refresh and review it before approving.')
+    return {'role':'user','text':text.strip(),'approval_command':True}
+
+def record_typed_approval(p,message):
+    if message:append(p,message)
+
 def error_text(ex):
     msg=str(ex)
     for k in KEYS.values():
@@ -4143,7 +4162,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.17';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.18';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -4184,7 +4203,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.17'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.18'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -4288,6 +4307,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_chat(self,p,b):
         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
         command,names=validate_chat_message(b);mode=b.get('mode','local')
+        if mode=='director' and re.fullmatch(r'(?:please\s+)?(?:i\s+approve|approve|approved)(?:\s+please)?[.!]?',command,re.I):
+            return self.reply({'ok':True,'chat_reply':{'role':'assistant','text':'Refresh Director and type Approve again on the current review, or use its approval button. No operation was started.'},'keep_references':True})
         if mode=='director' and not names and not b.get('attachments_only') and not b.get('production_mode') and not b.get('creative_workflow') and production_status_request(command):
             status=production_status(p,include_wallet=True)
             item={'role':'assistant','text':status_message(status),'production_status':True}
@@ -4636,8 +4657,10 @@ class Handler(BaseHTTPRequestHandler):
                     if action=='start' and existing and existing.get('request_id')==b.get('proposal_id'):return self.reply({'job':existing})
                     auto=AUTOFILM.read(p)
                     if auto and auto['state'] not in af.TERMINAL:raise ValueError('Complete or end AutoFilm first.')
+                    approval=typed_approval(p,b,b.get('proposal_id')) if action=='start' else None
                     payload=director_auto_payload(p,b)
                     result=production_action(p,action,payload)
+                    record_typed_approval(p,approval)
                     return self.reply(result if action=='preview' else {'job':result})
                 if u.path.startswith('/studio-api/production/'):
                     if b.get('director_auto'):raise ValueError('Use the Director automation approval.')
@@ -4810,19 +4833,21 @@ class Handler(BaseHTTPRequestHandler):
                     t=b.get('token');item=PENDING.get(t)
                     if not item or item[0]!=p.name or time.time()-item[3]>3600:raise ValueError('Action expired. Send the command again.')
                     if b.get('approve') is not True:raise ValueError('Approval required.')
+                    approval=typed_approval(p,b)
                     if item[1].get('action') in ('video','extend','image'):
                         if p.name in ACTIVE:raise ValueError('A director workflow is already running.')
                         if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
                         approved=edited_proposal(p,get_proposal(p,t),b)
                         check_current_sources(p,[approved.get('source')]+approved.get('references',[])+approved.get('visual_sources',[]))
-                        PENDING.pop(t);append(p,{'role':'assistant','text':'Approved production prompt and references.','approved_proposal':dict(approved,mapping=reference_mapping(approved),submitted_prompt=proposal_prompt(approved))});start_director(p,approved);return self.reply({'ok':True})
+                        PENDING.pop(t);record_typed_approval(p,approval);append(p,{'role':'assistant','text':'Approved production prompt and references.','approved_proposal':dict(approved,mapping=reference_mapping(approved),submitted_prompt=proposal_prompt(approved))});start_director(p,approved);return self.reply({'ok':True})
                     if item[1].get('approved_range'):
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                         first,last=item[1]['approved_range'];current,issues=approved_selection(p,first,last)
                         if issues or current!=item[2]:raise ValueError('Approved takes changed since review. Request a fresh assembly before joining.')
                         out=e.chat_execute(item[1],current,p/'Media',p/'Voices');PENDING.pop(t)
+                        record_typed_approval(p,approval)
                         append(p,{'role':'assistant','text':f'Approved Clips {first}–{last} joined in numerical order without recompression. All original takes remain in the Library.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
-                    PENDING.pop(t);out=e.chat_execute(item[1],item[2],p/'Media',p/'Voices');append(p,{'role':'assistant','text':'Saved to your library.','outputs':[x.name for x in out]});return self.reply({'ok':True,'references':[x.name for x in out] if item[1]['action']=='set_reference' else []})
+                    PENDING.pop(t);out=e.chat_execute(item[1],item[2],p/'Media',p/'Voices');record_typed_approval(p,approval);append(p,{'role':'assistant','text':'Saved to your library.','outputs':[x.name for x in out]});return self.reply({'ok':True,'references':[x.name for x in out] if item[1]['action']=='set_reference' else []})
                 if u.path=='/studio-api/generate':
                     if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                     if b.get('approve') is not True:raise ValueError('Approve the paid request first.')
