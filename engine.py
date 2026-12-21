@@ -145,6 +145,35 @@ def frame(path,t,output):
     if not Path(output).is_file() or not Path(output).stat().st_size: raise ValueError('No frame at that timestamp. Try slightly earlier.')
     return t
 
+
+def last_usable_frame(path,output):
+    """Extract the actual final decoded frame losslessly, without resizing.
+    Only reject near-black/blank transitions, not normal low-light scenes.
+    Fall back to an earlier frame if the tail is black or cannot be decoded.
+    No provider calls; this is a continuity anchor, not an identity master.
+    """
+    path=Path(path);output=Path(output)
+    meta=info(path);duration=float(meta['duration'])
+    def usable(q):
+        with Image.open(q) as im:
+            lo,hi=im.convert('L').getextrema()
+            return hi>16 and hi-lo>4
+    try:
+        try:
+            ff(['-sseof',str(-min(.5,duration)),'-i',path,'-map','0:v:0','-an','-vf','reverse','-frames:v','1','-threads','1',output],60)
+            if usable(output):return 'last'
+        except (ValueError,RuntimeError,OSError):pass
+        for offset in (.2,.5,1.0):
+            output.unlink(missing_ok=True)
+            try:
+                stamp=frame(path,max(0,duration-offset),output)
+                if usable(output):return round(stamp,4)
+            except (ValueError,RuntimeError,OSError):continue
+        raise ValueError('No usable nonblank ending frame was decoded.')
+    except Exception:
+        output.unlink(missing_ok=True)
+        raise
+
 def image_data(path):
     with Image.open(path) as im:
         im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((768,768)); b=io.BytesIO(); im.save(b,'JPEG',quality=82)

@@ -251,6 +251,23 @@ class AutoFilmTests(unittest.TestCase):
         self.assertEqual(j['scenes'][1]['resolved_route'],'extend')
         self.assertEqual([x['prompt'] for x in j['scenes']],[x['text'] for x in j['script_sections']])
         self.assertEqual(j['spent_estimate'],0)
+    def test_same_scene_chain_resets_with_boundary_without_retake(self):
+        self.create(duration=120,budget=100.0)
+        self.locations=['Hallway']*4;self.story_times=['Night one']*4;self.dialogues=['']*4
+        def extract(path,out):
+            shutil.copyfile(self.original,out);return 'last'
+        j=self.execute(last_usable_frame=extract,info=lambda path:{'duration':120 if 'AutoFilm ' in path.name or '.autofilm-' in path.name else 30,'fps':25,'audio':True})
+        self.assertEqual(j['state'],'done',j.get('error'))
+        vids=[v for v in self.calls if v[0]=='video']
+        self.assertEqual(len(vids),4)
+        self.assertEqual([bool(v[1]) for v in vids],[False,True,True,False])
+        self.assertTrue(all(len(r['takes'])==1 for r in j['scenes']))
+        for i in range(1,4):
+            self.assertIn('Dexy Original.png',vids[i][2])
+            self.assertTrue(any(n.startswith('reference_boundary_') for n in vids[i][2]))
+            self.assertEqual(j['scenes'][i]['takes'][0]['record']['boundary_reference']['source_file'],j['scenes'][i-1]['file'])
+        self.assertIn('QUALITY RESET',vids[3][3])
+
     def test_flashback_return_references_accepted_earlier_clip_without_extension(self):
         self.create(duration=90,budget=60.0,retakes=0)
         self.locations=['Street','Office','Street'];self.story_times=['Present','Past','Present'];self.dialogues=['','','']
