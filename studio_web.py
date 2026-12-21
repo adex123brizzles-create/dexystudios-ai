@@ -1535,6 +1535,10 @@ def identify_voice_segments(p,source,aliases,history,key,emit=None,extra_context
             'If uncertain, return confirmed=false and null timestamps. Do NOT infer identity merely from appearance. '
             'Do not reuse one speaker for another character. Return a separate segment per requested name.')
 
+    if isinstance(extra_context,dict) and 'director_voice_mapping' in extra_context:
+        instruction+=(' Director voice lock: match actual audible spoken words to the named speaker’s exact scripted dialogue in director_voice_mapping. '
+            'For every confirmed segment return matched_dialogue (the complete exact allowed script line) and heard_words (a verbatim audible fragment within that line, at least two words). '
+            'If the same phrase is spoken by multiple speakers or the words do not match, set confirmed=false. Exclude overlapping speech and prominent music. Never guess from appearance or voice resemblance.')
     director_stage(emit,'assets','Preparing voice extraction','Reading the selected clip once; originals untouched',[source.name])
     with tempfile.TemporaryDirectory(prefix='dexy-voices-') as td:
         if gemini:
@@ -3324,6 +3328,174 @@ def director_auto_last(p):
     record=jobs[selected['task_id']];plans=recovered_take_plans(p,jobs)
     return selected,dict(record,**{k:v for k,v in plans.get(selected['task_id'],{}).items() if k not in record}),opts
 
+def director_speaker_names(values):
+    if not isinstance(values,list):return []
+    names={}
+    for v in values:
+        if not isinstance(v,str):continue
+        name=v.strip()
+        if not name or len(name)>80 or '\n' in name or af.anonymous_group({'name':name}):continue
+        names.setdefault(name.casefold(),name)
+    return list(names.values())
+
+def director_dialogue_tokens(text):
+    return ' '.join(re.findall(r"[^\W_]+",str(text).casefold(),re.UNICODE))
+
+def director_dialogue_map(prompt,speakers,proposed=()):
+    """Extract evidence of scripted words, never synthesize or infer dialogue."""
+    result={name:[] for name in speakers}
+    for alias in speakers:
+        named=re.escape(alias)
+        # Standard screenplay labels, including same-line cues and Markdown.
+        pattern=r'(?im)(?:^|\n)\s*(?:[-*#]+\s*)?'+named+r'\s*(?:\([^\n)]{1,60}\))?\s*\*{0,2}\s*:\s*([^\n]+)'
+        inline=r'(?i)(?<!\w)'+named+r'\s*(?:\([^\n)]{1,60}\)|[, ]{0,3})?\s*(?:says?|asks?|replies|responds|whispers|shouts|murmurs|exclaims|tells?)(?:[^"“\n]{0,80})["“]([^"”\n]+)["”]'
+        for pattern_ in (pattern,inline):
+            for m in re.finditer(pattern_,prompt):
+                line=m[1].strip().strip('"“”* ')
+                if 2<=len(director_dialogue_tokens(line).split())<=100 and line not in result[alias]:result[alias].append(line[:600])
+    if isinstance(proposed,list):
+        names={n.casefold():n for n in speakers};tokens=director_dialogue_tokens(prompt)
+        for item in proposed:
+            if not isinstance(item,dict) or not isinstance(item.get('speaker'),str) or not isinstance(item.get('text'),str):continue
+            alias=names.get(item['speaker'].strip().casefold());line=item['text'].strip()[:600];line_tokens=director_dialogue_tokens(line)
+            if not alias or len(line_tokens.split())<2:continue
+            # Verify the exact spoken words exist in the source script and its
+            # immediately preceding named cue matches the proposed speaker.
+            for match in re.finditer(r'(?<!\w)'+re.escape(line_tokens)+r'(?!\w)',tokens):
+                before=tokens[max(0,match.start()-160):match.start()]
+                cues=[]
+                for name in speakers:
+                    for m in re.finditer(r'(?<!\w)'+re.escape(director_dialogue_tokens(name))+r'(?!\w)',before):cues.append((m.start(),name))
+                if cues and max(cues)[1]==alias and line not in result[alias]:result[alias].append(line);break
+    return {k:v[:12] for k,v in result.items() if v}
+
+def director_historical_voice_clips(p,takes,index):
+    # Only current, project-local takes. Prefer the approved version, otherwise
+    # the latest usable saved take for each numbered clip.
+    jobs=clip_jobs(p);chosen={}
+    for t in takes:
+        n=t['clip_number']
+        if n not in chosen or chosen[n]['review_status']!='approved':chosen[n]=t
+    out=[]
+    for n,t in sorted(chosen.items(),reverse=True)[:30]:
+        record=jobs.get(t['task_id'],{})
+        script=record.get('prompt') or index.get(n,{}).get('text','')
+        out.append({'number':n,'file':t['file'],'prompt':str(script)[:3500]})
+    return out
+
+def director_voice_sources(scenes,historical,proposed):
+    known={n.casefold():n for r in scenes for n in r.get('speakers',[])}
+    by_num={r['number']:r for r in historical}
+    sources={name:[] for name in known.values()}
+    # Planner indexes past dialogue without claiming to have heard it. The
+    # audiovisual verifier must confirm each segment before it is saved.
+    if isinstance(proposed,list):
+        for v in proposed:
+            if not isinstance(v,dict) or not isinstance(v.get('name'),str):continue
+            alias=known.get(v['name'].strip().casefold())
+            clips=v.get('clips',[])
+            if not alias or not isinstance(clips,list):continue
+            for n in clips:
+                if type(n) is int and n in by_num and by_num[n] not in sources[alias]:sources[alias].append(by_num[n])
+    for alias in sources:
+        for clip in historical:
+            # Fallback for explicitly labeled dialogue. Do not select mere
+            # presence/appearance as evidence of who is speaking.
+            if re.search(r'(?im)(?<!\w)'+re.escape(alias)+r'\s*(?:\([^\n)]{1,50}\))?\s*:',clip['prompt']) and clip not in sources[alias]:
+                sources[alias].append(clip)
+        sources[alias]=sources[alias][:3]
+    return {k:v for k,v in sources.items() if v}
+
+def director_voice_refs(p,job,row):
+    refs=list(row.get('references',job['references']))
+    if not job.get('director_auto') or not job.get('auto_voice',False) or not row.get('speaker_metadata'):return refs
+    names={x.casefold() for x in row.get('speakers',[])}
+    aliases=voice_aliases(p,refs)
+    # A mapped WAV belongs to that character alone; omit it for silent scenes.
+    refs=[n for n in refs if n not in aliases or aliases[n].casefold() in names]
+    for alias,lock in job.get('voice_locks',{}).items():
+        if alias.casefold() in names and lock.get('file'):
+            refs.append(lock['file'])
+    return list(dict.fromkeys(refs))
+
+def director_voice_next(p,job,i):
+    if not job.get('director_auto') or not job.get('auto_voice',False) or i>=len(job['scenes']):return None
+    scenes=job['scenes'];row=scenes[i];locks=job.setdefault('voice_locks',{})
+    speakers=row.get('speakers',[])
+    catalog=production_catalog(p)
+    # Prefer an already saved, named original voice, never replace it with a
+    # newly extracted approximation. Explicitly deselected WAVs stay excluded.
+    allowed=set(job.get('references',[]))
+    for alias in speakers:
+        if any(k.casefold()==alias.casefold() for k in locks):continue
+        for name,files in catalog.items():
+            if name.casefold()!=alias.casefold():continue
+            for n in files:
+                if n in allowed and n.lower().endswith('.wav'):
+                    locks[alias]={'file':n,'source':'saved character reference'};break
+    for alias in speakers:
+        if any(k.casefold()==alias.casefold() for k in locks):continue
+        # A character may speak in a single remaining clip but have a past
+        # voice, or first appear now and speak again later in this sequence.
+        if any(name.casefold()==alias.casefold() and any(n.lower().endswith('.wav') for n in files) for name,files in catalog.items()):continue
+        historical=job.get('voice_sources',{}).get(alias,[])
+        generated=[{'number':r['number'],'file':r['file'],'prompt':r['prompt'],'dialogue_map':r.get('dialogue_map',{})} for r in scenes[:i] if r.get('file') and any(n.casefold()==alias.casefold() for n in r.get('speakers',[]))]
+        candidates=historical+generated
+        attempts=job.setdefault('voice_attempts',[])
+        used=[a for a in attempts if alias.casefold() in [n.casefold() for n in a.get('aliases',[])]]
+        if len(used)>=2:continue
+        for candidate in candidates:
+            if candidate['file'] in {a['file'] for a in used} or not candidate.get('dialogue_map',{}).get(alias):continue
+            try:
+                path=target(p,candidate['file']);check_current_sources(p,[path.name])
+                info=e.info(path)
+                if not info.get('audio') or not 2<=info['duration']<=120:continue
+            except (ValueError,OSError,RuntimeError):continue
+            # Group other missing speakers from this source in a single request.
+            group=[alias]
+            for other in speakers:
+                if other==alias or other not in candidate.get('dialogue_map',{}) or any(k.casefold()==other.casefold() for k in locks):continue
+                if any(name.casefold()==other.casefold() and any(n.lower().endswith('.wav') for n in files) for name,files in catalog.items()):continue
+                previous=[a for a in attempts if other.casefold() in [n.casefold() for n in a.get('aliases',[])]]
+                if len(previous)>=2 or any(a['file']==path.name for a in previous):continue
+                if any(c['file']==path.name for c in job.get('voice_sources',{}).get(other,[])) or any(r.get('file')==path.name and other in r.get('speakers',[]) for r in scenes[:i]):group.append(other)
+            return {'file':path.name,'number':candidate['number'],'prompt':candidate['prompt'],'dialogue_map':{a:candidate['dialogue_map'][a] for a in group},'source_dialogue_map':candidate['dialogue_map'],'aliases':group,'state':'analyzing'}
+    for alias in speakers:
+        if any(k.casefold()==alias.casefold() for k in locks):continue
+        if any(alias in r.get('speakers',[]) for r in scenes[:i]) or alias in job.get('voice_sources',{}):
+            note=f'Clip {row["number"]}: {alias} has no verified saved voice yet; no other speaker will be substituted.'
+            if note not in job.setdefault('voice_warnings',[]):job['voice_warnings'].append(note)
+    return None
+
+def director_voice_extract(p,job,attempt):
+    source=target(p,attempt['file'])
+    segments,duration=identify_voice_segments(p,source,attempt['aliases'],[],KEYS['argo'],extra_context={'clip':attempt['number'],'prompt':attempt['prompt'],'director_voice_mapping':attempt.get('dialogue_map',{}),'all_scripted_speakers':attempt.get('source_dialogue_map',attempt.get('dialogue_map',{}))},strict=True)
+    found={};used=[];warnings=[]
+    for alias in attempt['aliases']:
+        matches=[r for r in segments if isinstance(r,dict) and isinstance(r.get('alias'),str) and r['alias'].casefold()==alias.casefold()]
+        r=matches[0] if len(matches)==1 else {}
+        start,end=r.get('start'),r.get('end')
+        valid=r.get('confirmed') is True and type(start) in (int,float) and type(end) in (int,float) and math.isfinite(start) and math.isfinite(end) and 0<=start<end<=duration and 2<=end-start<=3.1 and not any(start<b and end>a for a,b in used)
+        heard=director_dialogue_tokens(r.get('heard_words',''))
+        matched=director_dialogue_tokens(r.get('matched_dialogue',''))
+        allowed=[director_dialogue_tokens(t) for t in attempt.get('dialogue_map',{}).get(alias,[])]
+        # A match must quote the approved script line and enough actual words
+        # from it to distinguish the speaker. The analyzer supplied timestamps.
+        valid=valid and matched in allowed and len(heard.split())>=2 and bool(re.search(r'(?<!\w)'+re.escape(heard)+r'(?!\w)',matched))
+        if heard and any(re.search(r'(?<!\w)'+re.escape(heard)+r'(?!\w)',director_dialogue_tokens(line)) for name,lines in attempt.get('source_dialogue_map',attempt.get('dialogue_map',{})).items() if name!=alias for line in lines):valid=False
+        if not valid:warnings.append(alias+': no confidently isolated script-matched dialogue in Clip '+str(attempt['number']));continue
+        out=e.unique(p/'Voices',alias+'_voice','.wav')
+        try:
+            e.extract_voice(source,start,end,out,False)
+            if not af.AutoFilm.audible_wav(out):raise ValueError('Extracted speech was silent or too quiet.')
+            e.validate_voice_refs('seedance-2.5',[out],[],'reference')
+            # Keep durable provenance, including which exact source take supplied the voice.
+            found[alias]={'file':out.name,'source':source.name,'clip':attempt['number'],'start':start,'end':end,'evidence':str(r.get('reason') or '')[:300]}
+            used.append((start,end))
+        except (ValueError,RuntimeError,OSError) as exc:
+            out.unlink(missing_ok=True);warnings.append(alias+': '+error_text(exc))
+    return found,warnings
+
 def director_auto_plan(p,command,chosen,h):
     old=production_read(p)
     if old and old['state'] not in ('done','cancelled'):raise ValueError('An unfinished sequence already exists. Use its controls to resume or end it.')
@@ -3364,8 +3536,9 @@ def director_auto_plan(p,command,chosen,h):
                 add(msg['attachments'])
                 if refs:break
     if not KEYS['argo']:raise ValueError('Connect ArgoLink for Director planning.')
-    context={'request':command,'first':first,'end':end or None,'saved_scenes':saved,'last_take':{'number':last['clip_number'],'file':last['file'],'prompt':str(recipe.get('submitted_prompt') or recipe.get('prompt',''))[:10000]},'existing_reference_files':refs,'named_reference_assets':{k:[x for x in v if x in refs] for k,v in aliases.items()},'conversation':director_history(h,command,True),'previous_settings':{k:recipe.get(k) for k in ('seconds','resolution','ratio','model')}}
-    system='''You are the autonomous film Director. Plan ONLY the remaining numbered clips in this existing project, not completed clips. Return JSON only: {"clarification":"","scenes":[{"number":7,"mode":"extend","prompt":"","seconds":30,"new_references":["Name"]}],"new_references":[{"name":"Name","prompt":"Photorealistic character or important location reference description"}],"guidance":"global continuity, dialogue/voice, wardrobe, cinematography, sound and story constraints"}. For every existing saved scene, preserve exact supplied text (prompt may be empty); never rewrite it. If script has gaps and story outline gives sufficient information, write only the missing full scene prompts; otherwise ask ONE concise clarification. If no end supplied, infer a finite ending and number of clips from the story only, maximum 30; if impossible ask how many clips/ending. Native extend ONLY for immediate continuous action from the preceding actual video in the same time and place; fresh new for time/place changes or intentional hard cuts. Respect explicit [EXTEND] or [NEW], including flashbacks within a clip (do not confuse internal cut with boundary). Never invent reference filenames. Identify truly NEW important characters/locations/props needing a visual anchor, not already established even if existing references are unnamed; no new reference for an established character, costume, or setting. New references must have precise names and visual descriptions, and be linked only to relevant scenes. No excessive background extras or unnecessary reference sheets. Preserve existing voice and image masters. No media generation.'''
+    historical=director_historical_voice_clips(p,takes,index)
+    context={'request':command,'first':first,'end':end or None,'saved_scenes':saved,'last_take':{'number':last['clip_number'],'file':last['file'],'prompt':str(recipe.get('submitted_prompt') or recipe.get('prompt',''))[:10000]},'historical_clips':historical,'existing_reference_files':refs,'named_reference_assets':{k:[x for x in v if x in refs] for k,v in aliases.items()},'conversation':director_history(h,command,True),'previous_settings':{k:recipe.get(k) for k in ('seconds','resolution','ratio','model')}}
+    system='''You are the autonomous film Director. Plan ONLY the remaining numbered clips in this existing project, not completed clips. Return JSON only: {"clarification":"","scenes":[{"number":7,"mode":"extend","prompt":"","seconds":30,"new_references":["Name"],"speakers":["Character name"],"dialogue":[{"speaker":"Character name","text":"Exact spoken words"}]}],"historical_dialogue":[{"number":1,"lines":[{"speaker":"Character name","text":"Exact spoken words"}]}],"historical_voice_sources":[{"name":"Character name","clips":[1,3]}],"new_references":[{"name":"Name","prompt":"Photorealistic character or important location reference description"}],"guidance":"global continuity, dialogue/voice, wardrobe, cinematography, sound and story constraints"}. For every existing saved scene, preserve exact supplied text (prompt may be empty); never rewrite it. If script has gaps and story outline gives sufficient information, write only the missing full scene prompts; otherwise ask ONE concise clarification. If no end supplied, infer a finite ending and number of clips from the story only, maximum 30; if impossible ask how many clips/ending. Native extend ONLY for immediate continuous action from the preceding actual video in the same time and place; fresh new for time/place changes or intentional hard cuts. Respect explicit [EXTEND] or [NEW], including flashbacks within a clip (do not confuse internal cut with boundary). Never invent reference filenames. Identify truly NEW important characters/locations/props needing a visual anchor, not already established even if existing references are unnamed; no new reference for an established character, costume, or setting. New references must have precise names and visual descriptions, and be linked only to relevant scenes. No excessive background extras or unnecessary reference sheets. Preserve existing voice and image masters. For every scene, return speakers: exact canonical names of all named characters who actually speak, including offscreen dialogue; [] for silent scenes. Do not list silent onscreen characters, anonymous background crowds or incidental sound. Return dialogue with exact verbatim utterances and their actual scripted speaker for all remaining scenes. Return historical_dialogue for candidate completed clips by extracting only words explicitly spoken in their recorded script and mapping each to the named speaker. Do not invent, paraphrase or attribute a line merely because a character appears there. Use the same name across all clips, matching existing named assets. Based on historical_clips scripts, return historical_voice_sources only for speakers in remaining scenes, with numbered completed clips likely to contain their isolated spoken dialogue (maximum three per name, earliest suitable first). Do not guess audio timestamps or claim to hear audio; a separate audiovisual verifier will confirm the sample. First speech by a recurring character should be naturally delivered solo where the supplied dialogue allows, with no overlapping voices or loud music. Do not rewrite existing dialogue. No media generation.'''
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     visual_paths=[target(p,last['file'])]+[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE][:10]
     visual=append_visual_context(content,visual_paths,'Inspect existing reference images and the final clip.')
@@ -3406,14 +3579,37 @@ def director_auto_plan(p,command,chosen,h):
         if type(sec) is not int or not 4<=sec<=30:sec=30
         needs=r.get('new_references',[])
         if not isinstance(needs,list):needs=[]
-        clean.append({'number':n,'prompt':prompt,'mode':mode,'seconds':sec,'new_references':[x['name'] for x in new if x['name'] in needs]})
+        clean.append({'number':n,'prompt':prompt,'mode':mode,'seconds':sec,'speakers':director_speaker_names(r.get('speakers',[])),'speaker_metadata':isinstance(r.get('speakers'),list),'new_references':[x['name'] for x in new if x['name'] in needs]})
+    canonical={a.casefold():a for a in aliases}
+    for r in clean:
+        r['speakers']=[canonical.setdefault(a.casefold(),a) for a in r['speakers']]
+    # Include mapped original WAVs for named speakers even if earlier script
+    # lacked their names (e.g. a model-developed remaining scene).
+    for alias in canonical.values():
+        if any(alias in r['speakers'] for r in clean):add(aliases.get(alias,[]))
+    for r,raw_scene in zip(clean,scenes):
+        r['dialogue_map']=director_dialogue_map(r['prompt'],r['speakers'],raw_scene.get('dialogue',[]))
+    past_dialogue=obj.get('historical_dialogue',[])
+    if not isinstance(past_dialogue,list):past_dialogue=[]
+    all_speakers=list(dict.fromkeys(a for r in clean for a in r['speakers']))
+    for old_clip in historical:
+        proposed=next((x.get('lines',[]) for x in past_dialogue if isinstance(x,dict) and x.get('number')==old_clip['number']),[])
+        old_clip['dialogue_map']=director_dialogue_map(old_clip['prompt'],all_speakers,proposed)
+    voice_sources=director_voice_sources(clean,historical,obj.get('historical_voice_sources',[]))
+    for alias in all_speakers:
+        # Exact script labels can reveal other candidate clips omitted by the planner.
+        rows=voice_sources.setdefault(alias,[])
+        for old_clip in historical:
+            if alias in old_clip['dialogue_map'] and old_clip not in rows:rows.append(old_clip)
+        voice_sources[alias]=[x for x in rows if alias in x.get('dialogue_map',{})][:3]
+    voice_sources={k:v for k,v in voice_sources.items() if v}
     # Never generate an unused proposed image.
     new=[x for x in new if any(x['name'] in r['new_references'] for r in clean)]
     ratio=recipe.get('ratio') or last.get('ratio') or '16:9'
     if ratio not in ('16:9','9:16','1:1'):ratio='16:9'
     resolution=recipe.get('resolution','720p')
     if resolution not in e.EXT_RATES:resolution='720p'
-    proposal={'id':secrets.token_hex(16),'source':last['file'],'source_ratio':ratio,'source_number':last['clip_number'],'references':refs,'scenes':clean,'new_references':new,'resolution':resolution,'ratio':ratio,'context':20,'guidance':str(obj.get('guidance',''))[:3000],'request':command[:2000]}
+    proposal={'id':secrets.token_hex(16),'source':last['file'],'source_ratio':ratio,'source_number':last['clip_number'],'references':refs,'scenes':clean,'voice_sources':voice_sources,'new_references':new,'resolution':resolution,'ratio':ratio,'context':20,'guidance':str(obj.get('guidance',''))[:3000],'request':command[:2000]}
     return {'role':'assistant','text':f'I found saved Clip {last["clip_number"]}. Review the remaining {len(clean)} clips, format, quality and reference plan below. I will not remake existing references or retake completed footage.','director_auto_proposal':proposal}
 
 def director_auto_payload(p,b):
@@ -3440,13 +3636,13 @@ def director_auto_payload(p,b):
     if not isinstance(extra,str) or len(extra)>2000:raise ValueError('Final directions must be under 2,000 characters.')
     rows=plan['scenes'];text='\n\n'.join(r['prompt'] for r in rows)
     # Pass a validated server-owned plan to the durable sequential worker.
-    return {'mode':'sequential','director_auto':True,'text':text,'source':plan['source'],'model':'seedance-2.5','resolution':res,'ratio':ratio,'seconds':duration or rows[0]['seconds'],'context':plan['context'],'references':refs,'clip_modes':modes,'director_rows':rows,'duration_override':duration,'new_reference_plan':new,'guidance':plan['guidance']+'\n'+plan['request']+'\n'+extra,'assemble':False,'request_id':ident,'confirm':b.get('confirm'),'approved_cap':b.get('approved_cap')}
+    return {'mode':'sequential','director_auto':True,'text':text,'source':plan['source'],'model':'seedance-2.5','resolution':res,'ratio':ratio,'seconds':duration or rows[0]['seconds'],'context':plan['context'],'references':refs,'clip_modes':modes,'director_rows':rows,'duration_override':duration,'auto_voice':b.get('auto_voice',True) is True,'voice_sources':plan.get('voice_sources',{}),'new_reference_plan':new,'guidance':plan['guidance']+'\n'+plan['request']+'\n'+extra,'assemble':False,'request_id':ident,'confirm':b.get('confirm'),'approved_cap':b.get('approved_cap')}
 
 def production_prepare(p,b):
     if b.get('mode')=='independent':return production_prepare_batch(p,b)
     if b.get('mode','sequential')!='sequential':raise ValueError('Unknown production mode.')
     if b.get('director_auto'):
-        rows=[{'number':r['number'],'prompt':r['prompt'],'state':'pending','seconds':b.get('duration_override') or r['seconds'],'new_references':r['new_references']} for r in b['director_rows']]
+        rows=[{'number':r['number'],'prompt':r['prompt'],'state':'pending','seconds':b.get('duration_override') or r['seconds'],'speakers':r.get('speakers',[]),'speaker_metadata':r.get('speaker_metadata',False),'dialogue_map':r.get('dialogue_map',{}),'new_references':r['new_references']} for r in b['director_rows']]
         global_prompt=b['guidance']
     else:rows,global_prompt=production_scenes(p,b.get('text',''))
     model=b.get('model','seedance-2.5');res=b.get('resolution','720p');sec=b.get('seconds',30);context=b.get('context',20);ratio=b.get('ratio','16:9')
@@ -3474,8 +3670,9 @@ def production_prepare(p,b):
     audios=[target(p,n) for n in refs if target(p,n).suffix.lower()=='.wav']
     if len(imgs)+len(audios)!=len(refs):raise ValueError('Use original still images or WAV references only. The video source is selected separately.')
     if not b.get('director_auto') and not imgs and re.search(r'(?i)\b(?:facial|face|character)\s+(?:reference|catalog)',global_prompt+' '+b['text']):raise ValueError('Select the original character catalogue images first; no generated frame will be substituted.')
-    e.validate_video_settings(model,sec,res,ratio,imgs,audios,[])
-    e.validate_voice_refs(model,audios,imgs,'reference')
+    scene_voice_filter=bool(b.get('director_auto') and b.get('auto_voice') and all(r.get('speaker_metadata') for r in rows))
+    e.validate_video_settings(model,sec,res,ratio,imgs,[] if scene_voice_filter else audios,[])
+    if not scene_voice_filter:e.validate_voice_refs(model,audios,imgs,'reference')
     prefix=[]
     join=b.get('assemble') is True;include=b.get('include_earlier') is True
     if include:
@@ -3487,16 +3684,26 @@ def production_prepare(p,b):
     new_plan=b.get('new_reference_plan',[]) if b.get('director_auto') else []
     for r in rows:
         d=r.get('seconds',sec)
-        e.validate_video_settings(model,d,res,ratio,imgs,audios,[])
+        e.validate_video_settings(model,d,res,ratio,imgs,[] if scene_voice_filter else audios,[])
         added=sum(x['name'] in r.get('new_references',[]) for x in new_plan)
         c=e.VIDEO_CAPABILITIES[model]
-        if len(imgs)+added>c['reference_images'] or len(imgs)+added+len(audios)+(r['render_mode']=='extend')>c['total']:raise ValueError(f'Clip {r["number"]}: too many reference assets. Deselect unused references.')
+        row_audios=audios;anticipated=0
+        if b.get('director_auto') and b.get('auto_voice') and r.get('speaker_metadata'):
+            mapping=voice_aliases(p,refs);speakers={n.casefold() for n in r['speakers']}
+            row_audios=[x for x in audios if x.name not in mapping or mapping[x.name].casefold() in speakers]
+            e.validate_video_settings(model,d,res,ratio,imgs,row_audios,[])
+            e.validate_voice_refs(model,row_audios,imgs,'reference')
+            catalog=production_catalog(p)
+            anticipated=sum(not any(a.casefold()==name and any(x.lower().endswith('.wav') for x in files) for a,files in catalog.items()) for name in speakers)
+            if len(row_audios)+anticipated>c['reference_audios'] or sum(e.voice_duration(x) for x in row_audios)+3.1*anticipated>c['reference_max']:
+                raise ValueError(f'Clip {r["number"]}: voice reference limit would be exceeded. Deselect unused audio or disable automatic extraction.')
+        if len(imgs)+added>c['reference_images'] or len(imgs)+added+len(row_audios)+anticipated+(r['render_mode']=='extend')>c['total']:raise ValueError(f'Clip {r["number"]}: too many reference assets. Deselect unused references.')
         r['estimate']=e.extension_estimate(context,d,res)[1] if r['render_mode']=='extend' else d*e.MODELS[model][res]
     total=round(sum(r['estimate'] for r in rows)+sum(e.IMAGE_RATES[x['model']] for x in new_plan),4)
     for r in rows:
         prompt=global_prompt+'\n\n'+r['prompt']
         if len(prompt)+600>MAX_PRODUCTION_CHARS:raise ValueError(f'Clip {r["number"]} prompt is too long. Shorten shared instructions.')
-    return {'mode':'sequential','scenes':rows,'global_prompt':global_prompt,'source':source,'references':refs,'model':model,'resolution':res,'seconds':sec,'context':context,'ratio':ratio,'assemble':join,'prefix':prefix,'estimated_cap':total,'spent_estimate':0.0,'instruction_queue':[],'director_auto':bool(b.get('director_auto')),'new_references':new_plan}
+    return {'mode':'sequential','scenes':rows,'global_prompt':global_prompt,'source':source,'references':refs,'model':model,'resolution':res,'seconds':sec,'context':context,'ratio':ratio,'assemble':join,'prefix':prefix,'estimated_cap':total,'spent_estimate':0.0,'instruction_queue':[],'director_auto':bool(b.get('director_auto')),'auto_voice':bool(b.get('director_auto') and b.get('auto_voice')),'voice_sources':b.get('voice_sources',{}) if b.get('director_auto') else {},'voice_locks':{},'voice_attempts':[],'voice_warnings':[],'new_references':new_plan}
 
 def production_record(p,row):
     with (p/('extensions.jsonl' if row['kind']=='extension' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
@@ -3524,11 +3731,21 @@ def production_worker(p,ident):
                 if job['state']=='submitting':
                     job.update(state='uncertain',error='Studio stopped during submission. Check ArgoLink; no automatic paid retry.');production_write(p,job);return
                 if job['state'] not in PRODUCTION_STATES:return
+                interrupted=[a for a in job.get('voice_attempts',[]) if a.get('state')=='analyzing']
+                if interrupted:
+                    for attempt in interrupted:
+                        attempt['state']='interrupted';job.setdefault('voice_warnings',[]).append('Voice analysis interrupted for '+', '.join(attempt['aliases'])+'. Same source will not be charged again automatically.')
+                    production_write(p,job)
                 i=next((i for i,r in enumerate(job['scenes']) if r['state']!='done'),len(job['scenes']))
                 pending_ref=next((x for x in job.get('new_references',[]) if not x.get('file')),None)
                 if job.get('pause_requested') and (i==len(job['scenes']) or not job['scenes'][i].get('task_id')):
                     job.update(state='paused',pause_requested=False);production_write(p,job);return
-                if pending_ref:
+                voice_attempt=None
+                if i<len(job['scenes']) and not pending_ref and not job['scenes'][i].get('task_id'):
+                    voice_attempt=director_voice_next(p,job,i)
+                if voice_attempt:
+                    job['voice_attempts'].append(voice_attempt);production_write(p,job);operation='voice'
+                elif pending_ref:
                     key=KEYS['argo']
                     if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
                     cost=e.IMAGE_RATES[pending_ref['model']]
@@ -3560,7 +3777,7 @@ def production_worker(p,ident):
                     else:
                         source=None if job.get('mode')=='independent' or row.get('render_mode')=='new' else (job['source'] if i==0 else job['scenes'][i-1]['file'])
                         prompt=production_prompt(job,i)
-                        res=row.get('resolution',job['resolution']);sec=row.get('seconds',job['seconds']);context=job['context'];model=row.get('model',job['model']);ratio=row.get('ratio',job['ratio']);refs=row.get('references',job['references'])
+                        res=row.get('resolution',job['resolution']);sec=row.get('seconds',job['seconds']);context=job['context'];model=row.get('model',job['model']);ratio=row.get('ratio',job['ratio']);refs=director_voice_refs(p,job,row)
                         refs=list(dict.fromkeys(refs+[x['file'] for x in job.get('new_references',[]) if x.get('file') and x['name'] in row.get('new_references',[])]))
                         imgs=[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE]
                         voices=[target(p,n) for n in refs if n.lower().endswith('.wav')]
@@ -3570,6 +3787,14 @@ def production_worker(p,ident):
                                 for n in names:labels.setdefault(n,alias)
                             mapping=[f'@Image {k+1}: {labels.get(x.name,x.name)}' for k,x in enumerate(imgs)]+[f'@Audio {k+1}: {labels.get(x.name,x.name)} (voice reference)' for k,x in enumerate(voices)]
                             if mapping:prompt+='\nReference roles: '+'; '.join(mapping)
+                            if job.get('auto_voice'):
+                                locked=job.get('voice_locks',{})
+                                assignments=[f'@Audio{k+1} is exclusively {labels[x.name]}: preserve accent, pitch, timbre and cadence; never assign this voice to another speaker.' for k,x in enumerate(voices) if x.name in labels]
+                                if assignments:prompt+='\nVoice continuity: '+' '.join(assignments)
+                                future={a for r in job['scenes'][i+1:] for a in r.get('speakers',[])}
+                                anchor=[a for a in row.get('speakers',[]) if a in future and a not in locked]
+                                if anchor:prompt+='\nVoice anchor for '+', '.join(anchor)+': where the existing dialogue allows, give each a clean solo 2–3 second spoken line with no overlapping voices or loud music. Preserve the exact script.'
+
                             if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Reference-mapped prompt exceeds the maximum length; no video submitted.')
                         e.validate_video_settings(model,sec,res,ratio,imgs,voices,[]);e.validate_voice_refs(model,voices,imgs,'reference')
                         key=KEYS['argo']
@@ -3583,6 +3808,22 @@ def production_worker(p,ident):
                         row.update(state='submitting',resolution=res,estimate=estimate,source=source)
                         job.update(state='submitting',spent_estimate=round(job['spent_estimate']+estimate,4))
                         production_write(p,job);operation='submit'
+            if operation=='voice':
+                try:found,warnings=director_voice_extract(p,job,voice_attempt)
+                except Exception as exc:
+                    found={};warnings=['Voice analysis unavailable for '+', '.join(voice_attempt['aliases'])+': '+error_text(exc)]
+                with LOCK:
+                    job=production_read(p);attempt=job['voice_attempts'][-1]
+                    attempt['state']='complete';attempt['warnings']=warnings
+                    for alias,lock in found.items():
+                        job['voice_locks'][alias]=lock
+                        remember(p,alias,[lock['file']])
+                    job['voice_warnings'].extend(warnings);production_write(p,job)
+                    if found:
+                        samples=[dict(lock,name=lock['file'],alias=alias) for alias,lock in found.items()]
+                        director_note(p,'Saved distinct character voice'+('s' if len(samples)>1 else '')+': '+', '.join(found),outputs=[x['name'] for x in samples],voice_samples=samples)
+                    if warnings:director_note(p,'Voice continuity review: '+'; '.join(warnings)+'. No video will be retaken or another speaker substituted.')
+                continue
             if operation=='reference':
                 name=director_image(p,pending_ref,key)
                 with LOCK:
@@ -3733,7 +3974,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.15';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.16';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3774,7 +4015,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.15'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.16'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
