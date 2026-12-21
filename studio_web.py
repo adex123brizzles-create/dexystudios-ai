@@ -2937,7 +2937,7 @@ def get_proposal(p,token):
     if not entry or entry[0]!=p.name or time.time()-entry[3]>3600 or entry[1].get('action') not in ('video','extend','image'):raise ValueError('This proposal is no longer active. Ask the director to prepare it again.')
     return entry[1]
 
-def edited_proposal(p,plan,body,render_settings=None):
+def proposal_draft(plan,body):
     draft=dict(plan)
     if 'prompt' in body:
         prompt=body['prompt']
@@ -2947,6 +2947,10 @@ def edited_proposal(p,plan,body,render_settings=None):
         prompts=body['image_prompts']
         if not isinstance(prompts,list) or len(prompts)!=len(plan.get('images',[])) or any(not isinstance(x,str) or not x.strip() or len(x)>6000 for x in prompts):raise ValueError('Invalid reference image prompts.')
         draft['images']=[dict(x,prompt=y.strip()) for x,y in zip(plan.get('images',[]),prompts)]
+    return draft
+
+def edited_proposal(p,plan,body,render_settings=None):
+    draft=proposal_draft(plan,body)
     locked=plan.get('action') in ('video','extend') or bool(plan.get('render_settings_locked'))
     if render_settings is not None:
         if plan.get('action') not in ('video','extend') or not isinstance(render_settings,dict) or set(render_settings)!={'model','seconds','resolution','ratio'}:
@@ -2961,6 +2965,56 @@ def edited_proposal(p,plan,body,render_settings=None):
     if locked:result['render_settings_locked']=True
     if result['action']!=plan['action']:raise ValueError('The edited prompt is not a valid production prompt.')
     return result
+
+def remap_reference_tokens(text,pairs):
+    """Renumber surviving reference tokens atomically; never let a removed
+    reference's former number refer to a different character."""
+    def key(label):return re.sub(r'\s+','',str(label)).casefold()
+    labels={key(old):new for old,new in pairs}
+    def replace(m):
+        label=key(m[0])
+        if label not in labels:return m[0]
+        return labels[label] or '(reference removed; use written scene description)'
+    return re.sub(r'(?i)@(?:image|video|audio)\s*\d+\b|<IMAGE_\d+>',replace,text)
+
+def remove_proposal_reference(p,plan,body):
+    rows=reference_mapping(plan)
+    selected=[(i,r) for i,r in enumerate(rows) if r['label']==body.get('label') and r['name']==body.get('file') and r['kind']==body.get('kind')]
+    if len(selected)!=1:raise ValueError('Select a reference from the current proposal.')
+    index,ref=selected[0];name=ref['name']
+    if ref.get('source') or plan.get('input_mode') in ('first','frames'):
+        raise ValueError('The extension source or required frame cannot be removed. Prepare a different source or input mode instead.')
+    draft=proposal_draft(plan,body)
+    if ref['kind']=='planned_image':
+        planned_index=sum(r['kind']=='planned_image' for r in rows[:index])
+        draft['images']=[x for i,x in enumerate(draft.get('images',[])) if i!=planned_index]
+    else:
+        draft['references']=[n for n in draft.get('references',[]) if n!=name]
+        draft['visual_sources']=[n for n in draft.get('visual_sources',[]) if n!=name]
+        # Removing a reference from this production must also remove it from
+        # any planned image generation which would otherwise still submit it.
+        images=[]
+        for img in draft.get('images',[]):
+            old_refs=img.get('references',[])
+            new_refs=[n for n in old_refs if n!=name]
+            if new_refs!=old_refs:
+                pairs=[(f'@Image {i+1}',f'@Image {new_refs.index(n)+1}' if n in new_refs else None) for i,n in enumerate(old_refs)]
+                img=dict(img,references=new_refs,prompt=remap_reference_tokens(img['prompt'],pairs))
+            images.append(img)
+        draft['images']=images
+    result=edited_proposal(p,draft,{})
+    new_rows=reference_mapping(result)
+    survivors=[r for i,r in enumerate(rows) if i!=index]
+    if [(r['name'],r['kind']) for r in survivors]!=[(r['name'],r['kind']) for r in new_rows]:
+        raise ValueError('The reference list changed unexpectedly. Refresh and review the current proposal.')
+    pairs=[(ref['label'],None)]+[(r['label'],n['label']) for r,n in zip(survivors,new_rows)]
+    updated=remap_reference_tokens(result['prompt'],pairs)
+    if len(updated)>MAX_PRODUCTION_CHARS:raise ValueError('The updated prompt exceeds the supported length. Shorten it before removing this reference.')
+    if result['action']!='image' and len(updated)>e.VIDEO_CAPABILITIES[result['model']]['prompt_max']:raise ValueError('The updated prompt exceeds the selected engine limit.')
+    result['prompt']=updated
+    result['message']='Removed '+ref['label']+' from this render only. Other references are retained and their labels are updated; original Library files and character profiles are unchanged. Review the updated prompt and estimate before generating.'
+    return result
+
 
 def restorable_proposal(history):
     # A saved pending review can survive a web worker restart; never reopen an
@@ -3469,7 +3523,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.12';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.13';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3510,7 +3564,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.12'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.13'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -4068,12 +4122,15 @@ class Handler(BaseHTTPRequestHandler):
                     result=edited_proposal(p,history[index]['proposal'],{})
                     result['message']='Saved proposal reopened. Review the render settings and cost before generating.'
                     append(p,proposal_item(p,result));return self.reply({'ok':True})
+                if u.path=='/studio-api/remove-proposal-reference':
+                    old=get_proposal(p,b.get('token'));result=remove_proposal_reference(p,old,b)
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/remove-proposal-voice':
-                    old=get_proposal(p,b.get('token'));draft=edited_proposal(p,old,b);name=b.get('file')
-                    if not isinstance(name,str) or not name.lower().endswith('.wav') or name not in draft['references']:raise ValueError('Select a voice reference in this proposal.')
-                    draft['references']=[x for x in draft['references'] if x!=name]
-                    result=edited_proposal(p,draft,{})
-                    result['message']='Voice removed from this proposal. Its saved character profile is unchanged. Review again before generating.'
+                    # Compatibility for older browser sessions.
+                    old=get_proposal(p,b.get('token'));name=b.get('file')
+                    row=next((r for r in reference_mapping(old) if r['kind']=='audio' and r['name']==name),None)
+                    if row is None:raise ValueError('Select a voice reference in this proposal.')
+                    result=remove_proposal_reference(p,old,dict(b,label=row['label'],kind=row['kind']))
                     append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/revise-proposal':
                     t=b.get('token');old=get_proposal(p,t);draft=edited_proposal(p,old,b)

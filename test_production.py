@@ -312,4 +312,69 @@ class NativeSourceAspectTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'actual source video dimensions'):
                 s.clean_director(self.p,dict(action='extend',source='source.mp4',context=10,seconds=20,ratio='16:9',resolution='480p',references=[]),[],'FORMAT: 16:9',auto_voice=False)
 
+
+class RemoveProposalReferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.p=s.project(self.id().split('.')[-1][:65],create=True)
+        for n in ('creature.png','face.png','body.png','wardrobe.png','source.mp4','context.mp4'):
+            (self.p/'Media'/n).write_bytes(b'test')
+        self.p0=s.clean_director(self.p,dict(action='video',model='seedance-2.5',seconds=30,resolution='480p',ratio='9:16',
+            references=['creature.png','face.png','body.png','wardrobe.png'],prompt='Use @Image1 as creature, @Image 2 as face, @Image 3 as body and @Image4 as wardrobe.'),[],'',auto_voice=False)
+    def remove(self,plan,label,name,kind='image',**kw):
+        return s.remove_proposal_reference(self.p,plan,dict(label=label,file=name,kind=kind,**kw))
+    def test_removing_body_reference_renumbers_remaining_tags_and_keeps_original(self):
+        with patch.object(s,'director_plan') as director,patch.object(s,'start_director') as started:
+            updated=self.remove(self.p0,'@Image 3','body.png')
+            self.assertEqual(updated['references'],['creature.png','face.png','wardrobe.png'])
+            self.assertIn('@Image 3 as wardrobe',updated['prompt'])
+            self.assertIn('(reference removed; use written scene description) as body',updated['prompt'])
+            self.assertNotIn('@Image4',updated['prompt'])
+            self.assertEqual(updated['estimate'],self.p0['estimate'])
+            self.assertTrue((self.p/'Media'/'body.png').exists())
+            self.assertEqual(self.p0['references'],['creature.png','face.png','body.png','wardrobe.png'])
+            director.assert_not_called();started.assert_not_called()
+    def test_stale_reference_id_rejected(self):
+        with self.assertRaises(ValueError):self.remove(self.p0,'@Image 2','body.png')
+    def test_missing_optional_file_can_be_removed(self):
+        (self.p/'Media'/'body.png').unlink()
+        changed=self.remove(self.p0,'@Image 3','body.png')
+        self.assertNotIn('body.png',changed['references'])
+    def test_pending_prompt_edits_retained_and_labels_reindexed(self):
+        updated=self.remove(self.p0,'@Image 3','body.png',prompt='Dexy walks. Keep @Image4 as the wardrobe.')
+        self.assertEqual(updated['prompt'],'Dexy walks. Keep @Image 3 as the wardrobe.')
+    def test_native_source_protected_optional_visual_reference_removable(self):
+        meta={'duration':10,'width':480,'height':854}
+        with patch.object(s.e,'info',return_value=meta):
+            plan=s.clean_director(self.p,dict(action='extend',source='source.mp4',context=10,references=['face.png','context.mp4'],visual_sources=['context.mp4'],seconds=20,ratio='16:9',resolution='480p',prompt='Use @Video 1 with @Video2.'),[],'',auto_voice=False)
+            with self.assertRaisesRegex(ValueError,'cannot be removed'):self.remove(plan,'@Video 1','source.mp4','video')
+            updated=self.remove(plan,'@Video 2','context.mp4','video')
+            self.assertEqual(updated['source'],'source.mp4')
+            self.assertEqual(updated['visual_sources'],[])
+            self.assertEqual(updated['references'],['face.png'])
+            self.assertLess(updated['estimate'],plan['estimate'])
+            self.assertIn('@Video 1',updated['prompt'])
+            self.assertIn('reference removed',updated['prompt'])
+    def test_planned_image_removal_and_no_reference_generation_charge(self):
+        draft=dict(self.p0,images=[{'name':'plate A','prompt':'Create a portrait','references':['face.png']},{'name':'plate B','prompt':'Create another portrait','references':['body.png']}])
+        plan=s.edited_proposal(self.p,draft,{})
+        result=self.remove(plan,'@Image 5','plate A','planned_image')
+        self.assertEqual([x['name'] for x in result['images']],['plate B'])
+        self.assertLess(result['estimate'],plan['estimate'])
+    def test_removing_existing_image_also_removes_planned_image_input(self):
+        draft=dict(self.p0,images=[{'name':'plate A','prompt':'Follow @Image1 and @Image2.','references':['body.png','face.png']}])
+        plan=s.edited_proposal(self.p,draft,{})
+        result=self.remove(plan,'@Image 3','body.png')
+        self.assertEqual(result['images'][0]['references'],['face.png'])
+        self.assertIn('reference removed',result['images'][0]['prompt'])
+        self.assertIn('@Image 1',result['images'][0]['prompt'])
+    def test_new_proposal_invalidates_old_approval(self):
+        old=s.proposal_item(self.p,self.p0)
+        changed=self.remove(self.p0,'@Image 3','body.png')
+        new=s.proposal_item(self.p,changed)
+        with self.assertRaises(ValueError):s.get_proposal(self.p,old['approval'])
+        self.assertNotIn('body.png',s.get_proposal(self.p,new['approval'])['references'])
+    def test_exact_frame_mode_references_not_removable(self):
+        plan=s.clean_director(self.p,dict(action='video',input_mode='first',model='seedance-2.5',seconds=5,resolution='480p',ratio='9:16',references=['face.png'],prompt='Walk.'),[],'',auto_voice=False)
+        with self.assertRaisesRegex(ValueError,'cannot be removed'):self.remove(plan,'First frame','face.png')
+
 if __name__=='__main__':unittest.main()
