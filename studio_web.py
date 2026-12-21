@@ -182,8 +182,51 @@ def import_library_asset(p,source,name):
     finally:tmp.unlink(missing_ok=True)
     return dest.name
 
+def media_display_names(p,strict=False):
+    """Project-scoped labels; original filenames remain permanent asset IDs."""
+    path=p/'.media-display-names.json'
+    try:
+        if path.is_symlink():raise ValueError('Invalid media name storage.')
+        if not path.exists():return {}
+        data=json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data,dict) or any(not isinstance(k,str) or not isinstance(v,str) for k,v in data.items()):
+            raise ValueError('Invalid saved media names.')
+        return data
+    except (OSError,ValueError):
+        if strict:raise ValueError('Could not read saved media names. No names were changed.')
+        return {}
+
+def save_media_display_names(p,names):
+    path=p/'.media-display-names.json'
+    if path.is_symlink():raise ValueError('Invalid media name storage.')
+    tmp=p/('.media-names-'+secrets.token_hex(8)+'.tmp')
+    try:
+        tmp.write_text(json.dumps(names,ensure_ascii=False),encoding='utf-8')
+        tmp.replace(path)
+    finally:tmp.unlink(missing_ok=True)
+
+def rename_media(p,file,label):
+    original=target(p,file)
+    if not isinstance(label,str):raise ValueError('Enter a file name.')
+    label=label.strip()
+    suffix=original.suffix
+    if label.casefold().endswith(suffix.casefold()):label=label[:-len(suffix)].rstrip()
+    if not label or label in ('.','..') or len(label)>120 or any(c in label for c in '/\\') or any(ord(c)<32 or ord(c)==127 for c in label):
+        raise ValueError('Use a name of 1–120 characters without slashes or control characters.')
+    display_name=label+suffix
+    with LOCK:
+        names=media_display_names(p,strict=True)
+        for f in files(p):
+            if f['name']!=file and display_name.casefold() in (f['name'].casefold(),f.get('display_name',f['name']).casefold()):
+                raise ValueError('A file in this project already has that name.')
+        if display_name==original.name:names.pop(original.name,None)
+        else:names[original.name]=display_name
+        save_media_display_names(p,names)
+    return {'name':original.name,'display_name':display_name}
+
 def files(p,locator=None):
     result=[]
+    display_names=media_display_names(p)
     output_kinds={}
     for row in records(p).values():
         if row.get('deleted_output') or row.get('kind')=='local_take':continue
@@ -192,7 +235,7 @@ def files(p,locator=None):
     for sub in ('Media','Voices'):
         for f in (p/sub).iterdir() if (p/sub).is_dir() and not (p/sub).is_symlink() else []:
             if f.is_symlink() or not f.is_file() or f.suffix.lower() not in e.VIDEO|e.IMAGE|{'.wav'}:continue
-            result.append({'name':f.name,'kind':output_kinds.get(f.name,e.media_category(f)),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(locator or p.name)+'&file='+quote(f.name)})
+            result.append({'name':f.name,'display_name':display_names.get(f.name,f.name),'kind':output_kinds.get(f.name,e.media_category(f)),'size':f.stat().st_size,'date':f.stat().st_mtime,'url':'/studio-api/media?project='+quote(locator or p.name)+'&file='+quote(f.name)})
     return sorted(result,key=lambda x:x['date'],reverse=True)
 
 def showcase_asset(p,name):
@@ -2285,9 +2328,10 @@ def visual_context(p,command,chosen,h):
     for x in chosen:add(x.name)
     # Explicit filenames in the current request also work for assets older than the chat tail.
     q=command.casefold()
-    saved_names=[item['name'] for item in files(p)]
-    for name in saved_names:
-        if name.casefold() in q:add(name)
+    for item in files(p):
+        name=item['name'];display=item.get('display_name',name)
+        alias=Path(display).stem.casefold() if display!=name else ''
+        if name.casefold() in q or display.casefold() in q or (len(alias)>=5 and alias in q):add(name)
     if out:return out
     # Numbered review requests must resolve to the exact saved take, never a guess.
     if not script_message(command) and explicit_media_review(command) and re.search(r'\bclip\s*#?'+_CLIP_NUMBER,command,re.I):
@@ -2584,7 +2628,7 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
     jobs=clip_jobs(p)
     last=[{k:x[k] for k in ('task_id','clip_number','model','seconds','duration','resolution','ratio','status','saved','extension','source','kind','prompt') if k in x} for x in list(jobs.values())[-3:]]
     deep=bool(previous) or script_message(command) or needs_production_model(command,chosen) or bool(re.search(r'\b(?:script|screenplay|storyline|plot|dialogue|character|continuity|blocking|cinematic|storyboard|rewrite|revise|scene|clip|shot|framing|camera|sound design|next take)\b',command,re.I)) or (len(command)>240 and any(script_message(x.get('text','')) for x in h[-6:] if x.get('role')=='user'))
-    context={'video_models':{m:{'rates':rates,'duration':e.DURATIONS[m],**e.VIDEO_CAPABILITIES[m],'video_input_rates':e.VIDEO_INPUT_RATES.get(m),'native_extension':m=='seedance-2.5'} for m,rates in e.MODELS.items()},'image_models':e.IMAGE_RATES,'request':command,'attached':names,'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p),'recent_jobs':last,'recent_conversation':director_history(h,command,deep)}
+    context={'video_models':{m:{'rates':rates,'duration':e.DURATIONS[m],**e.VIDEO_CAPABILITIES[m],'video_input_rates':e.VIDEO_INPUT_RATES.get(m),'native_extension':m=='seedance-2.5'} for m,rates in e.MODELS.items()},'image_models':e.IMAGE_RATES,'request':command,'attached':names,'library':[{'name':x['name'],'display_name':x.get('display_name',x['name']),'kind':x['kind']} for x in catalog],'character_memory':memory(p),'recent_jobs':last,'recent_conversation':director_history(h,command,deep)}
     if deep:
         saved_script=script_context(h,command,jobs)
         if saved_script:context['project_script_memory']=saved_script
@@ -2688,7 +2732,7 @@ def creative_plan(p, command, chosen, options, emit=None):
     if key=='animate' and not any(x.suffix.lower() in e.IMAGE for x in chosen):raise ValueError('Attach at least one still image to animate.')
     if not KEYS['argo']:raise ValueError('Connect ArgoLink first. Planning may incur text-model charges.')
     catalog=files(p)[:150];known={x['name'] for x in catalog};known.update(x.name for x in chosen)
-    context={'brief':command,'workflow':title,'shot_count':count,'total_seconds':duration,'aspect_ratio':ratio,'attached':[x.name for x in chosen],'library':[{'name':x['name'],'kind':x['kind']} for x in catalog],'character_memory':memory(p)}
+    context={'brief':command,'workflow':title,'shot_count':count,'total_seconds':duration,'aspect_ratio':ratio,'attached':[x.name for x in chosen],'library':[{'name':x['name'],'display_name':x.get('display_name',x['name']),'kind':x['kind']} for x in catalog],'character_memory':memory(p)}
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     report=append_visual_context(content,[x for x in chosen if x.suffix.lower() in e.IMAGE|e.VIDEO],command,emit)
     context['visual_review']=report;content[0]['text']=json.dumps(context,ensure_ascii=False)
@@ -3523,7 +3567,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.13';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.14';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3564,7 +3608,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.13'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.14'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -3634,7 +3678,9 @@ class Handler(BaseHTTPRequestHandler):
                     wanted=q.get('project');name=wanted if wanted in projects else spaces[0]['name']
                     p=project(name)
                     return self.reply({'project':p.name,'projects':projects,'spaces':spaces,'trash':trash_items(),'history':[dict(x,approval=None) if x.get('approval') not in PENDING or time.time()-PENDING[x['approval']][3]>3600 else x for x in e.read_chat(p)],'files':files(p),'jobs':clip_jobs(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'videoCapabilities':e.VIDEO_CAPABILITIES,'imageModels':e.IMAGE_RATES,'imagePending':e.IMAGE_PENDING,'durations':e.DURATIONS,'extensionRates':e.EXT_RATES,'director_running':p.name in ACTIVE,'director_budget':director_budget(p),'missing_project':wanted if wanted and wanted not in projects else None})
-            if u.path=='/studio-api/media':return self.media(target(library_project(q['project']),q['file']),q.get('download')=='1')
+            if u.path=='/studio-api/media':
+                p=library_project(q['project']);asset=target(p,q['file']);download=q.get('download')=='1'
+                return self.media(asset,download,media_display_names(p).get(asset.name) if download else None)
             if u.path=='/studio-api/status':
                 p=project(q['project']);tid=q['task'];record=records(p).get(tid)
                 if not record:raise ValueError('Task not found in this project.')
@@ -3643,7 +3689,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({'error':'Not found'},404)
         except (BrokenPipeError,ConnectionResetError):return
         except Exception as ex:self.reply({'error':error_text(ex)},400)
-    def media(self,p,download):
+    def media(self,p,download,display_name=None):
         n=p.stat().st_size;start=0;end=n-1;status=200
         r=self.headers.get('Range','')
         if r:
@@ -3655,7 +3701,7 @@ class Handler(BaseHTTPRequestHandler):
             status=206
         self.send_response(status);self.send_header('Content-Type',mimetypes.guess_type(p.name)[0] or 'application/octet-stream');self.send_header('Accept-Ranges','bytes');self.send_header('Content-Length',str(max(0,end-start+1)));self.send_header('Cache-Control','private, no-store');self.send_header('X-Content-Type-Options','nosniff')
         if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{n}')
-        if download:self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(p.name))
+        if download:self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(display_name or p.name))
         self.end_headers()
         with p.open('rb') as f:
             f.seek(start);remaining=end-start+1
@@ -3983,6 +4029,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'project':restore_project(b.get('id'),b.get('name'))})
                 if u.path=='/studio-api/chat-run':
                     return self.reply(start_chat_run(project(b.get('project')),b),202)
+                if u.path=='/studio-api/rename-media':
+                    return self.reply(rename_media(project(b.get('project')),b.get('file'),b.get('name')))
                 if u.path=='/studio-api/import-library':
                     p=project(b.get('project'))
                     if p.name in CHAT_ACTIVE or p.name in ACTIVE:raise ValueError('Wait for the current Director request.')
@@ -4030,7 +4078,13 @@ class Handler(BaseHTTPRequestHandler):
                     if matches:
                         with (p/'jobs.jsonl').open('a') as f:
                             for tid in matches:f.write(json.dumps({'task_id':tid,'deleted_output':t.name})+'\n')
-                    e.delete_media(t.parent,[t]);return self.reply({'ok':True})
+                    e.delete_media(t.parent,[t])
+                    try:
+                        names=media_display_names(p,strict=True)
+                        if t.name in names:
+                            names.pop(t.name);save_media_display_names(p,names)
+                    except (ValueError,OSError):pass
+                    return self.reply({'ok':True})
                 if u.path=='/studio-api/combine':
                     if b.get('approve') is not True:raise ValueError('Approval required.')
                     original,extension=target(p,b['source']),target(p,b['extension'])

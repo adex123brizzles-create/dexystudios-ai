@@ -377,4 +377,47 @@ class RemoveProposalReferenceTests(unittest.TestCase):
         plan=s.clean_director(self.p,dict(action='video',input_mode='first',model='seedance-2.5',seconds=5,resolution='480p',ratio='9:16',references=['face.png'],prompt='Walk.'),[],'',auto_voice=False)
         with self.assertRaisesRegex(ValueError,'cannot be removed'):self.remove(plan,'First frame','face.png')
 
+class MediaRenameTests(unittest.TestCase):
+    def setUp(self):
+        self.p=s.project(self.id().split('.')[-1][:65],create=True)
+        self.original=self.p/'Media'/'generated_abc.png'
+        self.original.write_bytes(b'original media')
+        (self.p/'Media'/'other.png').write_bytes(b'other media')
+        (self.p/'Voices'/'voice.wav').write_bytes(b'original voice')
+
+    def test_rename_keeps_media_identity_and_existing_references(self):
+        s.remember(self.p,'Actor',['generated_abc.png'])
+        before=s.target(self.p,'generated_abc.png').stat()
+        renamed=s.rename_media(self.p,'generated_abc.png','Dexy – Winter Wardrobe')
+        self.assertEqual(renamed,{'name':'generated_abc.png','display_name':'Dexy – Winter Wardrobe.png'})
+        asset=next(f for f in s.files(self.p) if f['name']=='generated_abc.png')
+        self.assertEqual(asset['display_name'],renamed['display_name'])
+        self.assertIn('file=generated_abc.png',asset['url'])
+        self.assertEqual(s.target(self.p,'generated_abc.png').read_bytes(),b'original media')
+        self.assertEqual(self.original.stat().st_mtime_ns,before.st_mtime_ns)
+        self.assertEqual(s.production_catalog(self.p),{'Actor':['generated_abc.png']})
+        rows,warnings=s.global_library([self.p.name])
+        self.assertFalse(warnings)
+        self.assertEqual(next(f for f in rows if f['name']=='generated_abc.png')['display_name'],renamed['display_name'])
+
+    def test_invalid_duplicate_and_extension_inputs(self):
+        for name in ('','  ','../not-a-name','bad\\path','bad\nname','other.png','x'*121):
+            with self.subTest(name=name),self.assertRaises(ValueError):
+                s.rename_media(self.p,'generated_abc.png',name)
+        self.assertEqual(s.rename_media(self.p,'generated_abc.png','Mother.png')['display_name'],'Mother.png')
+        self.assertEqual(s.rename_media(self.p,'voice.wav','Dexy voice')['display_name'],'Dexy voice.wav')
+        with self.assertRaises(ValueError):s.rename_media(self.p,'missing.png','No')
+        self.assertEqual(s.rename_media(self.p,'generated_abc.png','generated_abc.png')['display_name'],'generated_abc.png')
+        self.assertNotIn('generated_abc.png',s.media_display_names(self.p))
+
+    def test_labels_are_project_scoped_and_archive_with_project(self):
+        s.rename_media(self.p,'generated_abc.png','Mother Creature')
+        other=s.project('Other Rename Test Project',create=True)
+        (other/'Media'/'generated_abc.png').write_bytes(b'unrelated')
+        self.assertEqual(s.files(other)[0]['display_name'],'generated_abc.png')
+        archived=s.trash_project(self.p)
+        restored=s.restore_project(archived)
+        p=s.project(restored)
+        self.assertEqual(s.media_display_names(p)['generated_abc.png'],'Mother Creature.png')
+
 if __name__=='__main__':unittest.main()
