@@ -880,7 +880,7 @@ def approved_summary(p,first=None,last=None):
 
 def numbered_join_request(command):
     q=re.sub(r'\s+',' ',command.strip().lower()).strip(' .?!')
-    m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stitch|combine|merge|assemble)\s+(?:the\s+)?(?:approved\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+(?:together|into one video|into a single video|into one movie))?(?:\s+please)?',q)
+    m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stit?ch|combine|merge|assemble)\s+(?:the\s+)?(?:approved\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+(?:together|into one video|into a single video|into one movie))?(?:\s+please)?',q)
     if not m:return None
     a,b=map(clip_int,m.groups())
     if not 1<=a<b<=9999 or b-a>=100:raise ValueError('Choose an ascending range of 2–100 numbered clips.')
@@ -890,10 +890,22 @@ def all_approved_join_request(command):
     q=re.sub(r'\s+',' ',command.strip().lower()).strip(' .?!')
     return bool(re.fullmatch(
         r'(?:(?:please|can you|could you|would you|i want you to)\s+)*'
-        r'(?:join|stitch|combine|merge|assemble)\s+'
+        r'(?:join|stit?ch|combine|merge|assemble)\s+'
         r'(?:all\s+(?:of\s+)?)?(?:the\s+)?(?:right|correct|approved|selected)\s+'
         r'(?:takes|clips|videos)(?:\s+in\s+(?:script\s+|numerical\s+)?order)?'
         r'(?:\s+(?:together|into one video|into a single video|into one movie|into a movie))?(?:\s+for me)?(?:\s+please)?',q))
+
+def all_saved_join_request(command):
+    """Explicit local assembly intent, including common spelling mistakes."""
+    q=re.sub(r'\s+',' ',command.strip().lower()).strip(' .?!')
+    return bool(re.fullmatch(
+        r'(?:(?:please|can you|could you|would you|i want you to)\s+)*'
+        r'(?:(?:join|stit?ch|combine|merge|assemble)\s+(?:all(?:\s+(?:the\s+)?(?:saved\s+)?(?:clips|videos|takes))?|(?:the\s+)?saved\s+(?:clips|videos|takes))'
+        r'|(?:i\s+)?approve\s+all(?:\s+(?:the\s+)?(?:saved\s+)?(?:clips|takes|videos))?(?:\s+(?:and|&)\s+(?:stit?ch|join)(?:\s+all)?)?)'
+        r'(?:\s+(?:together|into one video|into a single video|into one movie|into a movie))?(?:\s+for me)?(?:\s+please)?',q))
+
+def bulk_clip_approval(text):
+    return isinstance(text,str) and bool(re.fullmatch(r'(?:please\s+)?(?:i\s+)?approve\s+all(?:\s+(?:the\s+)?(?:saved\s+)?(?:clips|takes|videos))?(?:\s+(?:and|&)\s+(?:stit?ch|join)(?:\s+all)?)?(?:\s+please)?[.!]?',text.strip(),re.I))
 
 def production_status(p, jobs=None, history=None, include_wallet=False):
     """Read-only dependency map. Only exact recorded source files establish edges."""
@@ -1072,6 +1084,69 @@ def clip_join_proposal(p,first,last):
     PENDING[token]=(p.name,{'action':'join_copy','approved_range':[first,last]},ordered,time.time())
     return {'role':'assistant','text':f'**Approved Clips {first}–{last} — assembly review**\n\nVerified against your saved approval decisions, in numerical order. Newer unapproved and rejected takes are excluded. Review below, then approve the local join without recompression if compatible. Originals stay untouched.\n\n'+'\n'.join(f'- Clip {n}: {name}' for n,name in zip(range(first,last+1),ordered)),'approval':token,'join_review':ordered}
 
+def bulk_join_selection(p):
+    """Resolve one saved take per clip. Never choose between ambiguous retakes."""
+    options=take_options(p); review=take_reviews(p); jobs=clip_jobs(p)
+    states={r['clip']:r for r in production_status(p,jobs)['clips']}
+    saved=[x for x in options if x['file']]
+    numbers=sorted({x['clip_number'] for x in saved})
+    if len(numbers)<2:return [],['At least two numbered saved clips are required.']
+    if numbers[-1]-numbers[0]>=100:return [],['Choose a range of at most 100 clips.']
+    selected=[];issues=[]
+    for n in range(numbers[0],numbers[-1]+1):
+        choices=[x for x in saved if x['clip_number']==n and x['review_status'] not in ('rejected','superseded')]
+        approved=review['approved'].get(str(n))
+        winner=next((x for x in choices if x['task_id']==approved),None) if approved else None
+        if not approved:
+            current=states.get(n,{})
+            if current.get('selection') in ('AI selected','sequence saved'):
+                winner=next((x for x in choices if x['task_id']==current.get('task_id')),None)
+            if winner is None and len(choices)==1:winner=choices[0]
+        if winner is None:
+            issues.append(f'Clip {n}: '+('approved take unavailable' if approved else 'choose the intended take in Take manager' if choices else 'no eligible saved take'))
+        elif states.get(n,{}).get('state')=='stale' and states[n]['task_id']==winner['task_id']:
+            issues.append(f'Clip {n}: selected take depends on superseded footage.')
+        else:selected.append(winner)
+    # Check recorded lineage against the exact proposed selection, including
+    # currently unreviewed takes that production_status cannot yet select.
+    by_file={}
+    for x in saved:by_file.setdefault(x['file'],[]).append(x)
+    by_number={x['clip_number']:x['task_id'] for x in selected}
+    snapshots=recovered_take_plans(p,jobs)
+    for x in selected:
+        row=jobs[x['task_id']];plan=snapshots.get(x['task_id'],{})
+        refs=[plan.get('source') or row.get('source')]
+        for key in ('references','visual_sources'):
+            if isinstance(plan.get(key),list):refs.extend(plan[key])
+        for name in set(v for v in refs if isinstance(v,str)):
+            for parent in by_file.get(name,[]):
+                n=parent['clip_number']
+                if n!=x['clip_number'] and n in by_number and parent['task_id']!=by_number[n]:
+                    issues.append(f"Clip {x['clip_number']}: depends on a different take of Clip {n}.")
+    if len({x['file'] for x in selected})!=len(selected):issues.append('The same video was selected more than once.')
+    return selected,list(dict.fromkeys(issues))
+
+def bulk_join_proposal(p):
+    rows,issues=bulk_join_selection(p)
+    if issues:return {'role':'assistant','text':'**Assembly needs attention**\n\n'+'\n'.join('- '+i for i in issues),'take_review_list':True}
+    ordered=[x['file'] for x in rows]
+    token=secrets.token_urlsafe(24)
+    PENDING[token]=(p.name,{'action':'join_copy','bulk_takes':[[x['clip_number'],x['task_id']] for x in rows]},ordered,time.time())
+    return {'role':'assistant','text':f"**Approve all {len(rows)} saved clips and stitch**\n\nReview the exact files below. This approves these takes and joins them in numerical order, without recompression if compatible. No AI generation credits are used. Original files stay untouched.\n\n"+'\n'.join(f"- Clip {x['clip_number']}: {x['file']}" for x in rows),'approval':token,'join_review':ordered,'bulk_join':True}
+
+def save_bulk_take_reviews(p,rows):
+    review=take_reviews(p)
+    for x in rows:
+        n,tid=x['clip_number'],x['task_id'];previous=review['approved'].get(str(n))
+        if previous==tid:continue
+        if previous:review['status'][previous]='superseded'
+        review['approved'][str(n)]=tid;review['status'][tid]='approved'
+        review['history'].append({'clip_number':n,'task_id':tid,'decision':'approved','previous_approved':previous,'at':time.time()})
+    tmp=p/('take_reviews_'+secrets.token_hex(8)+'.tmp')
+    try:
+        tmp.write_text(json.dumps(review,ensure_ascii=False),encoding='utf-8');tmp.replace(p/'take_reviews.json')
+    finally:tmp.unlink(missing_ok=True)
+
 def register_local_take(p,number,name):
     if type(number) is not int or not 1<=number<=9999:raise ValueError('Enter a clip number from 1 to 9999.')
     path=target(p,name)
@@ -1154,7 +1229,9 @@ def typed_approval(p,b,proposal_id=None):
     # an old token when a newer reply supersedes that review.
     if 'approval_text' not in b:return None
     text=b['approval_text']
-    if not isinstance(text,str) or not re.fullmatch(r'(?:please\s+)?(?:i\s+approve|approve|approved)(?:\s+please)?[.!]?',text.strip(),re.I):
+    entry=PENDING.get(b.get('token')) if proposal_id is None else None
+    bulk_ok=bool(entry and entry[0]==p.name and (entry[1].get('bulk_takes') or entry[1].get('approved_range')) and bulk_clip_approval(text))
+    if not bulk_ok and (not isinstance(text,str) or not re.fullmatch(r'(?:please\s+)?(?:i\s+approve|approve|approved)(?:\s+please)?[.!]?',text.strip(),re.I)):
         raise ValueError('Enter an explicit approval such as “Approve”.')
     latest=next((m for m in reversed(e.read_chat(p)) if m.get('role')=='assistant'),{})
     if proposal_id is not None:
@@ -4330,6 +4407,10 @@ class Handler(BaseHTTPRequestHandler):
         chosen=[target(p,n) for n in names]
         if mode=='director' and not b.get('attachments_only') and not b.get('reply_only'):
             chosen=retrieve_named_library_refs(p,command,chosen);names=[x.name for x in chosen]
+        if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('production_mode') and not b.get('attachments_only') and all_saved_join_request(command):
+            h=e.read_chat(p);item=bulk_join_proposal(p)
+            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+            return self.reply({'ok':True})
         if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('production_mode') and not b.get('attachments_only') and all_approved_join_request(command):
             h=e.read_chat(p)
             item=all_approved_join_proposal(p)
@@ -4840,6 +4921,17 @@ class Handler(BaseHTTPRequestHandler):
                         approved=edited_proposal(p,get_proposal(p,t),b)
                         check_current_sources(p,[approved.get('source')]+approved.get('references',[])+approved.get('visual_sources',[]))
                         PENDING.pop(t);record_typed_approval(p,approval);append(p,{'role':'assistant','text':'Approved production prompt and references.','approved_proposal':dict(approved,mapping=reference_mapping(approved),submitted_prompt=proposal_prompt(approved))});start_director(p,approved);return self.reply({'ok':True})
+                    if item[1].get('bulk_takes'):
+                        if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                        latest=next((m for m in reversed(e.read_chat(p)) if m.get('role')=='assistant'),{})
+                        if latest.get('approval')!=t:raise ValueError('The assembly review changed. Request a fresh review.')
+                        rows,issues=bulk_join_selection(p)
+                        current=[x['file'] for x in rows]
+                        if issues or current!=item[2] or [[x['clip_number'],x['task_id']] for x in rows]!=item[1]['bulk_takes']:raise ValueError('Selected takes changed since review. Request a fresh assembly.')
+                        out=e.chat_execute(item[1],current,p/'Media',p/'Voices')
+                        save_bulk_take_reviews(p,rows);PENDING.pop(t)
+                        record_typed_approval(p,approval)
+                        append(p,{'role':'assistant','text':f'All {len(rows)} selected clips approved and stitched in numerical order without recompression. Originals preserved.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
                     if item[1].get('approved_range'):
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                         first,last=item[1]['approved_range'];current,issues=approved_selection(p,first,last)

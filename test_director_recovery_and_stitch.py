@@ -190,4 +190,48 @@ class StitchTest(unittest.TestCase):
         for name,digest in digests.items():
             self.assertEqual(hashlib.sha256((self.p/'Media'/name).read_bytes()).hexdigest(),digest)
 
+    def test_bulk_stitch_commands_and_button(self):
+        names=['Clip 1.mp4','Clip 2.mp4','Clip 3.mp4']
+        for name,color in zip(names,['red','blue','green']):
+            subprocess.run([e.FF,'-hide_banner','-loglevel','error','-f','lavfi','-i','color=c='+color+':s=320x240:r=25:d=1','-c:v','libx264','-pix_fmt','yuv420p','-y',str(self.p/'Media'/name)],check=True)
+        for n,name in enumerate(names,1):self.post('register-take',file=name,clip_number=n,confirm=True)
+        digests={name:hashlib.sha256((self.p/'Media'/name).read_bytes()).hexdigest() for name in names}
+        with patch.object(s,'director_plan',side_effect=AssertionError('stitch must be local')):
+            for command in ('Stich all','Stitch all','Join all clips','I approve all clips'):
+                self.post('chat',text=command,files=[],mode='director')
+                review=e.read_chat(self.p)[-1]
+                self.assertEqual(review['join_review'],names)
+                self.assertTrue(review['bulk_join'])
+                self.assertFalse(s.take_reviews(self.p)['approved'])
+            self.post('action',token=review['approval'],approve=True,approval_text='I approve all clips')
+        item=e.read_chat(self.p)[-1]
+        self.assertEqual(item['assembly_sources'],names)
+        self.assertEqual(len(s.take_reviews(self.p)['approved']),3)
+        self.assertAlmostEqual(e.info(self.p/'Media'/item['outputs'][0])['duration'],3,delta=.15)
+        self.assertEqual(e.stream_signature(self.p/'Media'/item['outputs'][0]),e.stream_signature(self.p/'Media'/names[0]))
+        for name,digest in digests.items():self.assertEqual(hashlib.sha256((self.p/'Media'/name).read_bytes()).hexdigest(),digest)
+
+    def test_bulk_stitch_ambiguous_take_blocks_review(self):
+        for name,n in [('a.mp4',1),('a-retake.mp4',1),('b.mp4',2)]:
+            (self.p/'Media'/name).write_bytes(b'test')
+            self.post('register-take',file=name,clip_number=n,confirm=True)
+        with patch.object(s,'director_plan',side_effect=AssertionError('stitch must be local')):
+            self.post('chat',text='Stitch all',files=[],mode='director')
+        review=e.read_chat(self.p)[-1]
+        self.assertNotIn('approval',review)
+        self.assertIn('Clip 1',review['text'])
+        self.assertFalse(s.take_reviews(self.p)['approved'])
+
+    def test_bulk_stitch_changed_selection_blocks_execution(self):
+        for name,n in [('a.mp4',1),('b.mp4',2)]:
+            (self.p/'Media'/name).write_bytes(b'test')
+            self.post('register-take',file=name,clip_number=n,confirm=True)
+        self.post('chat',text='Stitch all',files=[],mode='director')
+        review=e.read_chat(self.p)[-1]
+        (self.p/'Media'/'retake.mp4').write_bytes(b'test')
+        self.post('register-take',file='retake.mp4',clip_number=1,confirm=True)
+        with patch.object(e,'chat_execute') as join:
+            r=requests.post(self.base+'/studio-api/action',json={'project':self.p.name,'token':review['approval'],'approve':True},headers={'X-Dexy-Request':'1'},timeout=10)
+        self.assertEqual(r.status_code,400);join.assert_not_called()
+
 if __name__=='__main__':unittest.main()
