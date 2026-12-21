@@ -201,7 +201,7 @@ class RenderSettingsTests(unittest.TestCase):
         self.assertEqual(result['resolution'],'480p')
         self.assertEqual(result['estimate'],self.old['estimate'])
     def test_native_extension_keeps_source_and_original_ratio(self):
-        with patch.object(s.e,'info',return_value={'duration':20}):
+        with patch.object(s.e,'info',return_value={'duration':20,'width':1920,'height':1080}):
             old=s.clean_director(self.p,dict(self.old,action='extend',source='source.mp4',context=10,direction='forward'),[],self.prompt,auto_voice=False)
             result=s.edited_proposal(self.p,old,{},render_settings=dict(self.settings,ratio='16:9'))
             self.assertEqual(result['source'],'source.mp4');self.assertEqual(result['context'],10)
@@ -256,7 +256,7 @@ class LastChatExtensionTests(unittest.TestCase):
         self.assertEqual(s.last_chat_video(self.p,h)[0].name,'unrelated.mp4')
     def send(self,text):
         run={}
-        with patch.object(s.e,'info',return_value={'duration':30}),patch.object(s,'direct_extension_acting',side_effect=lambda p,plan,*args:plan),patch.object(s,'start_director') as started:
+        with patch.object(s.e,'info',return_value={'duration':30,'width':1920,'height':1080}),patch.object(s,'direct_extension_acting',side_effect=lambda p,plan,*args:plan),patch.object(s,'start_director') as started:
             s.Handler.handle_chat(s.DetachedChat(run),self.p,dict(mode='director',text=text,files=[]))
             started.assert_not_called()
         return s.e.read_chat(self.p)[-1]
@@ -275,5 +275,41 @@ class LastChatExtensionTests(unittest.TestCase):
         self.assertEqual(corrected['proposal']['source'],'latest.mp4')
         self.assertIn('Dexy carefully approaches',corrected['proposal']['prompt'])
         self.assertTrue(corrected.get('approval'))
+
+
+class NativeSourceAspectTests(unittest.TestCase):
+    def setUp(self):
+        self.p=s.project(self.id().split('.')[-1][:65],create=True)
+        self.source=self.p/'Media'/'source.mp4';self.source.write_bytes(b'fake source')
+    def test_native_source_geometry_overrides_prompt_and_old_metadata(self):
+        prompt='FORMAT: 16:9\nDURATION: 20 seconds\nDexy follows the creature.'
+        plan=dict(action='extend',source='source.mp4',context=10,seconds=20,ratio='16:9',resolution='480p',references=[],prompt=prompt)
+        with patch.object(s.e,'info',return_value={'duration':20,'width':480,'height':854,'display_ratio':480/854}):
+            checked=s.clean_director(self.p,plan,[],prompt,auto_voice=False)
+            self.assertEqual(checked['ratio'],'9:16')
+            self.assertEqual(checked['source_dimensions'],{'width':480,'height':854})
+            self.assertIn('FORMAT: 9:16',checked['prompt'])
+            self.assertIn('Dexy follows the creature.',checked['prompt'])
+            settings=dict(model='seedance-2.5',seconds=30,resolution='720p',ratio='9:16')
+            edited=s.edited_proposal(self.p,checked,{},render_settings=settings)
+            self.assertEqual(edited['ratio'],'9:16')
+            self.assertEqual(edited['resolution'],'720p')
+            with self.assertRaises(ValueError):s.edited_proposal(self.p,checked,{},render_settings=dict(settings,ratio='16:9'))
+    def test_new_generation_aspect_remains_user_editable(self):
+        prompt='FORMAT: 9:16\nDexy follows the creature.'
+        old=s.clean_director(self.p,dict(action='video',prompt=prompt,model='seedance-2.5',ratio='9:16',resolution='480p',seconds=20,references=[]),[],prompt)
+        result=s.edited_proposal(self.p,old,{},render_settings=dict(model='seedance-2.5',seconds=20,resolution='480p',ratio='16:9'))
+        self.assertEqual(result['ratio'],'16:9')
+    def test_real_geometry_from_media(self):
+        import subprocess
+        source=self.p/'Media'/'portrait.mp4'
+        subprocess.run([s.e.FF,'-hide_banner','-loglevel','error','-y','-f','lavfi','-i','color=blue:s=360x640:r=25','-t','1','-c:v','libx264',str(source)],check=True)
+        meta=s.e.info(source)
+        self.assertEqual((meta['width'],meta['height']),(360,640))
+        self.assertEqual(s.e.source_video_ratio(meta),'9:16')
+    def test_unreadable_geometry_does_not_inherit_prompt(self):
+        with patch.object(s.e,'info',return_value={'duration':20}):
+            with self.assertRaisesRegex(ValueError,'actual source video dimensions'):
+                s.clean_director(self.p,dict(action='extend',source='source.mp4',context=10,seconds=20,ratio='16:9',resolution='480p',references=[]),[],'FORMAT: 16:9',auto_voice=False)
 
 if __name__=='__main__':unittest.main()

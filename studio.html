@@ -779,7 +779,7 @@ function renderSettingsEditor(panel,plan,draft,onChange,onApply){
   const duration=options([],settings.seconds),quality=options([],settings.resolution),ratio=options([],settings.ratio);
   models.setAttribute('aria-label','Render engine');duration.setAttribute('aria-label','Render duration');quality.setAttribute('aria-label','Render resolution');ratio.setAttribute('aria-label','Render aspect ratio');
   const controls=el('div','render-settings-grid');
-  controls.append(field('Engine',models),field('Duration (seconds)',duration),field('Resolution',quality),field(ext?'Original aspect ratio':'Aspect ratio',ratio));
+  controls.append(field('Engine',models),field('Duration (seconds)',duration),field('Resolution',quality),field(ext?'Actual source aspect ratio':'Aspect ratio',ratio));
   const help=el('p','caption'),apply=btn('Apply settings & update cost',safe(onApply),'quiet');
   const fill=(select,values,value,label)=>{select.replaceChildren();if(!values.map(String).includes(String(value)))select.add(new Option('Choose '+label,''));for(const v of values)select.add(new Option(String(v),String(v)));select.value=values.map(String).includes(String(value))?String(value):''};
   function sync(){
@@ -794,7 +794,7 @@ function renderSettingsEditor(panel,plan,draft,onChange,onApply){
     models.disabled=ext||busy;ratio.disabled=ext||busy;duration.disabled=busy;quality.disabled=busy;
     const dirty=keys.some(k=>settings[k]!==original[k]),valid=!!(settings.model&&settings.seconds&&settings.resolution&&settings.ratio);
     apply.disabled=!dirty||!valid||busy;
-    help.textContent=dirty?(valid?'Apply changes to recalculate the estimate. No generation starts.':'Choose settings supported by this engine.'):(ext?'Native extension keeps the source engine and aspect ratio.':'Change settings before approval. Your prompt and references are kept.');
+    help.textContent=dirty?(valid?'Apply changes to recalculate the estimate. No generation starts.':'Choose settings supported by this engine.'):(ext?'Native extension inherits the actual source video'+(plan.source_dimensions?' ('+plan.source_dimensions.width+' × '+plan.source_dimensions.height+')':'')+'. To change format, start a new generation or prepare a separately reframed source.':'Change settings before approval. Your prompt and references are kept.');
     onChange(dirty,valid);
   }
   models.onchange=()=>{settings.model=models.value;sync()};

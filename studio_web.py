@@ -562,7 +562,7 @@ def reserve_numbered_output(p,tid,row,number):
 
 # Durable take metadata is written with the provider task ID in the existing job journal.
 # Older projects are never rewritten: recover only exact, linked approvals on demand.
-TAKE_FIELDS=('action','model','seconds','resolution','ratio','input_mode','references','source','direction','context','image_model','image_ratio','visual_sources','reference_video_seconds')
+TAKE_FIELDS=('action','model','seconds','resolution','ratio','input_mode','references','source','direction','context','image_model','image_ratio','visual_sources','reference_video_seconds','source_dimensions')
 def provider_usage(response):
     usage=response.get('usage')
     if not isinstance(usage,dict):return {}
@@ -2026,7 +2026,7 @@ def prepare_voice_extension(p,roles,command,h,emit=None,refine=True):
     plan={'action':'extend','model':'seedance-2.5','source':source.name,'references':refs,'visual_sources':visual_names,'seconds':cfg.get('seconds',30),'resolution':cfg.get('resolution',old.get('resolution','480p')),'ratio':old.get('ratio','16:9'),'context':cfg.get('context',10),'direction':cfg.get('direction','forward'),'images':[],'prompt':command,'message':f'Extension source: {source.name}. '+('Audio-only videos: '+', '.join(voice_names)+' (not submitted as video). ' if voice_names else '')+('Visual reference videos: '+', '.join(visual_names)+'. ' if visual_names else '')+'Unselected videos are excluded. Review the cost and prompt; no generation started.'}
     checked=clean_director(p,plan,[],command,auto_voice=False)
     if checked['action']!='extend':return {'role':'assistant','text':checked['message'],'voice_extension':dict(roles,scene_prompt=command)}
-    if refine:checked=direct_extension_acting(p,checked,command,h,emit)
+    if refine:checked=direct_extension_acting(p,checked,checked['prompt'],h,emit)
     item=proposal_item(p,checked);item['voice_samples']=samples;item['outputs']=[x['name'] for x in samples]
     return item
 
@@ -2774,11 +2774,21 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     sec=plan.get('seconds',30);res=plan.get('resolution','480p');ratio=plan.get('ratio','16:9');model=plan.get('model','seedance-2.5')
     explicit_seconds=re.search(r'(?:^|\n)\s*(?:\*{1,2})?duration\s*[:=]\s*(\d{1,2})\s*(?:seconds?|s)\b',command,re.I)
     if respect_prompt_settings and explicit_seconds:sec=int(explicit_seconds[1])
-    explicit_ratio=re.search(r'(?:^|\n)\s*(?:\*{1,2})?(?:aspect ratio|format)\s*[:=]\s*(16:9|9:16|1:1)',command,re.I)
+    explicit_ratio=re.search(r'(?:^|\n)\s*(?:\*{1,2})?(?:aspect ratio|format)\s*[:=]\s*(21:9|16:9|9:16|4:3|3:4|1:1|3:2|2:3|adaptive)\b',command,re.I)
     if respect_prompt_settings and explicit_ratio:ratio=explicit_ratio[1]
-    explicit_res=re.search(r'(?:^|\n)\s*(?:\*{1,2})?resolution\s*[:=]\s*(480p|720p|1080p|1440p|2160p)\b',command,re.I)
+    explicit_res=re.search(r'(?:^|\n)\s*(?:\*{1,2})?resolution\s*[:=]\s*(480p|720p|768p|1080p|1440p|2160p|2k|4k)\b',command,re.I)
     if respect_prompt_settings and explicit_res:res=explicit_res[1].lower()
-    if action=='extend':model='seedance-2.5'
+    if action=='extend':
+        model='seedance-2.5'
+        source=resolve_library_reference(p,plan.get('source'))
+        if source.suffix.lower() not in e.VIDEO:raise ValueError('Choose a saved video as the native extension source.')
+        source_meta=e.info(source)
+        ratio=e.source_video_ratio(source_meta)
+        result['source_dimensions']={'width':source_meta['width'],'height':source_meta['height']}
+        # Only correct the explicit technical aspect-ratio header, never the
+        # creative directions or dialogue. This avoids contradictory metadata
+        # in the actual provider prompt.
+        result['prompt']=re.sub(r'(?im)^([ \t]*(?:\*{1,2})?(?:aspect ratio|format)[ \t]*[:=][ \t]*)\d{1,4}:\d{1,4}\b',lambda m:m[1]+ratio,result['prompt'])
     if action=='extend' and res not in e.EXT_RATES:raise ValueError('Choose a supported extension resolution.')
     input_mode='reference' if action=='extend' else plan.get('input_mode','reference')
     if action!='extend':
@@ -2790,12 +2800,15 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
         if input_mode in ('first','frames','edit') and attached and set(refs)==set(attached):refs=attached[:];result['references']=refs
         if input_mode in ('first','frames') and result['images']:raise ValueError('Use existing frame images in frame mode.')
     else:
-        e.validate_video_settings(model,sec,res,ratio,[x for x in refs if Path(x).suffix.lower() in e.IMAGE]+result['images'],[x for x in refs if x.lower().endswith('.wav')],[])
+        # Native extension has no aspect_ratio parameter in the provider
+        # request. Validate all controllable fields without substituting a
+        # different output ratio for the source.
+        e.validate_video_settings(model,sec,res,'16:9',[x for x in refs if Path(x).suffix.lower() in e.IMAGE]+result['images'],[x for x in refs if x.lower().endswith('.wav')],[])
     refs=[x for x in refs if Path(x).suffix.lower() in e.IMAGE|e.VIDEO|{'.wav'}];result['references']=refs
     if len(refs)+len(images)>70:raise ValueError('Maximum 70 media references including planned new images.')
     video_refs=[x for x in refs if Path(x).suffix.lower() in e.VIDEO]
     if action=='extend':
-        source=resolve_library_reference(p,plan.get('source'));d=e.info(source)['duration'];direction=plan.get('direction','forward');requested=plan.get('context',10)
+        d=source_meta['duration'];direction=plan.get('direction','forward');requested=plan.get('context',10)
         if source.suffix.lower() not in e.VIDEO or direction not in ('forward','backward') or type(requested) not in (int,float) or not math.isfinite(requested) or not 2<=requested<=30:raise ValueError('Choose a video, forward/backward direction and 2–30 seconds of context.')
         context=min(requested,d);model='seedance-2.5'
         # Only explicitly designated visual videos may reach the provider.
@@ -3456,7 +3469,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.11';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.12';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -3497,7 +3510,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.11'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.12'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':

@@ -108,7 +108,34 @@ def info(path):
     if not m or 'Video:' not in s: raise ValueError('Cannot read this video.')
     d=int(m[1])*3600+int(m[2])*60+float(m[3]); fps=float(f[1]) if f else 25
     if not d>0: raise ValueError('Video has no readable duration.')
-    return {'duration':d,'fps':fps,'audio':'Audio:' in s}
+    result={'duration':d,'fps':fps,'audio':'Audio:' in s}
+    # Read geometry from the actual first video stream rather than script or
+    # stored generation metadata. FFmpeg reports DAR/SAR and rotation metadata.
+    line=next((x for x in s.splitlines() if 'Video:' in x),'')
+    size=re.search(r'(?<![\w])(\d{2,5})x(\d{2,5})(?!\d)',line)
+    if size:
+        w,h=map(int,size.groups())
+        dar=re.search(r'\bDAR\s+(\d+):(\d+)',line)
+        sar=re.search(r'\bSAR\s+(\d+):(\d+)',line)
+        rw,rh=(int(dar[1]),int(dar[2])) if dar and int(dar[1]) and int(dar[2]) else (w*int(sar[1]),h*int(sar[2])) if sar and int(sar[1]) and int(sar[2]) else (w,h)
+        rotation=re.search(r'rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees',s,re.I)
+        if rotation and round(abs(float(rotation[1])))%180==90:w,h,rw,rh=h,w,rh,rw
+        result.update(width=w,height=h,display_ratio=rw/rh)
+    return result
+
+def source_video_ratio(meta):
+    w,h=meta.get('width'),meta.get('height')
+    if type(w) is not int or type(h) is not int or not w>0 or not h>0:raise ValueError('Could not read the actual source video dimensions. Select a readable source video.')
+    actual=meta.get('display_ratio',w/h)
+    if type(actual) not in (int,float) or not math.isfinite(actual) or actual<=0:raise ValueError('Invalid source-video display geometry.')
+    for ratio in VIDEO_CAPABILITIES['seedance-2.5']['ratios']:
+        x,y=map(int,ratio.split(':'))
+        if abs(actual/(x/y)-1)<=.015:return ratio
+    # Native extension takes the source itself; an uncommon display ratio
+    # must not be falsely advertised as a different standard format.
+    from fractions import Fraction
+    f=Fraction(actual).limit_denominator(1000)
+    return f'{f.numerator}:{f.denominator}'
 
 def frame(path,t,output):
     i=info(path); t=float(t)
