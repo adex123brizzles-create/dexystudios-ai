@@ -3328,6 +3328,45 @@ def director_auto_last(p):
     record=jobs[selected['task_id']];plans=recovered_take_plans(p,jobs)
     return selected,dict(record,**{k:v for k,v in plans.get(selected['task_id'],{}).items() if k not in record}),opts
 
+def director_extension_lineage(p,source):
+    """Trace actual provider source-file links, not clip numbers or filenames."""
+    jobs=clip_jobs(p);by_file={}
+    for tid,row in jobs.items():
+        name=saved_clip(p,tid,row)
+        if name:by_file.setdefault(name,[]).append((tid,row))
+    depth=0;seen=set();root=None
+    while source:
+        if source in seen or len(by_file.get(source,[]))!=1:return None,root
+        seen.add(source);tid,row=by_file[source][0]
+        if not isinstance(row.get('production'),dict):plan={}
+        else:plan=row['production']
+        parent=row.get('source') or plan.get('source')
+        extension=bool(row.get('kind')=='extension' or plan.get('action')=='extend' or parent)
+        if not extension:
+            # Unknown imported provenance is treated conservatively.
+            if row.get('kind') not in ('generation','video') and plan.get('action')!='video':return None,root
+            root=dict(row,**{k:v for k,v in plan.items() if k not in row})
+            return depth,root
+        depth+=1
+        if not parent:return None,root
+        source=parent
+    return None,root
+
+def director_extension_guard(modes,depth,limit,rows):
+    """Plan a fresh continuity shot after the approved native-extension cap.
+    Unknown provenance is treated as an already exhausted chain."""
+    if type(limit) is not int or limit not in (0,1,2):raise ValueError('Choose a maximum of one or two consecutive extensions, or explicitly disable the safeguard.')
+    effective={};resets={};count=depth if depth is not None else limit
+    for row in rows:
+        number=str(row['number']);mode=modes[number]
+        if mode=='extend' and limit and count>=limit:
+            effective[number]='new';resets[number]='Source extension history is unverified' if depth is None and len(effective)==1 else f'{limit} consecutive native extensions reached'
+            count=0
+        elif mode=='extend':
+            effective[number]='extend';count+=1
+        else:effective[number]='new';count=0
+    return effective,resets
+
 def director_speaker_names(values):
     if not isinstance(values,list):return []
     names={}
@@ -3518,7 +3557,10 @@ def director_auto_plan(p,command,chosen,h):
             try:path=target(p,name)
             except ValueError:continue
             if path.suffix.lower() in e.IMAGE|{'.wav'}:refs.append(name)
-    add([x.name for x in chosen]);add(recipe.get('references',[]))
+    depth,root=director_extension_lineage(p,last['file'])
+    add([x.name for x in chosen])
+    if root:add(root.get('references',[]))
+    add(recipe.get('references',[]))
     # Older saved master assets are reused if the latest take was an extension without masters.
     if not any(Path(n).suffix.lower() in e.IMAGE for n in refs):
         plans=recovered_take_plans(p)
@@ -3609,7 +3651,7 @@ def director_auto_plan(p,command,chosen,h):
     if ratio not in ('16:9','9:16','1:1'):ratio='16:9'
     resolution=recipe.get('resolution','720p')
     if resolution not in e.EXT_RATES:resolution='720p'
-    proposal={'id':secrets.token_hex(16),'source':last['file'],'source_ratio':ratio,'source_number':last['clip_number'],'references':refs,'scenes':clean,'voice_sources':voice_sources,'new_references':new,'resolution':resolution,'ratio':ratio,'context':20,'guidance':str(obj.get('guidance',''))[:3000],'request':command[:2000]}
+    proposal={'id':secrets.token_hex(16),'source':last['file'],'source_ratio':ratio,'source_number':last['clip_number'],'source_extension_depth':depth,'max_native_chain':2,'references':refs,'scenes':clean,'voice_sources':voice_sources,'new_references':new,'resolution':resolution,'ratio':ratio,'context':20,'guidance':str(obj.get('guidance',''))[:3000],'request':command[:2000]}
     return {'role':'assistant','text':f'I found saved Clip {last["clip_number"]}. Review the remaining {len(clean)} clips, format, quality and reference plan below. I will not remake existing references or retake completed footage.','director_auto_proposal':proposal}
 
 def director_auto_payload(p,b):
@@ -3623,7 +3665,10 @@ def director_auto_payload(p,b):
     if duration is not None and (type(duration) is not int or not 4<=duration<=30):raise ValueError('Choose 4–30 seconds or keep the scripted durations.')
     modes=b.get('clip_modes',{})
     if not isinstance(modes,dict) or any(k not in {str(r['number']) for r in plan['scenes']} or v not in ('new','extend') for k,v in modes.items()):raise ValueError('Invalid clip modes.')
-    modes={str(r['number']):modes.get(str(r['number']),r['mode']) for r in plan['scenes']}
+    requested_modes={str(r['number']):modes.get(str(r['number']),r['mode']) for r in plan['scenes']}
+    limit=b.get('max_native_chain',plan.get('max_native_chain',2))
+    depth,_=director_extension_lineage(p,last['file'])
+    modes,resets=director_extension_guard(requested_modes,depth,limit,plan['scenes'])
     if ratio!=plan['source_ratio'] and modes[str(plan['scenes'][0]['number'])]=='extend':raise ValueError('Native extension retains the source aspect ratio. Choose New for the first clip to change format.')
     if modes[str(plan['scenes'][0]['number'])]=='extend':check_current_sources(p,[plan['source']])
     selected=b.get('new_references',[])
@@ -3636,7 +3681,7 @@ def director_auto_payload(p,b):
     if not isinstance(extra,str) or len(extra)>2000:raise ValueError('Final directions must be under 2,000 characters.')
     rows=plan['scenes'];text='\n\n'.join(r['prompt'] for r in rows)
     # Pass a validated server-owned plan to the durable sequential worker.
-    return {'mode':'sequential','director_auto':True,'text':text,'source':plan['source'],'model':'seedance-2.5','resolution':res,'ratio':ratio,'seconds':duration or rows[0]['seconds'],'context':plan['context'],'references':refs,'clip_modes':modes,'director_rows':rows,'duration_override':duration,'auto_voice':b.get('auto_voice',True) is True,'voice_sources':plan.get('voice_sources',{}),'new_reference_plan':new,'guidance':plan['guidance']+'\n'+plan['request']+'\n'+extra,'assemble':False,'request_id':ident,'confirm':b.get('confirm'),'approved_cap':b.get('approved_cap')}
+    return {'mode':'sequential','director_auto':True,'text':text,'source':plan['source'],'model':'seedance-2.5','resolution':res,'ratio':ratio,'seconds':duration or rows[0]['seconds'],'context':plan['context'],'references':refs,'clip_modes':modes,'requested_modes':requested_modes,'quality_resets':resets,'max_native_chain':limit,'source_extension_depth':depth,'director_rows':rows,'duration_override':duration,'auto_voice':b.get('auto_voice',True) is True,'voice_sources':plan.get('voice_sources',{}),'new_reference_plan':new,'guidance':plan['guidance']+'\n'+plan['request']+'\n'+extra,'assemble':False,'request_id':ident,'confirm':b.get('confirm'),'approved_cap':b.get('approved_cap')}
 
 def production_prepare(p,b):
     if b.get('mode')=='independent':return production_prepare_batch(p,b)
@@ -3661,6 +3706,11 @@ def production_prepare(p,b):
         extend=bool(re.search(r'(?i)\[\s*extend\s*\]|\b(?:render|generation|clip)\s*mode\s*:\s*extend\b',part) or re.search(r'(?i)\b(?:extend (?:the )?(?:actual )?previous (?:video|clip)|continue the exact previous shot|native video extension from (?:the )?previous (?:clip|video))\b',part))
         fresh=bool(re.search(r'(?i)\[\s*new\s*\]|\b(?:render|generation|clip)\s*mode\s*:\s*(?:new|fresh)\b|\b(?:do not|never)\s+extend\b|\b(?:new|different)\s+location\b|\b(?:flashback|time jump|cut to a new scene)\b',part))
         r['render_mode']=chosen.get(str(r['number']),'extend' if extend and not fresh else 'new')
+        if b.get('director_auto'):
+            r['requested_mode']=b.get('requested_modes',{}).get(str(r['number']),r['render_mode'])
+            if str(r['number']) in b.get('quality_resets',{}):
+                r['quality_reset']=b['quality_resets'][str(r['number'])]
+
     if rows[0]['render_mode']=='extend' and not source:raise ValueError(f'Select the completed video for Clip {first-1} or choose New generation.')
     if rows[0]['render_mode']=='new':source=None
     refs=b.get('references',[])
@@ -3703,7 +3753,10 @@ def production_prepare(p,b):
     for r in rows:
         prompt=global_prompt+'\n\n'+r['prompt']
         if len(prompt)+600>MAX_PRODUCTION_CHARS:raise ValueError(f'Clip {r["number"]} prompt is too long. Shorten shared instructions.')
-    return {'mode':'sequential','scenes':rows,'global_prompt':global_prompt,'source':source,'references':refs,'model':model,'resolution':res,'seconds':sec,'context':context,'ratio':ratio,'assemble':join,'prefix':prefix,'estimated_cap':total,'spent_estimate':0.0,'instruction_queue':[],'director_auto':bool(b.get('director_auto')),'auto_voice':bool(b.get('director_auto') and b.get('auto_voice')),'voice_sources':b.get('voice_sources',{}) if b.get('director_auto') else {},'voice_locks':{},'voice_attempts':[],'voice_warnings':[],'new_references':new_plan}
+    job={'mode':'sequential','scenes':rows,'global_prompt':global_prompt,'source':source,'references':refs,'model':model,'resolution':res,'seconds':sec,'context':context,'ratio':ratio,'assemble':join,'prefix':prefix,'estimated_cap':total,'spent_estimate':0.0,'instruction_queue':[],'director_auto':bool(b.get('director_auto')),'auto_voice':bool(b.get('director_auto') and b.get('auto_voice')),'voice_sources':b.get('voice_sources',{}) if b.get('director_auto') else {},'voice_locks':{},'voice_attempts':[],'voice_warnings':[],'new_references':new_plan,'max_native_chain':b.get('max_native_chain',0) if b.get('director_auto') else 0,'source_extension_depth':b.get('source_extension_depth') if b.get('director_auto') else None}
+    if job.get('director_auto'):
+        for i in range(len(rows)):production_prompt(job,i)
+    return job
 
 def production_record(p,row):
     with (p/('extensions.jsonl' if row['kind']=='extension' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
@@ -3718,6 +3771,9 @@ def production_prompt(job,i):
         return prompt
     extension=(row.get('render_mode')=='extend' if 'render_mode' in row else bool(job.get('source') or i>0))
     guidance='MASTER REFERENCE PRIORITY: Use the attached original character stills for face, physique and defining details, and the attached voice samples for their assigned speakers. Preserve the supplied source video at its ending boundary, movement, setting and ambient sound, but do not inherit degraded facial detail, identity drift or voice drift from it. Follow the production wardrobe and appearance directions. Keep faces sharp and consistent with the masters throughout. No repeated source footage, no fade or cut to black.' if extension else 'Start a fresh shot in the location, time and setting described by this clip. Maintain character identity and story continuity with original stills and voice references only; no preceding video is supplied. No fade or cut to black.'
+    if row.get('quality_reset'):
+        guidance+='\nQUALITY RESET (approved in production plan): use a fresh camera setup in the same scene, not native extension, even if the script says EXTEND. Start immediately at the next scripted action in the same time and location. Match the existing set, wardrobe, props, weather, lighting, character positions, direction of travel, and locked voices. Use the original reference images as identity masters, not degraded generated faces. Preserve every scripted action and line; do not replay, skip or add events. Choose a natural cinematic cut with no black frame or dissolve.'
+        if i>0:guidance+='\nPrevious clip context (continuity only, do not repeat it): '+job['scenes'][i-1]['prompt'][-650:]
     prompt=(job['global_prompt']+'\n\n'+row['prompt']+'\n\nDirection: generate only this numbered clip. '+guidance+'\n'+update).strip()
     if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Queued instructions exceed the prompt limit. No generation submitted.')
     return prompt
@@ -3851,6 +3907,7 @@ def production_worker(p,ident):
                 if source:plan.update(source=source,direction='forward',context=context)
                 record={'task_id':tid,'submitted_at':time.time(),'model':model,'seconds':sec,'resolution':res,'ratio':ratio,'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number'],'production_sequence':ident,'production':production_snapshot(plan,refs,('Extend forward: ' if source else '')+prompt),'submission_receipt':receipt}
                 if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=sec)
+                if row.get('quality_reset'):record['quality_reset']=row['quality_reset']
                 with LOCK:
                     job=production_read(p);row=job['scenes'][i];row.update(task_id=tid,record=record,state='rendering');job.update(state='rendering');production_write(p,job)
                     production_record(p,record)
@@ -3880,7 +3937,7 @@ def production_worker(p,ident):
                 job=production_read(p);row=job['scenes'][i]
                 production_record(p,dict(record,saved=path.name,**({'extension':path.name} if record['kind']=='extension' else {}),provider_usage=provider_usage(status)))
                 row.update(state='done',file=path.name,progress=100);job.update(state='queued',error=None);production_write(p,job)
-                director_note(p,f'Clip {row["number"]} saved. Continuing the authorised sequence.',outputs=[path.name],task_id=tid)
+                director_note(p,f'Clip {row["number"]} saved.'+(' Fresh continuity shot to prevent repeated extension drift.' if row.get('quality_reset') else '')+' Continuing the authorised sequence.',outputs=[path.name],task_id=tid)
     except Exception as ex:
         with LOCK:
             job=production_read(p)
@@ -3974,7 +4031,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.16';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.17';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -4015,7 +4072,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.16'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.17'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':

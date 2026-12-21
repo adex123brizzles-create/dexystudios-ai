@@ -143,3 +143,61 @@ class DirectorAutoTests(unittest.TestCase):
         self.assertEqual(job['voice_locks']['Sandra']['file'],f.name)
         self.assertIn(f.name,s.director_voice_refs(self.p,job,job['scenes'][0]))
         self.assertNotIn(f.name,s.director_voice_refs(self.p,job,dict(job['scenes'][1],speakers=['Dexy'])))
+
+    def test_quality_guard_counts_the_actual_source_chain(self):
+        for name in ('Clip 4.mp4','Clip 5.mp4','Original face master.png'):
+            (self.p/'Media'/name).write_bytes(b'test')
+        s.production_record(self.p,{'task_id':'old-four','clip_number':4,'saved':'Clip 4.mp4','kind':'generation','model':'seedance-2.5','prompt':'CLIP 4. Start the mountain scene.','production':{'action':'video','references':['Original face master.png']}})
+        s.production_record(self.p,{'task_id':'old-five','clip_number':5,'saved':'Clip 5.mp4','kind':'extension','source':'Clip 4.mp4','model':'seedance-2.5','prompt':'CLIP 5. Continue the mountain scene.'})
+        s.production_record(self.p,{'task_id':'old-six','clip_number':6,'saved':'Clip 6.mp4','kind':'extension','source':'Clip 5.mp4','model':'seedance-2.5'})
+        depth,root=s.director_extension_lineage(self.p,'Clip 6.mp4')
+        self.assertEqual(depth,2)
+        self.assertEqual(root['references'],['Original face master.png'])
+        plan=self.plan()
+        self.assertEqual(plan['source_extension_depth'],2)
+        self.assertIn('Original face master.png',plan['references'])
+        job=s.production_prepare(self.p,self.payload(plan))
+        first=job['scenes'][0]
+        self.assertEqual(first['requested_mode'],'extend')
+        self.assertEqual(first['render_mode'],'new')
+        self.assertIn('2 consecutive',first['quality_reset'])
+        self.assertEqual(job['source'],None)
+        self.assertIn('QUALITY RESET',s.production_prompt(job,0))
+        self.assertIn('CLIP 7 [EXTEND]',s.production_prompt(job,0))
+        self.assertIn('same time and location',s.production_prompt(job,0))
+        self.assertAlmostEqual(job['estimated_cap'],50*s.e.MODELS['seedance-2.5']['720p'])
+        disabled=s.production_prepare(self.p,self.payload(plan,max_native_chain=0))
+        self.assertEqual(disabled['scenes'][0]['render_mode'],'extend')
+        self.assertEqual(disabled['source'],'Clip 6.mp4')
+        self.assertEqual(s.production_prepare(self.p,self.payload(plan,ratio='9:16'))['ratio'],'9:16')
+
+    def test_quality_guard_restarts_chain_and_respects_new_scene(self):
+        rows=[{'number':n} for n in range(7,14)]
+        modes={str(n):'extend' for n in range(7,14)}
+        modes['11']='new'
+        effective,resets=s.director_extension_guard(modes,0,2,rows)
+        self.assertEqual(list(effective.values()),['extend','extend','new','extend','new','extend','extend'])
+        self.assertEqual(list(resets),['9'])
+        effective,resets=s.director_extension_guard(modes,None,2,rows)
+        self.assertEqual(effective['7'],'new')
+        self.assertIn('unverified',resets['7'])
+        with self.assertRaises(ValueError):s.director_extension_guard(modes,0,3,rows)
+
+    def test_quality_reset_submits_fresh_without_old_video(self):
+        plan=self.plan()
+        job=s.production_prepare(self.p,self.payload(plan,max_native_chain=1,clip_modes={'7':'extend','8':'extend'}))
+        job.update(id='director-chain-test',state='queued',pause_requested=False,assembly_file='unused.mp4');s.production_write(self.p,job)
+        calls=[]
+        def ext(key,path,prompt,sec,res,direction,context,refs,voices,generate_audio,**kw):
+            calls.append(('extend',path.name,[x.name for x in refs],prompt));return 'chain-seven'
+        def fresh(key,model,prompt,sec,res,ratio,imgs,mode,voices,**kw):
+            calls.append(('new',[x.name for x in imgs],prompt));return 'chain-eight'
+        def download(key,tid,out):out.write_bytes(b'fake');return out
+        with patch.object(s.e,'submit_extension',side_effect=ext),patch.object(s.e,'submit',side_effect=fresh),patch.object(s.e,'status',return_value={'status':'done'}),patch.object(s.e,'download',side_effect=download):
+            s.production_worker(self.p,job['id'])
+        result=s.production_read(self.p)
+        self.assertEqual(result['state'],'done',result.get('error'))
+        self.assertEqual([x[0] for x in calls],['extend','new'])
+        self.assertEqual(calls[0][2],calls[1][1])
+        self.assertIn('QUALITY RESET',calls[1][2])
+        self.assertTrue(result['scenes'][1]['quality_reset'])
