@@ -366,14 +366,16 @@ const modeLabels={director:'Director · AI',create:'Create video',image:'Create 
 function notice(text){$('#toast').textContent=text;$('#toast').classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('on'),7000)}
 function safe(fn){return async(...args)=>{try{return await fn(...args)}catch(e){notice(e.message||'Something went wrong.')}}}
 async function api(path,body,options={}){
+ if(body&&path!=='project'&&body.project===state.project&&state.project_id)body={...body,project_id:state.project_id};
  const base=body===undefined?{}:{method:'POST',headers:{'X-Dexy-Request':'1','Content-Type':'application/json'},body:JSON.stringify(body)};
  let r;try{r=await fetch('/studio-api/'+path,{...base,...options,headers:{Accept:'application/json',...(base.headers||{}),...(options.headers||{}),'X-Dexy-Request':'1'},credentials:'same-origin',cache:'no-store'})}catch{throw Error('Studio connection interrupted. Check your connection and refresh.')}
  let d;try{d=await r.json()}catch{throw Error('Studio returned an unreadable response (HTTP '+r.status+'). Refresh or sign in again.')}
  if(!r.ok||d.error)throw Error(d.error||'Studio request failed (HTTP '+r.status+').');return d
 }
-async function streamChat(body,onText,onStage,signal){const r=await fetch('/studio-api/chat',{method:'POST',headers:{'X-Dexy-Request':'1','Content-Type':'application/json'},body:JSON.stringify({...body,stream:true}),cache:'no-store',signal});if(!(r.headers.get('Content-Type')||'').includes('text/event-stream')){const d=await r.json();if(!r.ok||d.error)throw Error(d.error||'Request failed.');return d}if(!r.body)throw Error('Streaming is unavailable in this browser. Check chat before retrying.');const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='',final=null;while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});let i;while((i=buffer.indexOf('\n\n'))>=0){const block=buffer.slice(0,i);buffer=buffer.slice(i+2);for(const line of block.split('\n')){if(!line.startsWith('data:'))continue;const event=JSON.parse(line.slice(5));if(event.type==='text')onText(event.text);if(event.type==='stage')onStage?.(event);if(event.type==='final'){final=event;break}}if(final||done)break}if(final||done){if(final)reader.cancel().catch(()=>{});break}}if(!final)throw Error('Connection interrupted. Check chat before retrying.');if(final.status>=400||final.result.error)throw Error(final.result.error||'Director request failed.');return final.result}
+async function streamChat(body,onText,onStage,signal){if(body.project===state.project&&state.project_id)body={...body,project_id:state.project_id};const r=await fetch('/studio-api/chat',{method:'POST',headers:{'X-Dexy-Request':'1','Content-Type':'application/json'},body:JSON.stringify({...body,stream:true}),cache:'no-store',signal});if(!(r.headers.get('Content-Type')||'').includes('text/event-stream')){const d=await r.json();if(!r.ok||d.error)throw Error(d.error||'Request failed.');return d}if(!r.body)throw Error('Streaming is unavailable in this browser. Check chat before retrying.');const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='',final=null;while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});let i;while((i=buffer.indexOf('\n\n'))>=0){const block=buffer.slice(0,i);buffer=buffer.slice(i+2);for(const line of block.split('\n')){if(!line.startsWith('data:'))continue;const event=JSON.parse(line.slice(5));if(event.type==='text')onText(event.text);if(event.type==='stage')onStage?.(event);if(event.type==='final'){final=event;break}}if(final||done)break}if(final||done){if(final)reader.cancel().catch(()=>{});break}}if(!final)throw Error('Connection interrupted. Check chat before retrying.');if(final.status>=400||final.result.error)throw Error(final.result.error||'Director request failed.');return final.result}
 // Short idempotent submission and status polling survive dropped mobile connections.
 async function directorChat(body,onText,onStage,signal){
+ if(body.project===state.project&&state.project_id)body={...body,project_id:state.project_id};
  const request_id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''),payload={...body,request_id};
  const url='/studio-api/chat-run?project='+encodeURIComponent(body.project)+'&request_id='+request_id;
  const headers={'X-Dexy-Request':'1',Accept:'application/json'};
@@ -469,7 +471,7 @@ function composerAttempt(project,text,draft,history){return {project,text,draft,
 function reconcileComposerAttempt(attempt,next,input){if(!attempt||next.project!==attempt.project||acceptedMessageCount(next.history,attempt.text)<=attempt.acceptedBefore)return false;attempt.confirmed=true;if(attempt.restored&&input&&input.value.trim()===attempt.draft)input.value='';return true}
 function restoreUnsentDraft(attempt,input){if(attempt.confirmed||!attempt.draft||input.value)return false;input.value=attempt.draft;attempt.restored=true;return true}
 function clearApprovedComposer(input,snapshot,submitted,approved){if(!input||!snapshot||input.value!==snapshot)return false;const text=snapshot.trim();if(!text||![submitted,approved].some(t=>String(t||'').trim()===text))return false;input.value='';return true}
-let pendingComposerRecovery=null,loadSequence=0,stateLoadError='',catalogLoaded=false;
+let pendingComposerRecovery=null,loadSequence=0,stateLoadError='',catalogLoaded=false;const projectDrafts=new Map();
 async function load(p=state.project){
  const sequence=++loadSequence;let next;
  try{
@@ -493,10 +495,10 @@ async function load(p=state.project){
  }
  if(sequence!==loadSequence)return;
  catalogLoaded=true;stateLoadError='';
- if(next.project!==state.project){attached=[];extensionSource='';extensionKinds={}}
+ if(next.project!==state.project||(next.project_id&&state.project_id&&next.project_id!==state.project_id)){const input=$('#chat .composer textarea');if(state.project&&input)projectDrafts.set(state.project_id||state.project,input.value);if(input)input.value=projectDrafts.get(next.project_id||next.project)||'';attached=[];extensionSource='';extensionKinds={};pendingComposerRecovery=null;stopPolls()}
  state=next;
  if(reconcileComposerAttempt(pendingComposerRecovery,next,$('#chat .composer textarea')))pendingComposerRecovery=null;
- if(state.missing_project){attached=[];extensionSource='';extensionKinds={};notice('Project not found. Showing an available project.')}
+ if(state.missing_project){attached=[];extensionSource='';extensionKinds={};notice('Project not found. Select the intended project from Home; no other project was opened.')}
  try{state.project?localStorage.setItem('dexy:last-project',state.project):localStorage.removeItem('dexy:last-project')}catch{}
  // Draw the saved project list first; a broken ancillary control must never
  // prevent the loaded list or independent media browser from being usable.
@@ -507,7 +509,7 @@ async function load(p=state.project){
  if(current==='manual')refreshManual();
 }
 async function selectProject(p,dest='chat'){if(busy)return;clearWorkflow();attached=[];await load(p);if(busy||state.project!==p||state.missing_project)return;go(dest)}
-function projectName(text){let base=text.replace(/[^A-Za-z0-9 _-]/g,'').trim().slice(0,55)||'Untitled space',name=base,n=2;while(state.projects.includes(name))name=base+' '+n++;return name}
+function projectName(text){return text.replace(/[^A-Za-z0-9 _-]/g,'').trim().slice(0,55)||'Untitled space'}
 async function createSpace(name,draft='',dest='chat'){
  if(busy)return false;
  setBusy(true,'Creating a new project…');

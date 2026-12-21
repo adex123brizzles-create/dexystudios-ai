@@ -36,8 +36,87 @@ class StudioTests(unittest.TestCase):
         self.assertTrue(s.target(s.project('Film'),'dexy.jpg').is_file())
     def test_director_cross_project_exact(self):
         (self.other/'Media'/'reference.png').write_bytes(b'other image')
+        with self.assertRaisesRegex(ValueError,'not found in this project'):
+            s.resolve_library_reference(self.p,'reference.png')
+        self.assertEqual(s.retrieve_named_library_refs(self.p,'Use reference.png from Library',[]),[])
+        self.assertFalse((self.p/'Media'/'reference.png').exists())
+        self.assertEqual(s.import_library_asset(self.p,self.other.name,'reference.png'),'reference.png')
         self.assertEqual(s.resolve_library_reference(self.p,'reference.png').read_bytes(),b'other image')
         self.assertTrue((self.other/'Media'/'reference.png').exists())
+
+    def test_same_title_projects_and_identical_filenames_are_isolated(self):
+        old=s.fresh_project('Creature');new=s.fresh_project('Creature')
+        self.assertNotEqual(old,new)
+        self.assertNotEqual(s.project_identity(old),s.project_identity(new))
+        self.assertEqual(new.name,'Creature 2')
+        for n in range(1,6):
+            name=f'Clip {n}.mp4';(old/'Media'/name).write_bytes(b'old clip')
+            s.register_local_take(old,n,name)
+        self.assertEqual(s.project_inventory(old)['saved_clip_numbers'],[1,2,3,4,5])
+        self.assertEqual(s.project_inventory(new)['saved_clip_numbers'],[])
+        self.assertEqual(s.project_inventory(new)['saved_video_count'],0)
+        self.assertIn('0 saved numbered clips',s.inventory_answer(new)['text'])
+        self.assertEqual(s.bulk_join_selection(new)[0],[])
+        with self.assertRaisesRegex(ValueError,'not found in this project'):
+            s.resolve_library_reference(new,'Clip 1.mp4')
+        with self.assertRaisesRegex(ValueError,'project has changed'):
+            s.require_project_identity(new,{'project_id':s.project_identity(old)})
+        (new/'Media'/'Clip 1.mp4').write_bytes(b'new clip')
+        self.assertEqual(s.resolve_library_reference(new,'Clip 1.mp4').read_bytes(),b'new clip')
+        self.assertEqual(s.retrieve_named_library_refs(new,'Use Clip 1.mp4 from Library',[]),[new/'Media'/'Clip 1.mp4'])
+        self.assertEqual((old/'Media'/'Clip 1.mp4').read_bytes(),b'old clip')
+        ident=s.project_identity(new);renamed=s.rename_project(new,'Creature final')
+        self.assertEqual(s.project_identity(s.project(renamed)),ident)
+
+    def test_fresh_project_does_not_reuse_archived_or_case_variant_title(self):
+        p=s.fresh_project('Creature')
+        archived=s.trash_project(p)
+        new=s.fresh_project('creature')
+        self.assertEqual(new.name,'creature 2')
+        restored=s.project(s.restore_project(archived))
+        self.assertNotEqual(s.project_identity(restored),s.project_identity(new))
+
+    def test_director_context_excludes_other_project_clips(self):
+        (self.other/'Media'/'Clip 1.mp4').write_bytes(b'other video')
+        s.register_local_take(self.other,1,'Clip 1.mp4')
+        with patch.object(s,'director_request',return_value='{"message":"Ready","action":"chat","references":[]}') as call:
+            s.director_plan(self.p,'Which scene and clips are saved?',[],[])
+        payload=json.dumps(call.call_args.args[0],ensure_ascii=False)
+        self.assertNotIn('Clip 1.mp4',payload)
+        self.assertNotIn('shared_library',payload)
+        self.assertIn('active_project',payload)
+        self.assertIn(s.project_identity(self.p),payload)
+
+    def test_http_new_same_title_and_missing_project_never_open_old_project(self):
+        server=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{server.server_port}/studio-api/'
+        headers={'X-Dexy-Request':'1'}
+        try:
+            a=requests.post(base+'project',json={'project':'Same title'},headers=headers,timeout=10).json()
+            old=s.project(a['project'])
+            for n in range(1,6):
+                name=f'Clip {n}.mp4';(old/'Media'/name).write_bytes(b'old')
+                s.register_local_take(old,n,name)
+            b=requests.post(base+'project',json={'project':'Same title'},headers=headers,timeout=10).json()
+            self.assertNotEqual(a['project'],b['project']);self.assertNotEqual(a['project_id'],b['project_id'])
+            state=requests.get(base+'state',params={'project':b['project']},headers=headers,timeout=10).json()
+            self.assertEqual(state['files'],[]);self.assertEqual(state['jobs'],{});self.assertEqual(state['history'],[])
+            missing=requests.get(base+'state',params={'project':'unknown project'},headers=headers,timeout=10).json()
+            self.assertIsNone(missing['project']);self.assertEqual(missing['files'],[])
+            with patch.object(s,'director_plan',side_effect=AssertionError('inventory is local')):
+                reply=requests.post(base+'chat',json={'project':b['project'],'project_id':b['project_id'],'mode':'director','text':'How many clips do you have?','files':[]},headers=headers,timeout=10)
+                self.assertEqual(reply.status_code,200,reply.text)
+                self.assertIn('0 saved numbered clips',reply.json()['chat_reply']['text'])
+                wrong=requests.post(base+'chat',json={'project':b['project'],'project_id':a['project_id'],'mode':'director','text':'How many clips do you have?','files':[]},headers=headers,timeout=10)
+                self.assertEqual(wrong.status_code,400,wrong.text)
+        finally:server.shutdown();server.server_close()
+
+    def test_voice_lookup_does_not_import_from_other_project(self):
+        (self.other/'Media'/'foreign.mp4').write_bytes(b'other video')
+        with self.assertRaisesRegex(ValueError,'not saved in this project'):
+            s.voice_source(self.p,[],'Extract voice from foreign.mp4')
+        self.assertFalse((self.p/'Media'/'foreign.mp4').exists())
     def test_review_intent_requires_explicit_request(self):
         vid=s.target(self.p,'gate.mp4')
         for q in ['same references as before, just the prompt changed','ok','make it 15 seconds','change the dialogue','Can you use the same video reference?']:
