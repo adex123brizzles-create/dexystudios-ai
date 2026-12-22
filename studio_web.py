@@ -1250,8 +1250,12 @@ def approved_extend(p,command):
     plan['message']=f'**Extension from approved Clip {n} — review**\n\nSource: {ordered[0]}. Original picture and voice references retained where recorded; native extension preserves the source format. Estimated cost: **${plan["estimate"]:.4f}**. Review the continuation prompt before approving.'
     return proposal_item(p,plan)
 
+def append_chat_items(p,items):
+    # Append to the latest history so a slow response cannot erase newer render notes.
+    with LOCK:e.save_chat(p,e.read_chat(p)+list(items))
+
 def append(p,item):
-    e.save_chat(p,e.read_chat(p)+[item])
+    append_chat_items(p,[item])
 
 def typed_approval(p,b,proposal_id=None):
     # A chat approval authorises only the exact, latest review visible in this
@@ -4414,23 +4418,23 @@ class Handler(BaseHTTPRequestHandler):
         if mode=='director' and re.fullmatch(r'(?:please\s+)?(?:i\s+approve|approve|approved)(?:\s+please)?[.!]?',command,re.I):
             return self.reply({'ok':True,'chat_reply':{'role':'assistant','text':'Refresh Director and type Approve again on the current review, or use its approval button. No operation was started.'},'keep_references':True})
         if mode=='director' and not b.get('attachments_only') and not b.get('production_mode') and not b.get('creative_workflow') and inventory_request(command):
-            item=inventory_answer(p);e.save_chat(p,e.read_chat(p)+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item})
+            item=inventory_answer(p);append_chat_items(p,[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item})
         if mode=='director' and not names and not b.get('attachments_only') and not b.get('production_mode') and not b.get('creative_workflow') and production_status_request(command):
             status=production_status(p,include_wallet=True)
             item={'role':'assistant','text':status_message(status),'production_status':True}
-            e.save_chat(p,e.read_chat(p)+[{'role':'user','text':command,'attachments':[]},item])
+            append_chat_items(p,[{'role':'user','text':command,'attachments':[]},item])
             return self.reply({'ok':True,'chat_reply':item})
         audit=take_audit_number(command) if mode=='director' and not names and not b.get('attachments_only') and not b.get('production_mode') and not b.get('creative_workflow') else None
         if audit:
             h=e.read_chat(p);answer=audit_numbered_take(p,*audit,h)
             item={'role':'assistant','text':answer,'take_audit':True}
-            e.save_chat(p,h+[{'role':'user','text':command,'attachments':[]},item])
+            append_chat_items(p,[{'role':'user','text':command,'attachments':[]},item])
             return self.reply({'ok':True,'chat_reply':item})
         if mode=='director' and not b.get('reply_only') and not b.get('attachments_only') and not b.get('production_mode') and not b.get('creative_workflow') and director_auto_intent(command):
             h=e.read_chat(p);chosen=[target(p,n) for n in names]
             try:item=director_auto_plan(p,command,chosen,h)
             except (ValueError,RuntimeError) as ex:item={'role':'assistant','text':str(ex)}
-            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+            append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
         screenplay=script_message(command)
         chosen=[target(p,n) for n in names]
@@ -4438,12 +4442,12 @@ class Handler(BaseHTTPRequestHandler):
             chosen=retrieve_named_library_refs(p,command,chosen);names=[x.name for x in chosen]
         if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('production_mode') and not b.get('attachments_only') and all_saved_join_request(command):
             h=e.read_chat(p);item=bulk_join_proposal(p)
-            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+            append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True})
         if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('production_mode') and not b.get('attachments_only') and all_approved_join_request(command):
             h=e.read_chat(p)
             item=all_approved_join_proposal(p)
-            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+            append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True})
         if mode=='director' and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('attachments_only'):
             h=e.read_chat(p);cfg=b.get('production_mode') or {};explicit=b.get('reference_roles')
@@ -4451,7 +4455,7 @@ class Handler(BaseHTTPRequestHandler):
                 recalled=submitted_prompt_recall(p,command,chosen,h)
                 if recalled is None and not chosen:recalled=exact_script_recall(command,h)
                 if recalled is not None:
-                    e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},recalled])
+                    append_chat_items(p,[{'role':'user','text':command,'attachments':names},recalled])
                     return self.reply({'ok':True,'chat_reply':recalled})
             brief_number=brief_clip_request(command)
             stored_scene=project_script_index(h)['clips'].get(brief_number) if brief_number is not None else None
@@ -4495,11 +4499,11 @@ class Handler(BaseHTTPRequestHandler):
                         prior.update(voice_sources=locked,voice_source=locked[0] if len(locked)==1 else None,voice_request_text=command,candidate_videos=list(dict.fromkeys(prior.get('candidate_videos',[])+locked)))
                     except ValueError as ex:
                         item=role_picker(p,chosen,h,original_command,str(ex),prior,cfg)
-                        e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':names},item])
+                        append_chat_items(p,[{'role':'user','text':original_command,'attachments':names},item])
                         return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
                     if not (prior.get('extension_source') or previous_source or older or (actual_scene and extension_intent(actual_scene)) or cfg):
                         item={'role':'assistant','text':'Saved '+', '.join(locked)+' for voice only. It will not be used as extension footage. Tell me which clip to extend or what happens next.','voice_extension':dict(prior,awaiting_selection=True,scene_prompt=actual_scene or '',role_request='')}
-                        e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+                        append_chat_items(p,[{'role':'user','text':original_command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
                 if pending and not explicit and not pending.get('awaiting_selection') and not direct and not extension_voice_roles(command) and not voice_only and not cfg:
                     roles=dict(pending)
                     if pending.get('awaiting_aliases'):
@@ -4518,7 +4522,7 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as ex:
                         item=role_picker(p,chosen,h,original_command,str(ex),prior,cfg)
                         if actual_scene:item['voice_extension']['scene_prompt']=actual_scene
-                        e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':names},item])
+                        append_chat_items(p,[{'role':'user','text':original_command,'attachments':names},item])
                         return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
                 if alias_reply:
                     parsed=voice_request('Extract voice samples for '+command)
@@ -4529,29 +4533,29 @@ class Handler(BaseHTTPRequestHandler):
                     voice_text=', '.join(roles.get('voice_sources',[])) or 'none'
                     if actual_scene:roles['scene_prompt']=actual_scene
                     item={'role':'assistant','text':f"Automatically selected {roles['extension_source']} for extension. Audio-only videos: {voice_text}. Visual references: {', '.join(roles.get('visual_sources',[])) or 'none'}. Unselected videos will be excluded. Tell me what happens next; or change the roles if needed.",'voice_extension':roles}
-                    e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+                    append_chat_items(p,[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
                 emit=self.stream_emitter() if b.get('stream') is True else None
                 try:item=prepare_voice_extension(p,roles,actual_scene or original_command,h,emit,refine=not EXACT_PROMPT_REQUEST.search(original_command))
                 except (ValueError,RuntimeError,OSError,e.requests.RequestException) as ex:
                     # Preserve both media roles and the script if external voice
                     # analysis or proposal validation fails. A retry is safe.
                     item={'role':'assistant','text':'I selected the extension and voice sources but could not prepare the proposal: '+error_text(ex)+'. The roles and scene are saved; no video generation started. Tell me to retry.','voice_extension':dict(roles,scene_prompt=actual_scene or original_command)}
-                e.save_chat(p,h+[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
+                append_chat_items(p,[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
             if not cfg:
                 item=reuse_production(p,command,h)
                 if item is not None:
-                    e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') else {})})
+                    append_chat_items(p,[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') else {})})
         if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') and not b.get('production_mode') and not b.get('attachments_only'):
             if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
             h=e.read_chat(p);item=take_chat(p,command,chosen,h)
             if item is None:item=approved_extend(p,command)
             if item is not None:
-                e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') and not item.get('outputs') and not item.get('take_review_list') else {})})
+                append_chat_items(p,[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') and not item.get('outputs') and not item.get('take_review_list') else {})})
         number=retake_number(command) if mode=='director' and not screenplay and not b.get('reply_only') and not b.get('creative_workflow') else None
         if number:
             if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
             item=retake_proposal(p,command,chosen,number,b.get('production_mode'))
-            e.save_chat(p,e.read_chat(p)+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') else {})})
+            append_chat_items(p,[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,**({'chat_reply':item} if not item.get('approval') else {})})
         if b.get('reply_only') is True:
             if mode!='director' or b.get('production_mode') is not None or b.get('creative_workflow') is not None:raise ValueError('Text retry requires Director mode.')
             if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
@@ -4561,13 +4565,13 @@ class Handler(BaseHTTPRequestHandler):
             item={'role':'assistant','text':str(raw.get('message',''))[:12000]}
             if not item['text'].strip():raise ValueError('Director returned no text.')
             director_stage(emit,'saving','Saving text response','No media generation started')
-            e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item})
+            append_chat_items(p,[{'role':'user','text':command,'attachments':names},item]);return self.reply({'ok':True,'chat_reply':item})
         if mode=='director' and not screenplay and b.get('production_mode') is None and b.get('creative_workflow') is None and b.get('attachments_only') is not True:
             h=e.read_chat(p)
             calculation=production_calculator(command,h,chosen)
             if calculation is not None:
                 item={'role':'assistant',**calculation}
-                e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},item])
+                append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
                 return self.reply({'ok':True,'chat_reply':item})
         if b.get('creative_workflow') is not None:
             if mode!='director' or b.get('production_mode') is not None:raise ValueError('Creative planning requires Director mode.')
@@ -4577,7 +4581,7 @@ class Handler(BaseHTTPRequestHandler):
                 emit=self.stream_emitter()
             workflow=creative_plan(p,command,chosen,b['creative_workflow'],emit)
             director_stage(emit,'saving','Saving shot plan','Validated shot plan; no media generation started')
-            h=e.read_chat(p);e.save_chat(p,h+[{'role':'user','text':command,'attachments':names},{'role':'assistant','text':workflow['message'] or 'Your shot plan is ready. Review the shots before generating.','creative_plan':workflow}]);return self.reply({'ok':True})
+            h=e.read_chat(p);append_chat_items(p,[{'role':'user','text':command,'attachments':names},{'role':'assistant','text':workflow['message'] or 'Your shot plan is ready. Review the shots before generating.','creative_plan':workflow}]);return self.reply({'ok':True})
         explicit=b.get('production_mode');fixed={}
         if explicit is not None:
             if mode!='director' or not isinstance(explicit,dict) or explicit.get('action') not in ('video','extend','image'):raise ValueError('Invalid production mode.')
@@ -4590,14 +4594,14 @@ class Handler(BaseHTTPRequestHandler):
                 fixed.update(source=vids[0].name,direction=explicit.get('direction','forward'),context=explicit.get('context',10),seconds=explicit.get('seconds',30),resolution=explicit.get('resolution','480p'),model='seedance-2.5')
         h=e.read_chat(p);new={'role':'user','text':command,'attachments':names};plan={'action':'none'}
         if b.get('attachments_only') is True and names:
-            item={'role':'assistant','text':'Your references are saved in this space and stay selected for your next instruction. Tell me how you want to use them.'};e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item})
+            item={'role':'assistant','text':'Your references are saved in this space and stay selected for your next instruction. Tell me how you want to use them.'};append_chat_items(p,[new,item]);return self.reply({'ok':True,'chat_reply':item})
         if mode=='director' and not fixed and not screenplay and not chosen:
             capability=model_capability_answer(command)
             if capability:
-                item={'role':'assistant','text':capability};e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item})
+                item={'role':'assistant','text':capability};append_chat_items(p,[new,item]);return self.reply({'ok':True,'chat_reply':item})
         social=social_reply(command)
         if social:
-            item={'role':'assistant','text':social};e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item})
+            item={'role':'assistant','text':social};append_chat_items(p,[new,item]);return self.reply({'ok':True,'chat_reply':item})
         if mode=='director':
             if p.name in ACTIVE:raise ValueError('Director is preparing a scene in this space. Check its progress in chat.')
             for token,entry in list(PENDING.items()):
@@ -4605,12 +4609,12 @@ class Handler(BaseHTTPRequestHandler):
             join_range=numbered_join_request(command) if not fixed else None
             if join_range:
                 item=clip_join_proposal(p,*join_range)
-                e.save_chat(p,h+[new,item]);return self.reply({'ok':True})
+                append_chat_items(p,[new,item]);return self.reply({'ok':True})
             voice=voice_request(command) if not fixed and not screenplay else None
             if voice is not None:
                 if not voice['aliases']:
                     item={'role':'assistant','text':'Which character voices should I extract? Tell me their names (for example Dexy and Bayo). I will identify the dialogue segments; you do not need to supply timestamps.'}
-                    e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item})
+                    append_chat_items(p,[new,item]);return self.reply({'ok':True,'chat_reply':item})
                 source=voice_source(p,chosen,command,h)
                 emit=self.stream_emitter() if b.get('stream') is True else None
                 samples,unavailable=voice_candidates(p,source,voice['aliases'],command,KEYS['argo'],h,emit)
@@ -4620,19 +4624,19 @@ class Handler(BaseHTTPRequestHandler):
                 text+='\n\nOriginal video preserved. No video or image generation started.'
                 outputs=[x['name'] for x in samples]
                 item={'role':'assistant','text':text,'outputs':outputs,'voice_samples':samples}
-                e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'references':outputs})
+                append_chat_items(p,[new,item]);return self.reply({'ok':True,'references':outputs})
             frame_cmd=frame_request(command) if not fixed and not screenplay else None
             if frame_cmd:
                 emit=self.stream_emitter() if b.get('stream') is True else None
                 item,refs=extract_director_frames(p,command,chosen,frame_cmd,emit)
-                e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'references':refs})
+                append_chat_items(p,[new,item]);return self.reply({'ok':True,'references':refs})
             # Exact local requests run without any AI API calls.
             local=e.local_chat(command,[x for x in chosen if x.suffix.lower()!='.wav'])
             if not fixed and local.get('action') in e.CHAT_ACTIONS:
                 out=e.chat_execute(local,[x.name for x in chosen if x.suffix.lower()!='.wav'],p/'Media',p/'Voices')
-                e.save_chat(p,h+[new,{'role':'assistant','text':'Done locally. Original media preserved.','outputs':[x.name for x in out]}]);return self.reply({'ok':True})
+                append_chat_items(p,[new,{'role':'assistant','text':'Done locally. Original media preserved.','outputs':[x.name for x in out]}]);return self.reply({'ok':True})
             if not KEYS['argo']:
-                e.save_chat(p,h+[new,{'role':'assistant','text':"I'm ready to help. Connect your ArgoLink key in Settings for full conversation, automatic references and video production. Basic greetings and supported local editing commands work without it."}]);return self.reply({'ok':True})
+                append_chat_items(p,[new,{'role':'assistant','text':"I'm ready to help. Connect your ArgoLink key in Settings for full conversation, automatic references and video production. Basic greetings and supported local editing commands work without it."}]);return self.reply({'ok':True})
             emit=None
             if b.get('stream') is True:
                 emit=self.stream_emitter()
@@ -4651,7 +4655,7 @@ class Handler(BaseHTTPRequestHandler):
                 if extra:
                     if not isinstance(source_name,str) or not source_name:
                         item=role_picker(p,chosen,h,command,'I could not uniquely determine the extension source.',pending_voice_roles(h))
-                        e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+                        append_chat_items(p,[new,item]);return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
                     if extension_voice_roles(command) or voice_role_declaration(command) or role_previous_request(h):
                         # Route the actual source and voices through the role
                         # resolver, rather than passing audio footage as video.
@@ -4660,7 +4664,7 @@ class Handler(BaseHTTPRequestHandler):
                             item=prepare_voice_extension(p,role,str(raw.get('prompt') or command),h,emit,refine=False)
                         except (ValueError,RuntimeError,OSError,e.requests.RequestException) as ex:
                             item=role_picker(p,chosen,h,command,error_text(ex),pending_voice_roles(h))
-                        e.save_chat(p,h+[new,item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
+                        append_chat_items(p,[new,item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
                     # Only one extension source is currently submitted. Other
                     # candidate videos are not implicitly converted to visual
                     # refs or uploaded, and this is disclosed in the proposal.
@@ -4676,7 +4680,7 @@ class Handler(BaseHTTPRequestHandler):
             elif plan['action'] in ('video','extend','image'):
                 item=proposal_item(p,plan)
             director_stage(emit,'saving','Saving Director response','Writing conversation and any review proposal to this project')
-            e.save_chat(p,h+[new,item]);return self.reply({'ok':True,**({'chat_reply':item} if plan['action']=='chat' else {})})
+            append_chat_items(p,[new,item]);return self.reply({'ok':True,**({'chat_reply':item} if plan['action']=='chat' else {})})
         if mode=='local':plan=e.local_chat(command,[x for x in chosen if x.suffix.lower()!='.wav'])
         elif mode=='ai':
             if not KEYS['ai']:raise ValueError('Connect OpenAI in Settings first.')
@@ -4687,7 +4691,7 @@ class Handler(BaseHTTPRequestHandler):
             token=secrets.token_urlsafe(24);PENDING[token]=(p.name,plan,[x.name for x in chosen if x.suffix.lower()!='.wav'],time.time());item['approval']=token
             for t,v in list(PENDING.items()):
                 if time.time()-v[3]>3600:PENDING.pop(t,None)
-        e.save_chat(p,h+[new,item]);return self.reply({'ok':True})
+        append_chat_items(p,[new,item]);return self.reply({'ok':True})
 
     def do_POST(self):
         self.streaming=False
@@ -4937,7 +4941,7 @@ class Handler(BaseHTTPRequestHandler):
                     result=clean_director(p,merged,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not draft.get('render_settings_locked'))
                     if draft.get('render_settings_locked'):result['render_settings_locked']=True
                     if result['action'] not in ('video','extend','image'):raise ValueError('Director did not produce a revised proposal: '+result['message'])
-                    item=proposal_item(p,result);e.save_chat(p,h+[{'role':'user','text':'Correction: '+correction.strip()},item]);return self.reply({'ok':True})
+                    item=proposal_item(p,result);append_chat_items(p,[{'role':'user','text':'Correction: '+correction.strip()},item]);return self.reply({'ok':True})
                 if u.path=='/studio-api/cancel-proposal':
                     t=b.get('token');get_proposal(p,t);PENDING.pop(t);append(p,{'role':'assistant','text':'Production proposal cancelled. No media generation started.'});return self.reply({'ok':True})
                 if u.path=='/studio-api/action':
@@ -5002,7 +5006,7 @@ class Handler(BaseHTTPRequestHandler):
                     if number:row['clip_number']=number
                     if ext:row.update({'source':vids[0].name,'direction':'forward','context_seconds':context,'new_seconds':sec})
                     with (p/('extensions.jsonl' if ext else 'jobs.jsonl')).open('a') as f:f.write(json.dumps(row)+'\n')
-                    e.save_chat(p,e.read_chat(p)+[{'role':'user','text':prompt,'attachments':[x.name for x in chosen]},{'role':'assistant','text':'Your '+('continuation' if ext else 'video')+' is rendering.',**row}]);return self.reply({'task':tid})
+                    append_chat_items(p,[{'role':'user','text':prompt,'attachments':[x.name for x in chosen]},{'role':'assistant','text':'Your '+('continuation' if ext else 'video')+' is rendering.',**row}]);return self.reply({'task':tid})
                 if u.path=='/studio-api/save':
                     tid=b['task'];r=records(p).get(tid)
                     if not r:raise ValueError('Unknown task.')
@@ -5028,6 +5032,7 @@ class Handler(BaseHTTPRequestHandler):
                     row={'task_id':tid,'saved':dest.name,**({'clip_number':number} if number else {}),**({'extension':dest.name} if prefix=='extension_' else {}),**({'provider_usage':receipt} if receipt else {})}
                     with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
                         f.write(json.dumps(row)+'\n');f.flush();os.fsync(f.fileno())
+                    append(p,{'role':'assistant','text':(f'Clip {number} saved.' if number else 'Video saved.')+' Original quality retained.','task_id':tid,**row})
                     return self.reply({'name':dest.name})
                 return self.reply({'error':'Not found'},404)
         except PermissionError as ex:self.reply({'error':error_text(ex)},403)
