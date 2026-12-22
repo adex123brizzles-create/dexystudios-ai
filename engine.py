@@ -556,7 +556,17 @@ def chat_targets(directory, names):
         out.append(p)
     return out
 
+def validate_chat_edit(plan):
+    action=plan.get('action')
+    if action in ('trim','extract_voice'):
+        start,end=plan.get('start'),plan.get('end')
+        if type(start) not in (int,float) or type(end) not in (int,float) or not math.isfinite(start) or not math.isfinite(end) or not 0<=start<end:
+            raise ValueError('Specify the start and end times for the requested edit.')
+    if action in ('crop','join') and plan.get('ratio') not in ('16:9','9:16','1:1'):
+        raise ValueError('Choose an aspect ratio for the requested edit.')
+
 def chat_execute(plan,names,folder,voice_dir):
+    validate_chat_edit(plan)
     if plan.get('action') not in CHAT_ACTIONS: raise ValueError('Unsupported action.')
     paths=chat_targets(folder,names)
     if not paths: raise ValueError('Attach the target media first.')
