@@ -1942,6 +1942,16 @@ def declared_voice_files(p,command,chosen,h):
         if len(recent)==1:return [recent[0].name]
     raise ValueError('I could not uniquely identify which attached or saved clips are for voice only.')
 
+def numbered_voice_instruction(*texts):
+    """Explicit named voices from a numbered project clip, not a second visual source."""
+    pattern=r'\b(?:voice samples?|voices?|voice references?|audio references?)\s+(?:of|for)\s+([^\n.;:]{1,160}?)\s+from\s+(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')\b'
+    for text in texts:
+        m=re.search(pattern,text or '',re.I)
+        if not m:continue
+        parsed=voice_request('Extract voice samples for '+m[1])
+        if parsed and parsed['aliases']:return clip_int(m[2]),parsed['aliases']
+    return None
+
 def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',voice_intent='',locked_voice_names=None,source_hint=None):
     """Resolve saved media from exact names, clip numbers, measured durations,
     user-selected references and explicit context. Never analyse unrelated video."""
@@ -1961,23 +1971,25 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     q=command.casefold();voice_text=voice_intent or command
     vids=list(dict.fromkeys(selected+recent+[v for v in local if v.name.casefold() in q]))
     settings=settings or {}
+    requested_voice=numbered_voice_instruction(scene_text,voice_text,command)
     refs=list(dict.fromkeys(v.name for v in chosen if v.suffix.lower() in e.IMAGE|{'.wav'}))
     def make(source,voices,visuals=()):
         visuals=list(visuals)
         all_roles=[source]+list(voices)+visuals
         if any(v.suffix.lower() not in e.VIDEO for v in all_roles) or len(set(all_roles))!=len(all_roles):raise ValueError('The extension source, visual videos and voice-only videos must be distinct saved videos.')
-        return {'extension_source':source.name,'voice_sources':[v.name for v in voices],
+        required={}
+        if requested_voice:
+            voice_number,aliases=requested_voice
+            candidates=numbered(voice_number,local+list(locked or []))
+            if len(candidates)!=1:raise ValueError(f'Clip {voice_number} does not have a uniquely identifiable saved voice take.')
+            required={'voice_extraction_sources':[candidates[0].name],'required_voice_aliases':aliases,'voice_clip_number':voice_number}
+        if number and not next_number:
+            source_number=clip_int(number[1])
+            if source_number<9999 and source in numbered(source_number,local):required['clip_number']=source_number+1
+        return {**required,'extension_source':source.name,'voice_sources':[v.name for v in voices],
                 'voice_source':voices[0].name if len(voices)==1 else None,'visual_sources':[v.name for v in visuals],
                 'aliases':character_labels(scene_text or command,h),'references':refs,'candidate_videos':[v.name for v in list(dict.fromkeys(vids+[source]+voices+visuals))],
                 'settings':settings,'role_request':command,'voice_request_text':voice_text if extension_voice_roles(voice_text) or voice_role_declaration(voice_text) else ''}
-    if explicit is not None:
-        if not isinstance(explicit,dict):raise ValueError('Invalid reference roles.')
-        names=explicit.get('voice_sources',[])
-        if not isinstance(names,list) or len(names)>70 or any(not isinstance(n,str) for n in names):raise ValueError('Invalid audio-source selection.')
-        visual_names=explicit.get('visual_sources',[])
-        if not isinstance(visual_names,list) or len(visual_names)>9 or any(not isinstance(n,str) for n in visual_names):raise ValueError('Choose up to nine visual reference videos.')
-        source=target(p,explicit.get('extension_source'))
-        return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
     # Exact current filename declarations, then numbered takes, duration, and context.
     before_audio=re.split(r'(?:[.;\n]|,)?\s*(?:the\s+)?(?:other|remaining|second|another)\s+(?:video|clip)\s+(?:is|for|as)',q,maxsplit=1)[0]
     matches=[]
@@ -1989,7 +2001,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         # An explicitly attached replacement of a particular type takes priority.
         previous_refs=previous_plan.get('references',[])
         for name in previous_refs if isinstance(previous_refs,list) else []:
-            if not isinstance(name,str):continue
+            if not isinstance(name,str) or (requested_voice and name.startswith('reference_boundary_')):continue
             suffix=Path(name).suffix.lower()
             if suffix not in e.IMAGE|{'.wav'}:continue
             if suffix=='.wav' and re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q,re.I):continue
@@ -2002,7 +2014,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     # A bracketed EXTEND CLIP 5 heading describes the output, not Clip 5 as
     # the source. Look for an explicit source in the scene body instead.
     source_text=re.sub(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)?\[EXTEND[ \t]+CLIP\b[^\n]*','',command+'\n'+scene_text)
-    number=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
+    number=re.search(r'\b(?:extend|continue|(?:native\s+)?extension)\s+(?:(?:only|directly|seamlessly)\s+)*(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
     if not number:number=re.search(r'\b(?:continuation\s+(?:of|from)|(?:final|last|end)\s+frame\s+of)\s+(?:the\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
     duration=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(\d{1,3})(?:[- ]second|\s*s(?:ec(?:ond)?s?)?\b)',q,re.I)
     descriptions=role_descriptions(command)+role_descriptions(scene_text)
@@ -2022,6 +2034,14 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
             if v not in found:found.append(v)
             if row.get('review_status')=='approved' and v not in approved:approved.append(v)
         return approved if len(approved)==1 else found
+    if explicit is not None:
+        if not isinstance(explicit,dict):raise ValueError('Invalid reference roles.')
+        names=explicit.get('voice_sources',[])
+        if not isinstance(names,list) or len(names)>70 or any(not isinstance(n,str) for n in names):raise ValueError('Invalid audio-source selection.')
+        visual_names=explicit.get('visual_sources',[])
+        if not isinstance(visual_names,list) or len(visual_names)>9 or any(not isinstance(n,str) for n in visual_names):raise ValueError('Choose up to nine visual reference videos.')
+        source=target(p,explicit.get('extension_source'))
+        return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
     if number and not matches:
         matches=numbered(clip_int(number[1]),local)
         if not matches:raise ValueError('I could not find a saved take for that clip number.')
@@ -2103,7 +2123,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         previous_plan=recovered_take_plans(p).get(previous['task_id'],{})
     speakers={x.casefold() for x in character_labels(scene_text or command,h)}
     for name in previous_plan.get('references',[]) or []:
-        if not isinstance(name,str):continue
+        if not isinstance(name,str) or (requested_voice and name.startswith('reference_boundary_')):continue
         suffix=Path(name).suffix.lower()
         if suffix not in e.IMAGE|{'.wav'}:continue
         if suffix=='.wav' and re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q,re.I):continue
@@ -2114,6 +2134,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         try:target(p,name)
         except ValueError:continue
         if name not in refs:refs.append(name)
+    if requested_voice:return make(source,[])
     if locked is not None:return make(source,locked)
     # Audio-only roles persist across a short follow-up instruction like
     # "Extend the 15 sec clip". Do not treat other saved files as audio by default.
@@ -2247,6 +2268,9 @@ def prepare_voice_extension(p,roles,command,h,emit=None,refine=True):
     voice_names=roles.get('voice_sources')
     if voice_names is None:voice_names=[roles['voice_source']] if roles.get('voice_source') else []
     voices=[target(p,n) for n in dict.fromkeys(voice_names)]
+    required_aliases=roles.get('required_voice_aliases',[])
+    extraction_names=roles.get('voice_extraction_sources',voice_names)
+    extraction_sources=[target(p,n) for n in dict.fromkeys(extraction_names)]
     visual_names=list(dict.fromkeys(roles.get('visual_sources',[])))
     visuals=[target(p,n) for n in visual_names]
     all_roles=[source]+voices+visuals
@@ -2254,25 +2278,28 @@ def prepare_voice_extension(p,roles,command,h,emit=None,refine=True):
     # Check provider video limits before doing any external voice analysis.
     cfg=roles.get('settings',{})
     e.extension_visual_durations(source,min(float(cfg.get('context',10)),e.info(source)['duration']),visuals)
-    aliases=roles.get('aliases') or character_labels(command,h)
-    if voices and not aliases:
+    aliases=required_aliases or roles.get('aliases') or character_labels(command,h)
+    if extraction_sources and not aliases:
         return {'role':'assistant','text':'Which character voices should I extract from the audio-only clips? Tell me their names; timestamps are optional.','voice_extension':dict(roles,scene_prompt=command,awaiting_aliases=True)}
     known={}
     for msg in reversed(h):
         for sample in msg.get('voice_samples') or ([msg['voice_sample']] if msg.get('voice_sample') else []):
-            if not isinstance(sample,dict) or sample.get('source') not in voice_names:continue
+            if not isinstance(sample,dict) or sample.get('source') not in extraction_names:continue
             alias=str(sample.get('alias','')).casefold()
             if alias in known:continue
             try:target(p,sample['name'])
             except (ValueError,KeyError):continue
             known[alias]=sample
     refs=list(dict.fromkeys(n for n in roles.get('references',[]) if Path(n).suffix.lower() in e.IMAGE|{'.wav'}))
+    if required_aliases:
+        # Only the specified clip's verified voices may satisfy this request.
+        refs=[n for n in refs if not n.lower().endswith('.wav')]
     missing=[]
-    for alias in aliases if voices else []:
+    for alias in aliases if extraction_sources else []:
         if alias.casefold() in known:refs.append(known[alias.casefold()]['name'])
         else:missing.append(alias)
     samples=[];unavailable=[]
-    for voice in voices:
+    for voice in extraction_sources:
         if not missing:break
         found,unavailable=voice_candidates(p,voice,missing,'Extract voices',KEYS['argo'],h,emit)
         samples.extend(found)
@@ -2281,13 +2308,18 @@ def prepare_voice_extension(p,roles,command,h,emit=None,refine=True):
     refs.extend(x['name'] for x in samples);refs=list(dict.fromkeys(refs+visual_names))
     if missing:
         detail={x['alias']:x['reason'] for x in unavailable}
-        return {'role':'assistant','text':'The extension source is selected, but I could not reliably extract every requested voice. No generation started.\n'+'\n'.join('- '+x+': '+detail.get(x,'No clean speech segment found.') for x in missing)+'\nUse another voice source or describe which character is speaking.','outputs':[x['name'] for x in samples],'voice_samples':samples,'voice_extension':dict(roles,aliases=aliases,scene_prompt=command,awaiting_selection=True)}
+        return {'role':'assistant','text':'The extension source is selected, but I could not reliably extract every requested voice. No generation started.\n'+'\n'.join('- '+x+': '+detail.get(x,'No clean speech segment found.') for x in missing)+'\nUse another voice source or describe which character is speaking.','outputs':[x['name'] for x in samples],'voice_samples':samples,'voice_extension':dict(roles,aliases=aliases,scene_prompt=command,awaiting_selection=not bool(required_aliases))}
     old=next((x for x in records(p).values() if source.name in (x.get('saved'),x.get('extension'))),{})
     cfg=roles.get('settings',{})
     plan={'action':'extend','model':'seedance-2.5','source':source.name,'references':refs,'visual_sources':visual_names,'seconds':cfg.get('seconds',30),'resolution':cfg.get('resolution',old.get('resolution','480p')),'ratio':old.get('ratio','16:9'),'context':cfg.get('context',10),'direction':cfg.get('direction','forward'),'images':[],'prompt':command,'message':f'Extension source: {source.name}. '+('Audio-only videos: '+', '.join(voice_names)+' (not submitted as video). ' if voice_names else '')+('Visual reference videos: '+', '.join(visual_names)+'. ' if visual_names else '')+'Unselected videos are excluded. Review the cost and prompt; no generation started.'}
+    if roles.get('clip_number'):plan['clip_number']=roles['clip_number']
+    if required_aliases:
+        verified={**known,**{x['alias'].casefold():x for x in samples}}
+        plan['required_voice_files']={a:verified[a.casefold()]['name'] for a in required_aliases}
+        plan['message']='Extension selected. Verified voice references from Clip '+str(roles['voice_clip_number'])+' attached: '+', '.join(required_aliases)+'. Review before approval; no generation started.'
     scene_speakers=character_labels(command,[])
     if scene_speakers:plan['speakers']=scene_speakers
-    checked=clean_director(p,plan,[],command,auto_voice=bool(scene_speakers and not voices))
+    checked=clean_director(p,plan,[],command,auto_voice=bool(scene_speakers and not extraction_sources))
     if checked['action']!='extend':return {'role':'assistant','text':checked['message'],'voice_extension':dict(roles,scene_prompt=command)}
     if refine:checked=direct_extension_acting(p,checked,checked['prompt'],h,emit)
     item=proposal_item(p,checked);item['voice_samples']=samples;item['outputs']=[x['name'] for x in samples]
@@ -3121,6 +3153,11 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     elif video_refs:video_cost=e.video_reference_estimate([target(p,x) for x in video_refs],sec,res,model,input_mode)
     else:video_cost=e.MODELS[model][res]*sec
     e.validate_voice_refs(model,[target(p,x) for x in refs if x.lower().endswith('.wav')],[target(p,x) for x in refs if Path(x).suffix.lower() in e.IMAGE], input_mode)
+    required=plan.get('required_voice_files')
+    if required:
+        if not isinstance(required,dict) or any(not isinstance(n,str) or not n.lower().endswith('.wav') or n not in refs or voice_aliases(p,refs).get(n,'').casefold()!=a.casefold() for a,n in required.items()):
+            raise ValueError('A mandatory character voice reference is missing. Restore the verified voice samples before generating.')
+        result['required_voice_files']=dict(required)
     result.update(seconds=sec,resolution=res,ratio=ratio,model=model,input_mode=input_mode,estimate=round(cost+video_cost,4),voice_aliases=voice_aliases(p,refs))
     number=plan.get('clip_number') or prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
     if type(number) is not int or not 1<=number<=9999:number=None
@@ -4618,7 +4655,7 @@ class Handler(BaseHTTPRequestHandler):
                         for n in ([] if explicit is not None else prior.get('references',[])):
                             try:target(p,n)
                             except ValueError:continue
-                            if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and n not in roles['references']:roles['references'].append(n)
+                            if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and n not in roles['references'] and not (roles.get('required_voice_aliases') and n.startswith('reference_boundary_')):roles['references'].append(n)
                     except ValueError as ex:
                         item=role_picker(p,chosen,h,original_command,str(ex),prior,cfg)
                         if actual_scene:item['voice_extension']['scene_prompt']=actual_scene
