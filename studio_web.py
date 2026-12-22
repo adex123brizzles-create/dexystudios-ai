@@ -7,12 +7,13 @@ import engine as e
 import autopublisher as ap
 import autofilm as af
 import movie_intelligence as mi
+import video_retouch as vr
 import sys
 ROOT=Path(os.environ.get('DEXY_DATA_DIR','/var/data/projects')).resolve()
 ROOT.mkdir(parents=True,exist_ok=True)
 UI=Path(__file__).with_name('studio.html')
 LOCK=threading.RLock()
-KEYS={'argo':os.environ.get('ARGOLINK_API_KEY',''),'ai':os.environ.get('OPENAI_API_KEY',''),'gemini':os.environ.get('GEMINI_API_KEY','')}
+KEYS={'argo':os.environ.get('ARGOLINK_API_KEY',''),'ai':os.environ.get('OPENAI_API_KEY',''),'gemini':os.environ.get('GEMINI_API_KEY',''),'runway':os.environ.get('RUNWAYML_API_SECRET','')}
 PENDING={}
 CHAT_ACTIVE=set()
 MEDIA_REVIEW_LOCK=threading.Lock()
@@ -4509,6 +4510,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.guard()
                 with LOCK:
                     p=project(q['project']);return self.reply({'job':production_read(p),'catalogue':production_catalog(p)})
+            if u.path=='/studio-api/retouch':
+                self.guard()
+                p=project(q['project'])
+                j=vr.status(p,q.get('id'))
+                return self.reply({'job':j,'connected':bool(KEYS['runway'])})
+            if u.path=='/studio-api/retouch-preview':
+                p=project(q['project']);j=vr.read(p,q.get('id'))
+                if j['state'] not in ('preview','joining','finished'):raise ValueError('Retouch preview is not ready.')
+                return self.media(vr.root(p)/j['id']/'edited.mp4',q.get('download')=='1')
             if u.path=='/studio-api/movie-analysis':
                 self.guard()
                 with LOCK:
@@ -4931,6 +4941,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'name':name})
                 p=library_project(b.get('project')) if u.path=='/studio-api/delete' else project(b.get('project'))
                 require_project_identity(p,b)
+                if u.path.startswith('/studio-api/retouch/'):
+                    action=u.path.rsplit('/',1)[1]
+                    if action=='review':
+                        source=target(p,b.get('file'))
+                        if source.suffix.lower() not in e.VIDEO:raise ValueError('Select a movie or video.')
+                        ref=target(p,b['reference']) if b.get('reference') else None
+                        return self.reply({'job':vr.create(p,source,b,ref)})
+                    if action=='start':
+                        if b.get('confirm') is not True:raise ValueError('Approve the selected excerpt cost first.')
+                        return self.reply({'job':vr.start(p,b.get('id'),KEYS['runway'])},202)
+                    if action=='resume':return self.reply({'job':vr.start(p,b.get('id'),KEYS['runway'],resume=True)},202)
+                    if action=='join':
+                        if b.get('confirm') is not True:raise ValueError('Approve the edited preview before rejoining.')
+                        return self.reply({'job':vr.join(p,b.get('id'))},202)
+                    raise ValueError('Unknown retouch action.')
                 if u.path.startswith('/studio-api/movie-analysis/'):
                     action=u.path.rsplit('/',1)[1]
                     if action=='preview':return self.reply(MOVIE_INTELLIGENCE.preview(p,b.get('file')))
