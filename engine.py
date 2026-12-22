@@ -504,7 +504,10 @@ def submit_extension(key,path,prompt,seconds,res,direction='forward',context_sec
             source=Path(td)/'context.mp4'
             start=max(0,d-context) if direction=='forward' else 0
             # Avoid rounding above the provider's 30-second ceiling.
-            ff(['-ss',start,'-i',path,'-t',min(context,29.9),'-map','0:v:0','-map','0:a:0?','-vf','scale=trunc(iw/2)*2:trunc(ih/2)*2',*encode_args(),source])
+            # The production service has limited RAM. FFmpeg auto-selects decoder,
+            # filter and x264 thread counts from host CPUs, not container RAM.
+            # Limit all three stages; retain native dimensions, frame rate and CRF.
+            ff(['-ss',start,'-threads','1','-i',path,'-t',min(context,29.9),'-map','0:v:0','-map','0:a:0?','-filter_threads','1','-vf','scale=trunc(iw/2)*2:trunc(ih/2)*2',*encode_args(),'-threads','1',source])
         actual_source_duration=info(source)['duration'] if source!=path else context
         extension_visual_durations(path,actual_source_duration,video_refs)
         body={'model':'seedance-2.5','omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key)]+[argo_video_upload(v,key) for v in video_refs]}
