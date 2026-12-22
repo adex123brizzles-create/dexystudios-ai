@@ -442,7 +442,7 @@ def clip_int(value):
 def prompt_clip_number(text):
     if not isinstance(text,str):return None
     # Recognise headings and explicit generation requests, not casual mentions of source clips.
-    pattern=r'(?im)^\s*(?:[#*>\-]+\s*)*(?:(?:please\s+)?(?:can you\s+|could you\s+)?(?:generate|create|render|produce|make)\s+(?:the\s+)?)?(?:scene\s+\d+\s*[,/:\-–—]\s*)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')'
+    pattern=r'(?im)^\s*(?:[#*>\-]+[ \t]*)*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:(?:please\s+)?(?:can you\s+|could you\s+)?(?:generate|create|render|produce|make)\s+(?:the\s+)?)?(?:scene\s+\d+\s*[,/:\-–—]\s*)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')'
     values=set()
     for match in re.finditer(pattern,text):
         n=clip_int(match[1]);rest=text[match.end():].split('\n',1)[0]
@@ -453,7 +453,7 @@ def prompt_clip_number(text):
 def script_headings(text):
     """Recognize actual script headings, not references to source clips."""
     if not isinstance(text,str):return []
-    pattern=r'(?im)^\s*(?:[#*>\-]+[ \t]*)*(?:scene\s+\d+\s*[,/:–—-]\s*)?(clip|scene|shot)\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')(?=[ \t*:.–—-]|$)'
+    pattern=r'(?im)^\s*(?:[#*>\-]+[ \t]*)*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:scene\s+\d+\s*[,/:–—-]\s*)?(clip|scene|shot)\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')(?=[ \t*:.–—-]|$)'
     return [m for m in re.finditer(pattern,text) if 1<=clip_int(m[2])<=9999]
 
 def full_screenplay_message(text):
@@ -1797,7 +1797,7 @@ def role_video_candidates(p,chosen,history):
     return singles
 
 def is_extension_scene(command):
-    return bool(re.search(r'(?im)^\s*(?:duration|format|aspect ratio|clip|scene)\s*[:#0-9]',command) or len(command)>180)
+    return bool(script_headings(command) or re.search(r'(?im)^\s*(?:duration|format|aspect ratio|clip|scene)\s*[:#0-9]',command) or len(command)>180)
 
 def role_thread(h):
     """Only unresolved production context; never reuse an earlier finished scene."""
@@ -1955,10 +1955,14 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
             if name not in refs:refs.append(name)
     if not matches:matches=[v for v in local if v.name.casefold() in before_audio and re.search(r'\b(?:extend|continue)\b',before_audio[:before_audio.find(v.name.casefold())])]
     if not matches and source_hint and any(v.name==source_hint for v in local):matches=[v for v in local if v.name==source_hint]
-    number=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',q,re.I)
+    # A bracketed EXTEND CLIP 5 heading describes the output, not Clip 5 as
+    # the source. Look for an explicit source in the scene body instead.
+    source_text=re.sub(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)?\[EXTEND[ \t]+CLIP\b[^\n]*','',command+'\n'+scene_text)
+    number=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
+    if not number:number=re.search(r'\b(?:final|last|end)\s+frame\s+of\s+(?:the\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
     duration=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(\d{1,3})(?:[- ]second|\s*s(?:ec(?:ond)?s?)?\b)',q,re.I)
     descriptions=role_descriptions(command)+role_descriptions(scene_text)
-    next_number=prompt_clip_number(scene_text)
+    next_number=prompt_clip_number(scene_text) or prompt_clip_number(command)
     jobs=None
     def numbered(n,pool):
         nonlocal jobs
@@ -2004,7 +2008,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
                 i={'first':0,'second':1,'third':2,'fourth':3,'fifth':4,'last':-1,'latest':-1,'most recent':-1}[ordinal[1]]
                 if -len(pool)<=i<len(pool):matches=[pool[i]]
     # Scene continuity is meaningful when duration alone yields multiple takes.
-    pool=matches or selected or vids or local
+    pool=matches or selected or (local if next_number and not descriptions else vids) or local
     if len(matches)!=1 and descriptions:
         # Match human-friendly source titles against filenames first, then
         # recorded take prompts. A unique strong match is enough for review.
@@ -2023,12 +2027,30 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     if len(matches)!=1 and next_number and next_number>1:
         prior=numbered(next_number-1,pool)
         if len(prior)==1:matches=prior
+    if len(matches)!=1 and not selected and not descriptions and not number and not source_hint:
+        # A continuation is anchored to the last actual saved chat take, not
+        # a random file of the same duration. Never override an explicit numbered
+        # source, named source, attachment selection or known mismatching number.
+        sequential=bool(next_number and next_number>1)
+        if sequential or latest_chat_extension(scene_text):
+            try:latest,_=last_chat_video(p,h,[v.name for v in (locked or [])])
+            except ValueError:latest=None
+            if latest is not None and latest in pool:
+                if jobs is None:jobs=clip_jobs(p)
+                known={clip_job_number(row) for tid,row in jobs.items() if saved_clip(p,tid,row)==latest.name and clip_job_number(row)}
+                # If another numbered prior exists, do not bypass its take review.
+                prior_exists=sequential and bool(numbered(next_number-1,local))
+                # An unlabelled legacy take is only inferred as the next
+                # take after the last known numbered scene, not across gaps.
+                prior_labels={clip_job_number(row) for tid,row in jobs.items() if saved_clip(p,tid,row) and clip_job_number(row)}
+                adjacent_legacy=not known and (max(prior_labels,default=0)==next_number-2 if sequential else True)
+                if not prior_exists and (not sequential or adjacent_legacy or known=={next_number-1}):matches=[latest]
     if len(matches)>1 and not selected and not descriptions and not number and not next_number:
         recent_hits=[v for v in matches if v in recent]
         if len(recent_hits)==1:matches=recent_hits
     if not matches and not duration and not number and not descriptions and len(pool)==1:matches=pool
     if len(matches)!=1:
-        if len(matches)>1:raise ValueError('I found multiple saved videos matching the source instruction: '+', '.join(v.name for v in matches[:5])+'.')
+        if len(matches)>1:raise ValueError('Several saved takes match this instruction, but I cannot safely identify the intended preceding clip. Choose the correct take once; I will keep the selection for this scene.')
         raise ValueError('I could not uniquely determine the saved video to extend.')
     source=matches[0];voices=[]
     if locked is not None:return make(source,locked)
@@ -2077,7 +2099,7 @@ def role_picker(p,chosen,h,command,reason,prior=None,settings=None):
     # random Library file is the intended clip.
     candidate=list(dict.fromkeys([v.name for v in videos]+prior.get('candidate_videos',[])))
     return {'role':'assistant','text':reason+' Select the extension source and optional visual or voice-only videos from saved media below. No reupload or generation is needed.',
-            'voice_extension':dict(prior,awaiting_selection=True,candidate_videos=candidate,references=refs,scene_prompt=command if is_extension_scene(command) else role_previous_scene(h,prior) or command,role_request=command if latest_chat_extension(command) or (extension_intent(command) and not is_extension_scene(command)) else prior.get('role_request',''),voice_request_text=command if extension_voice_roles(command) or voice_role_declaration(command) else prior.get('voice_request_text') or role_previous_request(h) or '',settings=settings or prior.get('settings',{}))}
+            'voice_extension':dict(prior,awaiting_selection=True,candidate_videos=candidate,references=refs,scene_prompt=command if is_extension_scene(command) else role_previous_scene(h,prior) or command,role_request=command if latest_chat_extension(command) or direct_extension_instruction(command) or (extension_intent(command) and not is_extension_scene(command)) else prior.get('role_request',''),voice_request_text=command if extension_voice_roles(command) or voice_role_declaration(command) else prior.get('voice_request_text') or role_previous_request(h) or '',settings=settings or prior.get('settings',{}))}
 
 def direct_extension_acting(p,plan,scene,history,emit=None):
     """Refine execution, not the user's script. Never submit media or modify roles/settings."""
@@ -3919,7 +3941,7 @@ def production_prepare(p,b):
     for r in rows:
         part=r['prompt']
         extend=bool(re.search(r'(?i)\[\s*extend\s*\]|\b(?:render|generation|clip)\s*mode\s*:\s*extend\b',part) or re.search(r'(?i)\b(?:extend (?:the )?(?:actual )?previous (?:video|clip)|continue the exact previous shot|native video extension from (?:the )?previous (?:clip|video))\b',part))
-        fresh=bool(re.search(r'(?i)\[\s*new\s*\]|\b(?:render|generation|clip)\s*mode\s*:\s*(?:new|fresh)\b|\b(?:do not|never)\s+extend\b|\b(?:new|different)\s+location\b|\b(?:flashback|time jump|cut to a new scene)\b',part))
+        fresh=bool(re.match(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)?\[NEW(?: SCENE)?(?:\]|[ \t]+CLIP\b)',command)) or bool(re.search(r'(?i)\[\s*new\s*\]|\b(?:render|generation|clip)\s*mode\s*:\s*(?:new|fresh)\b|\b(?:do not|never)\s+extend\b|\b(?:new|different)\s+location\b|\b(?:flashback|time jump|cut to a new scene)\b',part))
         r['render_mode']=chosen.get(str(r['number']),'extend' if extend and not fresh else 'new')
         if b.get('director_auto'):
             r['requested_mode']=b.get('requested_modes',{}).get(str(r['number']),r['render_mode'])
