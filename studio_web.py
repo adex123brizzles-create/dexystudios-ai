@@ -1602,7 +1602,11 @@ def voice_request(command):
     """Recognize explicit voice-extraction requests before text planning."""
     q=re.sub(r'\s+',' ',command.strip()).strip()
     if len(q)>1500:return None
-    m=re.match(r"^(?:(?:please|can you|could you|would you|i want you to|i need you to|let.s)\s+)*(?:extract|take|get|capture|save|isolate|pull out|separate)\s+(.+)$",q,re.I)
+    # Explicit retrieval followed by extraction is an executable local
+    # workflow, not a discussion of what the Director might be able to do.
+    recover=re.match(r"^(?:please\s+)?(?:automatically\s+)?(?:retrieve|locate|find|use|select)\s+(?:the\s+)?(?:approved\s+)?clip\s*#?\d+\b[^.!?]{0,160}?[,;]\s*(?:and\s+)?extract\s+(?:and\s+verify\s+)?(.+)$",q,re.I)
+    if recover:q='Extract '+recover[1]
+    m=re.match(r"^(?:(?:please|automatically|can you|could you|would you|i want you to|i need you to|let.s)\s+)*(?:extract|take|get|capture|save|isolate|pull out|separate)\s+(?:and\s+verify\s+)?(.+)$",q,re.I)
     if not m or not re.search(r'\b(?:voices?|voice samples?|audio references?)\b',m[1],re.I):return None
     # Match both “Dexy's voice” and “voice samples for Dexy and Bayo”.
     subject=re.split(r'\s+from\s+|\s+using\s+|\s+in\s+(?:the|this|that)\s+(?:video|clip|scene)\b',m[1],maxsplit=1,flags=re.I)[0].strip()
@@ -1640,7 +1644,11 @@ def voice_source(p,chosen,command='',history=()):
     m=re.search(r'\bclip\s*#?('+_CLIP_NUMBER+r')',command,re.I)
     if m:
         number=clip_int(m[1])
-        choices=[saved_clip(p,tid,row) for tid,row in clip_jobs(p).items() if clip_job_number(row)==number and not row.get('deleted_output')]
+        jobs=clip_jobs(p)
+        approved=[saved_clip(p,tid,row) for tid,row in jobs.items() if clip_job_number(row)==number and row.get('review_status')=='approved']
+        approved=list(dict.fromkeys(x for x in approved if x))
+        if len(approved)==1:return target(p,approved[0])
+        choices=[saved_clip(p,tid,row) for tid,row in jobs.items() if clip_job_number(row)==number and not row.get('deleted_output') and row.get('review_status') not in ('rejected','superseded')]
         choices=list(dict.fromkeys(x for x in choices if x))
         if len(choices)==1:return target(p,choices[0])
         if len(choices)>1:raise ValueError('Several versions of that clip exist. Select the intended take in the Library.')
@@ -3604,7 +3612,7 @@ def production_prepare_batch(p,b):
 
 def director_auto_intent(command):
     # Opt-in commands only: ordinary discussion and single-clip prompts remain chat.
-    return bool(re.search(r'(?is)\b(?:auto[- ]?continue|(?:build|finish|render|generate|produce|complete|do|make|continue)\s+(?:the\s+)?(?:rest|remaining|remainder)\b|(?:render|generate|produce|build|make|do)\s+(?:all\s+)?(?:the\s+)?(?:next\s+\d+\s+clips|clips?\s+\d+\s*(?:[-–—]|to|through)\s*(?:clip\s*)?\d+))',command)) and not re.match(r'(?i)^\s*(?:how|why|what|can you explain|should I|don.t|do not)\b',command)
+    return bool(re.search(r'(?is)\b(?:auto[- ]?continue|(?:build|finish|render|generate|produce|complete|do|make|continue)\s+(?:the\s+)?(?:rest|remaining|remainder)\b|(?:render|generate|produce|build|make|do|complete|finish|resume)\s+(?:all\s+)?(?:the\s+)?(?:(?:existing\s+)?(?:automatic\s+)?production\s+of\s+)?(?:next\s+\d+\s+clips|clips?\s+\d+\s*(?:[-–—]|to|through)\s*(?:clip\s*)?\d+))',command)) and not re.match(r'(?i)^\s*(?:how|why|what|can you explain|should I|don.t|do not)\b',command)
 
 def director_auto_last(p):
     jobs=clip_jobs(p);all_saved=[x for x in take_options(p) if x['file']]
@@ -3719,6 +3727,9 @@ def director_dialogue_map(prompt,speakers,proposed=()):
     result={name:[] for name in speakers}
     for alias in speakers:
         named=re.escape(alias)
+        parts=alias.split()
+        if len(parts)>1 and len(parts[-1])>=4 and sum(n.split()[-1].casefold()==parts[-1].casefold() for n in speakers)==1:
+            named='(?:'+named+'|'+re.escape(parts[-1])+')'
         # Standard screenplay labels, including same-line cues and Markdown.
         pattern=r'(?im)(?:^|\n)\s*(?:[-*#]+\s*)?'+named+r'\s*(?:\([^\n)]{1,60}\))?\s*\*{0,2}\s*:\s*([^\n]+)'
         inline=r'(?i)(?<!\w)'+named+r'\s*(?:\([^\n)]{1,60}\)|[, ]{0,3})?\s*(?:says?|asks?|replies|responds|whispers|shouts|murmurs|exclaims|tells?)(?:[^"“\n]{0,80})["“]([^"”\n]+)["”]'
@@ -3841,6 +3852,20 @@ def director_voice_next(p,job,i):
             if note not in job.setdefault('voice_warnings',[]):job['voice_warnings'].append(note)
     return None
 
+def director_missing_returning_voices(p,job,i):
+    if not job.get('director_auto') or not job.get('auto_voice') or i>=len(job['scenes']):return []
+    row=job['scenes'][i]
+    sources={x.casefold() for x in job.get('voice_sources',{})}
+    sources.update(a.casefold() for r in job['scenes'][:i] for a in r.get('speakers',[]))
+    sources.update(a.casefold() for a,items in production_catalog(p).items() if any(n.lower().endswith('.wav') for n in items))
+    mapped=voice_aliases(p,director_voice_refs(p,job,row))
+    attached=set()
+    for name,alias in mapped.items():
+        try:
+            if target(p,name).suffix.lower()=='.wav':attached.add(alias.casefold())
+        except ValueError:pass
+    return [a for a in row.get('speakers',[]) if a.casefold() in sources and a.casefold() not in attached]
+
 def director_voice_extract(p,job,attempt):
     source=target(p,attempt['file'])
     segments,duration=identify_voice_segments(p,source,attempt['aliases'],[],KEYS['argo'],extra_context={'clip':attempt['number'],'prompt':attempt['prompt'],'director_voice_mapping':attempt.get('dialogue_map',{}),'all_scripted_speakers':attempt.get('source_dialogue_map',attempt.get('dialogue_map',{}))},strict=True)
@@ -3916,7 +3941,7 @@ def director_auto_plan(p,command,chosen,h):
     if not KEYS['argo']:raise ValueError('Connect ArgoLink for Director planning.')
     historical=director_historical_voice_clips(p,takes,index)
     context={'request':command,'first':first,'end':end or None,'saved_scenes':saved,'last_take':{'number':last['clip_number'],'file':last['file'],'prompt':str(recipe.get('submitted_prompt') or recipe.get('prompt',''))[:10000]},'historical_clips':historical,'existing_reference_files':refs,'available_project_images':available,'named_reference_assets':aliases,'conversation':director_history(h,command,True),'previous_settings':{k:recipe.get(k) for k in ('seconds','resolution','ratio','model')}}
-    system='''You are the autonomous film Director. Plan ONLY the remaining numbered clips in this existing project, not completed clips. Return JSON only: {"clarification":"","scenes":[{"number":7,"mode":"extend","prompt":"","seconds":30,"new_references":["Name"],"reference_files":["exact existing file"],"same_scene":true,"speakers":["Character name"],"dialogue":[{"speaker":"Character name","text":"Exact spoken words"}]}],"historical_dialogue":[{"number":1,"lines":[{"speaker":"Character name","text":"Exact spoken words"}]}],"historical_voice_sources":[{"name":"Character name","clips":[1,3]}],"new_references":[{"name":"Name","prompt":"Photorealistic character or important location reference description"}],"guidance":"global continuity, dialogue/voice, wardrobe, cinematography, sound and story constraints"}. For every existing saved scene, preserve exact supplied text (prompt may be empty); never rewrite it. If script has gaps and story outline gives sufficient information, write only the missing full scene prompts; otherwise ask ONE concise clarification. If no end supplied, infer a finite ending and number of clips from the story only, maximum 30; if impossible ask how many clips/ending. Native extend ONLY for immediate continuous action from the preceding actual video in the same time and place; fresh new for time/place changes or intentional hard cuts. Respect explicit [EXTEND] or [NEW], including flashbacks within a clip (do not confuse internal cut with boundary). For each scene return reference_files: all and only exact existing image filenames needed for its visible characters (include all relevant face/body/costume views), environment, props and action references. Include named project masters for every required character even if absent from the last shot. Set same_scene=true if the opening remains in the same location and story time as the preceding actual ending, even when changing camera angle for a fresh shot; false for new locations, time jumps, or distinct scenes. Explicit NEW means a new scene, not an old boundary. Never ask to generate a new image if a suitable project image already exists. Never invent reference filenames. Identify truly NEW important characters/locations/props needing a visual anchor, not already established even if existing references are unnamed; no new reference for an established character, costume, or setting. New references must have precise names and visual descriptions, and be linked only to relevant scenes. No excessive background extras or unnecessary reference sheets. Preserve existing voice and image masters. For every scene, return speakers: exact canonical names of all named characters who actually speak, including offscreen dialogue; [] for silent scenes. Do not list silent onscreen characters, anonymous background crowds or incidental sound. Return dialogue with exact verbatim utterances and their actual scripted speaker for all remaining scenes. Return historical_dialogue for candidate completed clips by extracting only words explicitly spoken in their recorded script and mapping each to the named speaker. Do not invent, paraphrase or attribute a line merely because a character appears there. Use the same name across all clips, matching existing named assets. Based on historical_clips scripts, return historical_voice_sources only for speakers in remaining scenes, with numbered completed clips likely to contain their isolated spoken dialogue (maximum three per name, earliest suitable first). Do not guess audio timestamps or claim to hear audio; a separate audiovisual verifier will confirm the sample. First speech by a recurring character should be naturally delivered solo where the supplied dialogue allows, with no overlapping voices or loud music. Do not rewrite existing dialogue. No media generation.'''
+    system='''You are the autonomous film Director. Plan ONLY the remaining numbered clips in this existing project, not completed clips. Return JSON only: {"clarification":"","scenes":[{"number":7,"mode":"extend","prompt":"","seconds":30,"new_references":["Name"],"reference_files":["exact existing file"],"same_scene":true,"speakers":["Character name"],"dialogue":[{"speaker":"Character name","text":"Exact spoken words"}]}],"historical_dialogue":[{"number":1,"lines":[{"speaker":"Character name","text":"Exact spoken words"}]}],"historical_voice_sources":[{"name":"Character name","clips":[1,3]}],"new_references":[{"name":"Name","prompt":"Photorealistic character or important location reference description"}],"guidance":"global continuity, dialogue/voice, wardrobe, cinematography, sound and story constraints"}. For every existing saved scene, preserve exact supplied text (prompt may be empty); never rewrite it. If script has gaps and story outline gives sufficient information, write only the missing full scene prompts; otherwise ask ONE concise clarification. If no end supplied, infer a finite ending and number of clips from the story only, maximum 30; if impossible ask how many clips/ending. Native extend ONLY for immediate continuous action from the preceding actual video in the same time and place; fresh new for time/place changes or intentional hard cuts. Respect explicit [EXTEND] or [NEW], including flashbacks within a clip (do not confuse internal cut with boundary). For each scene return reference_files: all and only exact existing image filenames needed for its visible characters (include all relevant face/body/costume views), environment, props and action references. Include named project masters for every required character even if absent from the last shot. Set same_scene=true if the opening remains in the same location and story time as the preceding actual ending, even when changing camera angle for a fresh shot; false for new locations, time jumps, or distinct scenes. Explicit NEW means a new scene, not an old boundary. Never ask to generate a new image if a suitable project image already exists. Never invent reference filenames. Identify truly NEW important characters/locations/props needing a visual anchor, not already established even if existing references are unnamed; no new reference for an established character, costume, or setting. New references must have precise names and visual descriptions, and be linked only to relevant scenes. No excessive background extras or unnecessary reference sheets. Preserve existing voice and image masters. For every scene, return speakers: exact canonical names of all named characters who actually speak, including offscreen dialogue; [] for silent scenes. Do not list silent onscreen characters, anonymous background crowds or incidental sound. Return dialogue with exact verbatim utterances and their actual scripted speaker for all remaining scenes. Return historical_dialogue for candidate completed clips by extracting only words explicitly spoken in their recorded script and mapping each to the named speaker. Do not invent, paraphrase or attribute a line merely because a character appears there. Use the same name across all clips, matching existing named assets. Based on historical_clips scripts, return historical_voice_sources only for speakers in remaining scenes, with numbered completed clips likely to contain their isolated spoken dialogue (maximum three per name, earliest suitable first). Do not guess audio timestamps or claim to hear audio; a separate audiovisual verifier will confirm the sample. A missing verified WAV for an established character is NOT a clarification if historical clips contain that character's dialogue. Return the complete production plan; the server will extract and verify their voice from that project's saved take automatically before rendering. Never ask the user to select or reupload such a saved take. If a cue uses a short alias (such as Angel for Guardian Angel), preserve its canonical character name and exact dialogue. First speech by a recurring character should be naturally delivered solo where the supplied dialogue allows, with no overlapping voices or loud music. Do not rewrite existing dialogue. No media generation.'''
     content=[{'type':'text','text':json.dumps(context,ensure_ascii=False)}]
     visual_paths=[target(p,last['file'])]+[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE][:10]
     visual=append_visual_context(content,visual_paths,'Inspect existing reference images and the final clip.')
@@ -3965,7 +3990,8 @@ def director_auto_plan(p,command,chosen,h):
             # named scene assets supplied by the planner stay scene-specific.
             names=list(dict.fromkeys(names+[x.name for x in chosen if x.suffix.lower() in e.IMAGE]))
             add(names);scene['reference_files']=names
-        scene['same_scene']=bool((mode=='extend' or r.get('same_scene') is True) and not re.search(r'(?i)\[\s*new(?: scene)?\s*\]|[:—–-]\s*new scene\b',head))
+        explicit_same=bool(re.search(r'(?i)\b(?:exact|actual)\s+(?:ending|final frame)|\b(?:match|reconstruct|continue from)\b[^\n]{0,100}\b(?:ending|final frame)\b',prompt))
+        scene['same_scene']=bool(mode=='extend' or ((r.get('same_scene') is True or explicit_same) and not re.search(r'(?i)\[\s*new scene\s*\]|[:—–-]\s*new scene\b',head)))
         clean.append(scene)
     canonical={a.casefold():a for a in aliases}
     for r in clean:
@@ -4055,7 +4081,7 @@ def production_prepare(p,b):
             r['requested_mode']=b.get('requested_modes',{}).get(str(r['number']),r['render_mode'])
             if str(r['number']) in b.get('quality_resets',{}):
                 r['quality_reset']=b['quality_resets'][str(r['number'])]
-            r['same_scene']=bool(r.get('quality_reset') or r['requested_mode']=='extend' or (r.get('same_scene') and r['requested_mode']=='new' and not re.search(r'(?i)\[\s*new(?: scene)?\s*\]',r['prompt'].splitlines()[0])))
+            r['same_scene']=bool(r.get('quality_reset') or r['requested_mode']=='extend' or (r.get('same_scene') and r['requested_mode']=='new' and not re.search(r'(?i)\[\s*new scene\s*\]',r['prompt'].splitlines()[0])))
             if r['requested_mode']=='new' and r.get('same_scene') and not r.get('quality_reset'):
                 # Explicit user override from EXTEND to NEW is a new scene.
                 original=next(x for x in b['director_rows'] if x['number']==r['number'])
@@ -4157,6 +4183,9 @@ def production_worker(p,ident):
                     voice_attempt=director_voice_next(p,job,i)
                 if voice_attempt:
                     job['voice_attempts'].append(voice_attempt);production_write(p,job);operation='voice'
+                elif not pending_ref and i<len(job['scenes']) and not job['scenes'][i].get('task_id') and (missing_voices:=director_missing_returning_voices(p,job,i)):
+                    job.update(state='paused',error=f'Clip {job["scenes"][i]["number"]}: voice verification is incomplete for '+', '.join(missing_voices)+'. No video submitted. Restore verified project voice samples before resuming.')
+                    production_write(p,job);return
                 elif pending_ref:
                     key=KEYS['argo']
                     if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
