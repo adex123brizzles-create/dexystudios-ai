@@ -225,12 +225,106 @@ class StudioTests(unittest.TestCase):
     
     def test_uncertain_and_overlapping_segments_not_saved(self):
         segments=[{'alias':'Dexy','start':1,'end':4,'reason':'first'},{'alias':'Bayo','start':2,'end':5,'reason':'second'},{'alias':'Richard','start':None,'end':None,'reason':'uncertain'}]
-        def make_wav(source,start,end,out,clean):out.write_bytes(b'fake WAV')
+        def make_wav(source,start,end,out,clean):
+            # Real non-silent PCM, so the voice-extraction silence guard is exercised.
+            import wave,struct
+            with wave.open(str(out),'wb') as w:
+                w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000)
+                w.writeframes(struct.pack('<hh',1400,-1400)*36000)
         with patch.object(s,'identify_voice_segments',return_value=(segments,10)),patch.object(e,'extract_voice',side_effect=make_wav) as extract:
             saved,missing=s.voice_candidates(self.p,s.target(self.p,'gate.mp4'),['Dexy','Bayo','Richard'],'extract voices','test')
         self.assertEqual([x['alias'] for x in saved],['Dexy'])
         self.assertEqual([x['alias'] for x in missing],['Bayo','Richard'])
         self.assertEqual(extract.call_count,1)
+
+    def _jasmine_takes(self):
+        for take in (1,3):
+            name='Clip 23.mp4' if take==1 else 'Clip 23 - Take 3.mp4'
+            (self.p/'Media'/name).write_bytes(b'test video '+str(take).encode())
+            s.production_record(self.p,{'task_id':'jasmine-take-'+str(take),'clip_number':23,'saved':name,'kind':'generation','prompt':'CLIP 23. JASMINE: "Please call an ambulance now."','submitted_at':take})
+        s.set_take_review(self.p,'jasmine-take-3','approved')
+        return s.target(self.p,'Clip 23 - Take 3.mp4')
+
+    def test_jasmine_voice_recovery_command_variants(self):
+        for phrase in (
+            "Automatically recover Jasmine's established voice from the approved Clip 23.",
+            "Extract Jasmine's voice from Clip 23. She is the first person to talk.",
+            "I told you to extract voice Jasmine's voice from clip 23.",
+            "Extract voice from clip 23. Jasmine is the first person to talk.",
+            "Use the approved clip 23 and extract Jasmine's voice",
+            "Extract Jasmine voice in clip 23",
+        ):
+            with self.subTest(phrase=phrase):self.assertEqual(s.voice_request(phrase)['aliases'],['Jasmine'])
+        self.assertIsNone(s.voice_request('Extract voice from 2 to 7 seconds'))
+        self.assertIsNone(s.voice_request('How do I extract a voice from a clip?'))
+        h=[{'role':'user','text':"Extract Jasmine's voice from Clip 23"}]
+        self.assertEqual(s.voice_followup_aliases("Extract her voice from clip 23 again",h),['Jasmine'])
+        self.assertFalse(s.voice_followup_aliases("Extract her voice from clip 22 again",h))
+
+    def test_numbered_voice_source_overrides_unrelated_attachment(self):
+        expected=self._jasmine_takes()
+        selected=[s.target(self.p,'gate.mp4')]
+        self.assertEqual(s.voice_source(self.p,selected,"Extract Jasmine's voice from Clip 23"),expected)
+        self.assertEqual(s.voice_source(self.p,selected,"Extract Jasmine's voice from Clip 23 - Take 3"),expected)
+        self.assertEqual(s.voice_source(self.p,selected,"Extract Jasmine's voice from Clip 23 - Take 3.mp4"),expected)
+        with self.assertRaises(ValueError):s.voice_source(self.p,selected,"Extract Jasmine's voice from Clip 23 - Take 9")
+        with self.assertRaises(ValueError):s.voice_source(self.p,selected,"Extract Jasmine's voice from Clip 99")
+
+    def test_voice_recovery_precedes_auto_and_extension_routes(self):
+        expected=self._jasmine_takes()
+        fake=[{'name':'Jasmine.wav','source':expected.name,'alias':'Jasmine','start':1,'end':4,'reason':'first speaker'}]
+        for mode,phrase in (
+            ('director',"Extract Jasmine's voice from Clip 23; she is the first speaker. Then generate clips 24 to 29."),
+            ('local',"Extract Jasmine's voice from Clip 23. She is the first person to talk."),
+            ('director',"Automatically recover Jasmine's established voice from the approved Clip 23."),
+        ):
+            with self.subTest(mode=mode):
+                run={}
+                with patch.object(s,'voice_candidates',return_value=(fake,[])) as extract,patch.object(s,'director_auto_plan',side_effect=AssertionError('Voice extraction routed to Auto')),patch.object(s,'director_plan',side_effect=AssertionError('Voice extraction routed to planner')),patch.object(s,'prepare_voice_extension',side_effect=AssertionError('Voice extraction routed to extension')):
+                    s.Handler.handle_chat(s.DetachedChat(run),self.p,{'text':phrase,'files':['gate.mp4'],'mode':mode,**({'production_mode':{'action':'video','model':'seedance-2.6'}} if phrase.startswith('Automatically') else {})})
+                self.assertEqual(run.get('status'),200)
+                self.assertEqual(run['result']['references'],['Jasmine.wav'])
+                self.assertEqual(extract.call_args.args[1],expected)
+                self.assertEqual(extract.call_args.args[2],['Jasmine'])
+                self.assertEqual(extract.call_args.args[3],phrase)
+
+    def test_voice_first_speaker_hint_and_paused_auto_reuse(self):
+        expected=self._jasmine_takes()
+        e.ff(['-f','lavfi','-i','color=c=black:s=320x240:r=24:d=7','-f','lavfi','-i','sine=frequency=400:sample_rate=24000:duration=7','-shortest','-c:v','libx264','-c:a','aac','-y',expected],30)
+        before=expected.read_bytes()
+        s.remember(self.p,'Jasmine',['dexy.jpg'])
+        s.production_write(self.p,{'id':'paused-voice-test','state':'paused','director_auto':True,'auto_voice':True,'model':'seedance-2.5','references':[],'voice_locks':{},'voice_sources':{'Jasmine':[]},'scenes':[{'number':24,'state':'pending','speakers':['Jasmine'],'speaker_metadata':True}]})
+        result=[{'alias':'Jasmine','start':0.2,'end':3.2,'reason':'First speaker clearly audible'}]
+        phrase="Extract Jasmine's voice from Clip 23. She is the first person to talk."
+        run={}
+        with patch.object(s,'identify_voice_segments',return_value=(result,7)) as identify,patch.object(s.e,'submit',side_effect=AssertionError('No paid media submission')):
+            s.Handler.handle_chat(s.DetachedChat(run),self.p,{'text':phrase,'files':['gate.mp4'],'mode':'director'})
+        self.assertEqual(run['status'],200)
+        wav=run['result']['references'][0]
+        self.assertEqual(identify.call_args.kwargs['extra_context']['user_voice_cue'],phrase)
+        self.assertEqual(expected.read_bytes(),before)
+        self.assertAlmostEqual(e.voice_duration(s.target(self.p,wav)),3,places=1)
+        self.assertIn('dexy.jpg',s.memory(self.p)['Jasmine'])
+        self.assertIn(wav,s.memory(self.p)['Jasmine'])
+        job=s.production_read(self.p)
+        self.assertEqual(job['state'],'paused')
+        self.assertIn(wav,s.director_voice_refs(self.p,job,job['scenes'][0]))
+        self.assertFalse(s.director_missing_returning_voices(self.p,job,0))
+
+    def test_silent_extraction_does_not_replace_saved_voice(self):
+        import wave
+        old=self.p/'Voices'/'old_voice.wav';old.write_bytes(b'old voice')
+        s.remember(self.p,'Jasmine',[old.name])
+        def silence(source,start,end,out,clean):
+            with wave.open(str(out),'wb') as w:
+                w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000)
+                w.writeframes(b'\0'*144000)
+        with patch.object(s,'identify_voice_segments',return_value=([{'alias':'Jasmine','start':0,'end':3}],10)),patch.object(e,'extract_voice',side_effect=silence):
+            samples,missing=s.voice_candidates(self.p,s.target(self.p,'gate.mp4'),['Jasmine'],'Extract Jasmine voice','test')
+        self.assertFalse(samples)
+        self.assertIn('silent',missing[0]['reason'])
+        self.assertEqual(s.memory(self.p)['Jasmine'],[old.name])
+        self.assertEqual(list((self.p/'Voices').glob('*.wav')),[old])
 
     def test_two_video_extension_voice_source_is_never_submitted_as_video(self):
         ext=self.p/'Media'/'housekeeper.mp4';ext.write_bytes(b'extension clip')
