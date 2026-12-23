@@ -10,6 +10,8 @@ MODEL='seedance-2.5'
 IMAGE_MODEL='gpt-image-2'
 MAX_ASSETS=12
 MAX_CLIPS=120
+MAX_FULL_SCRIPT_CLIPS=150
+MAX_FULL_SCRIPT_CHARS=350000
 SCENE_BATCH=2
 ACTIVE_STATES={'running'}
 TERMINAL={'done','cancelled'}
@@ -54,7 +56,7 @@ SCRIPT_RANGE=re.compile(r'(?i)\b(\d{1,3})[ \t]*s?[ \t]*[–—-][ \t]*(\d{1,3})[
 def full_script_parts(raw,default,continuing=False,source=None):
     if type(default) is not int or not 4<=default<=30:raise ValueError('Choose a 4–30 second default for clips without an explicit duration.')
     heads=list(SCRIPT_HEADING.finditer(raw))
-    if not heads or len(heads)>MAX_CLIPS:raise ValueError('Full Script requires 1–120 numbered CLIP headings, starting at Clip 1. No screenplay will be invented.')
+    if not heads or len(heads)>MAX_FULL_SCRIPT_CLIPS:raise ValueError(f'Full Script requires 1–{MAX_FULL_SCRIPT_CLIPS} numbered CLIP headings. No screenplay will be invented.')
     first=int(heads[0][1]) if continuing else 1
     if first<1 or [int(m[1]) for m in heads]!=list(range(first,first+len(heads))):raise ValueError('Use consecutive CLIP headings; new movies start at Clip 1, continuations start at the next original clip number.')
     preamble=raw[:heads[0].start()].strip()
@@ -208,7 +210,7 @@ class AutoFilm:
                 j['pause_requested']=old.get('pause_requested',False)
             j['updated']=time.time();atomic(self.path(p),j)
     def settings(self,b):
-        brief=string(b.get('brief'),60000,10)
+        brief=string(b.get('brief'),MAX_FULL_SCRIPT_CHARS if b.get('input_mode')=='full_script' else 60000,10,'Production script')
         model=b.get('model',MODEL)
         if model not in self.e.EXTENSION_RATES:raise ValueError('Choose Seedance 2.5 or 2.6 for AutoFilm.')
         self.e.check_script_engine(brief,model)
@@ -229,10 +231,12 @@ class AutoFilm:
         # A first-pass production is never authorisation for replacement videos.
         # Ignore legacy clients' retake counts, including saved values of 1 or 2.
         retakes=0;mode='scene';kind=b.get('kind','film')
-        if type(duration) is not int or not 4<=duration<=3600 or kind not in ('film','ad') or mode not in ('all','scene'):raise ValueError('Choose a 4–3600 second duration and a valid production mode.')
+        max_duration=MAX_FULL_SCRIPT_CLIPS*30 if input_mode=='full_script' else 3600
+        if type(duration) is not int or not 4<=duration<=max_duration or kind not in ('film','ad') or mode not in ('all','scene'):raise ValueError(f'Choose a 4–{max_duration} second duration and a valid production mode.')
         if res not in self.e.EXTENSION_RATES[model] or ratio not in ('16:9','9:16','1:1'):raise ValueError('Choose supported resolution and format.')
         count=len(sections) if input_mode=='full_script' else math.ceil(duration/30)
-        if count>MAX_CLIPS:raise ValueError('Maximum 120 clips.')
+        max_clips=MAX_FULL_SCRIPT_CLIPS if input_mode=='full_script' else MAX_CLIPS
+        if count>max_clips:raise ValueError(f'Maximum {max_clips} clips.')
         durations=[x['seconds'] for x in sections] if input_mode=='full_script' else [duration//count+(i<duration%count) for i in range(count)]
         if input_mode=='creative_brief':brief_routes(brief,count)
         cap=b.get('budget')
