@@ -183,6 +183,71 @@ def library_project(name):
         return p
     return project(name)
 
+# Media Trash is stored inside its original project, so rename/archive/restore
+# preserves project identity, bytes, original names and display labels.
+def media_trash_folder(p,sub,create=False):
+    if sub not in ('Media','Voices'):raise ValueError('Invalid media folder.')
+    root=p/'.media-trash';folder=root/sub
+    if root.is_symlink() or folder.is_symlink():raise ValueError('Invalid media Trash directory.')
+    if create:folder.mkdir(parents=True,exist_ok=True)
+    return folder
+
+def media_trash_files(p):
+    result=[]
+    for sub in ('Media','Voices'):
+        folder=media_trash_folder(p,sub)
+        if folder.is_dir():
+            for f in folder.iterdir():
+                if f.is_file() and not f.is_symlink() and f.suffix.lower() in e.VIDEO|e.IMAGE|{'.wav'}:
+                    result.append(f)
+    return result
+
+def media_trash_list():
+    result=[]
+    projects=[(n,n) for n in project_names()]+[('archive:'+x['id'],x['name']) for x in trash_items()]
+    for locator,label in projects:
+        p=library_project(locator)
+        names=media_display_names(p)
+        for f in media_trash_files(p):
+            result.append({'project':locator,'project_id':project_identity(p),'project_label':label,
+                'name':f.name,'display_name':names.get(f.name,f.name),'size':f.stat().st_size})
+    return result
+
+def move_library_media(body,restore=False):
+    if body.get('confirm') is not True:raise ValueError('Confirm this media action first.')
+    items=body.get('items')
+    if not isinstance(items,list) or not 1<=len(items)<=70:raise ValueError('Select 1–70 media files.')
+    moves=[];seen=set()
+    # Preflight the entire selection before moving any file.
+    for item in items:
+        if not isinstance(item,dict):raise ValueError('Invalid media selection.')
+        p=library_project(item.get('project'))
+        if item.get('project_id')!=project_identity(p):raise ValueError('Project changed. Refresh Library before retrying.')
+        if p.name in ACTIVE or p.name in CHAT_ACTIVE:raise ValueError('Wait for the Director workflow to finish in the selected project.')
+        name=item.get('name')
+        if not isinstance(name,str) or Path(name).name!=name or Path(name).suffix.lower() not in e.VIDEO|e.IMAGE|{'.wav'}:raise ValueError('Invalid media file.')
+        sub='Voices' if name.lower().endswith('.wav') else 'Media'
+        key=(p,name)
+        if key in seen:continue
+        seen.add(key)
+        trash=media_trash_folder(p,sub,create=not restore)/name
+        original=p/sub/name
+        if original.parent.is_symlink():raise ValueError('Invalid storage directory.')
+        src,dest=(trash,original) if restore else (original,trash)
+        if not src.is_file() or src.is_symlink():raise ValueError('A selected file is no longer available. Refresh Library.')
+        if dest.exists() or dest.is_symlink():raise ValueError('A file with that name already exists at the destination. No files moved.')
+        moves.append((src,dest))
+    done=[]
+    try:
+        for src,dest in moves:
+            src.rename(dest);done.append((src,dest))
+    except OSError:
+        # Same-filesystem renames keep bytes intact; undo completed moves if possible.
+        for src,dest in reversed(done):
+            if not src.exists() and dest.is_file():dest.rename(src)
+        raise ValueError('Could not move selected media. Refresh Library and Trash.')
+    return {'ok':True,'count':len(done)}
+
 def import_library_asset(p,source,name):
     src=target(library_project(source),name)
     if src.parent.parent==p:return src.name
@@ -368,12 +433,15 @@ def global_library(names):
     assets=[]; warnings=[]
     for name in names:
         try:
-            assets.extend(dict(f,project=name) for f in files(project(name)))
+            p=project(name);ident=project_identity(p)
+            assets.extend(dict(f,project=name,project_id=ident) for f in files(p))
         except (OSError,ValueError):
             warnings.append(name)
     for item in trash_items():
         locator='archive:'+item['id']
-        try:assets.extend(dict(f,project=locator,project_label=item['name'],archived=True) for f in files(library_project(locator),locator))
+        try:
+            p=library_project(locator);ident=project_identity(p)
+            assets.extend(dict(f,project=locator,project_id=ident,project_label=item['name'],archived=True) for f in files(p,locator))
         except (OSError,ValueError):warnings.append(item['name'])
     return sorted(assets,key=lambda x:x['date'],reverse=True),warnings
 
@@ -424,6 +492,12 @@ def records(p):
             try:
                 x=json.loads(line); tid=x['task_id'];e.job_path(tid);r.setdefault(tid,{}).update(x)
             except (ValueError,TypeError,KeyError):continue
+    # Suppress automatic retrieval while an output is in recoverable media Trash.
+    trashed={f.name for f in media_trash_files(p)}
+    for tid,row in r.items():
+        prefix='extension_' if row.get('kind')=='extension' or row.get('source') else 'generated_'
+        match=next((n for n in trashed if n in (row.get('saved'),row.get('extension'),row.get('save_target')) or n.startswith(prefix+tid+'_')),None)
+        if match:row['deleted_output']=match
     return r
 
 
@@ -4705,7 +4779,12 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=='/studio-api/library':
                 with LOCK:
                     assets,warnings=global_library(project_names())
-                    return self.reply({'files':assets,'warnings':warnings,'trash_count':len(trash_items())})
+                    try:media_count=len(media_trash_list())
+                    except (OSError,ValueError):media_count=0;warnings.append('Media Trash')
+                    return self.reply({'files':assets,'warnings':warnings,'trash_count':len(trash_items()),'media_trash_count':media_count})
+            if u.path=='/studio-api/media-trash':
+                self.guard()
+                with LOCK:return self.reply({'items':media_trash_list()})
             if u.path=='/studio-api/catalog':
                 # Read only filenames and project summaries. This endpoint remains
                 # available even when a selected project's conversation cannot load.
@@ -5147,6 +5226,8 @@ class Handler(BaseHTTPRequestHandler):
                     if p.name in CHAT_ACTIVE or p.name in ACTIVE:raise ValueError('Wait for the current Director request.')
                     name=import_library_asset(p,b.get('source'),b.get('file'))
                     return self.reply({'name':name})
+                if u.path in ('/studio-api/media-trash/move','/studio-api/media-trash/restore'):
+                    return self.reply(move_library_media(b,restore=u.path.endswith('/restore')))
                 p=library_project(b.get('project')) if u.path=='/studio-api/delete' else project(b.get('project'))
                 require_project_identity(p,b)
                 if u.path.startswith('/studio-api/movie-analysis/'):
