@@ -282,26 +282,28 @@ aside{background:linear-gradient(180deg,#1c1c23 0%,#15161a 45%);border-right:1px
 .proposal-reference-grid .proposal-ref{width:100%;min-width:0;max-width:100%;display:flex;flex-direction:column;gap:6px;padding:8px;position:relative;overflow:hidden;border-radius:12px}
 .proposal-reference-grid .proposal-ref-head{min-height:36px;gap:5px}
 .proposal-reference-grid .proposal-ref-head strong{font-size:12px;line-height:1.25}
-.proposal-reference-grid .proposal-ref:not(.proposal-ref-audio) .proposal-ref-head{order:1;min-height:0}
-.proposal-reference-grid .proposal-ref:not(.proposal-ref-audio) .proposal-ref-head .proposal-ref-remove{position:absolute;top:11px;right:11px;z-index:1;background:#15151be0;box-shadow:0 1px 5px #0005}
-.proposal-reference-grid .proposal-ref:not(.proposal-ref-audio) .proposal-ref-name{order:2}
-.proposal-reference-grid .proposal-ref:not(.proposal-ref-audio) .proposal-ref-replace{order:3}
+.proposal-reference-grid .proposal-ref .proposal-ref-head{order:1;min-height:0}
+.proposal-reference-grid .proposal-ref .proposal-ref-head .proposal-ref-remove{position:absolute;top:11px;right:11px;z-index:1;background:#15151be0;box-shadow:0 1px 5px #0005}
+.proposal-reference-grid .proposal-ref .proposal-ref-name{order:2}
+.proposal-reference-grid .proposal-ref .proposal-ref-replace{order:3}
 .proposal-reference-grid .proposal-ref-remove{flex:0 0 36px;width:36px;height:36px;min-width:36px;border-radius:9px}
 .proposal-reference-grid .proposal-ref-preview{display:block;width:100%;min-width:0;padding:0;overflow:hidden;border-radius:7px;background:#111217;aspect-ratio:1/1}
 .proposal-reference-grid .proposal-ref-preview img,.proposal-reference-grid .proposal-ref-preview video{display:block;width:100%;height:100%;max-width:100%;object-fit:contain;border-radius:0}
 .proposal-reference-grid .proposal-ref .caption{font-size:11px;line-height:1.35;overflow-wrap:anywhere;white-space:normal;margin:0}
 .proposal-reference-grid .proposal-ref .proposal-ref-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .proposal-reference-grid .proposal-ref .proposal-ref-replace{width:100%;min-width:0;min-height:38px;white-space:normal;padding:6px;font-size:12px;text-align:center;border:1px solid var(--edge);border-radius:8px}
-.proposal-reference-grid .proposal-ref-audio{grid-column:1/-1}
-.proposal-reference-grid .proposal-ref-audio audio{display:block;width:100%;max-width:100%;min-width:0;height:44px}
-.proposal-reference-grid .proposal-ref-audio .proposal-ref-name{display:block}
+.proposal-reference-grid .proposal-ref-audio .proposal-ref-preview{display:flex;flex-direction:column;justify-content:center;align-items:center;gap:4px;background:linear-gradient(145deg,#292638,#181922);color:var(--highlight);font-size:11px}
+.proposal-reference-grid .proposal-ref-audio .proposal-ref-preview:hover{background:#383148}
+.proposal-reference-grid .proposal-ref-audio .proposal-audio-play{font-size:23px;line-height:1}
+.proposal-reference-grid .proposal-ref-audio .proposal-ref-name{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
+.proposal-audio-modal{display:grid;gap:10px;min-width:0}.proposal-audio-modal audio{width:100%;min-width:0;max-width:100%;height:44px;margin:0}
 .proposal-reference-grid .proposal-ref-add{display:flex;flex-direction:column;justify-content:center;align-items:center;gap:4px;width:100%;min-width:0;min-height:110px;aspect-ratio:1/1;border:1px dashed #bca2f366;border-radius:12px;background:#282536;color:var(--highlight);font-size:12px;white-space:normal;text-align:center;padding:8px}.proposal-ref-add-icon{font-size:30px;font-weight:300;line-height:1}.proposal-ref-add:hover{background:#383148;border-color:var(--accent)}
 .proposal-reference-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;min-width:0}
 .proposal-reference-actions button{min-width:0;width:100%;min-height:44px;white-space:normal;padding:8px 6px;border:1px solid var(--edge);border-radius:9px;background:#252632}
 .proposal-reference-actions button:first-child{color:var(--highlight);border-color:#bca2f355}
 .proposal-replace-panel{display:grid;gap:12px;min-width:0}
 .proposal-replace-panel select,.proposal-replace-panel button{display:block;min-width:0;width:100%;max-width:100%;min-height:44px;white-space:normal}
-@media(max-width:650px){.proposal .ref-map.proposal-reference-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,98px),1fr));gap:7px}.proposal-reference-grid .proposal-ref{padding:6px}.proposal-reference-grid .proposal-ref-head{gap:3px}.proposal-reference-grid .proposal-ref:not(.proposal-ref-audio) .proposal-ref-head .proposal-ref-remove{top:9px;right:9px}.proposal-reference-grid .proposal-ref-remove{flex-basis:32px;width:32px;height:32px;min-width:32px}.proposal-reference-grid .proposal-ref-head strong{font-size:11px}.proposal-reference-grid .proposal-ref .proposal-ref-replace{font-size:11px;min-height:36px}}
+@media(max-width:650px){.proposal .ref-map.proposal-reference-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,98px),1fr));gap:7px}.proposal-reference-grid .proposal-ref{padding:6px}.proposal-reference-grid .proposal-ref-head{gap:3px}.proposal-reference-grid .proposal-ref .proposal-ref-head .proposal-ref-remove{top:9px;right:9px}.proposal-reference-grid .proposal-ref-remove{flex-basis:32px;width:32px;height:32px;min-width:32px}.proposal-reference-grid .proposal-ref-head strong{font-size:11px}.proposal-reference-grid .proposal-ref .proposal-ref-replace{font-size:11px;min-height:36px}}
 </style>
 </head>
 <body><div class="menu-overlay" id="overlay"></div><aside><div class="brand"><div class="mark">D</div><div class="brand-name">dexy studios<small>AI WORKSPACE</small></div></div><nav class="nav" id="nav"><button class="active" data-page="home"><i data-icon="home"></i>Home</button><button data-page="library"><i data-icon="library"></i>Library</button><button data-page="autofilm"><i data-icon="video"></i>AutoFilm / AutoAds</button><button data-page="chat"><i data-icon="chat"></i>AI Director</button><button id="searchNav"><i data-icon="search"></i>Search</button><div class="group">Manual tools</div><button data-page="video"><i data-icon="video"></i>Video</button><button data-page="extend"><i data-icon="extend"></i>Extend video</button><button data-page="image"><i data-icon="image"></i>Image</button><button data-page="voice"><i data-icon="audio"></i>Voice samples</button><button data-page="edit"><i data-icon="scissors"></i>Edit video</button></nav><div class="aside-bottom"><nav class="nav"><button data-page="settings"><i data-icon="settings"></i>Settings</button></nav><div class="account"><div class="avatar">D</div><div>Dexy Studios<small>Private workspace</small></div></div></div></aside><main class="workspace"><header class="top"><div class="top-left"><button aria-label="Open menu" class="icon-button mobile-menu" id="menu"><i data-icon="menu"></i></button><span class="crumb" id="crumb">Home</span></div><div class="top-right"><span class="preview-badge">PRIVATE STUDIO · 5.2</span><button type="button" class="wallet-button" id="walletButton" aria-label="ArgoLink wallet balance" title="ArgoLink wallet · click to refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="15" rx="3"/><path d="M3 9V6l13-3M21 11h-5a2 2 0 0 0 0 4h5"/></svg><span id="walletValue">Balance —</span></button><button aria-label="Settings" class="icon-button" id="topSettings"><i data-icon="settings"></i></button></div></header>
@@ -483,7 +485,7 @@ function setBusy(b,msg=''){busy=b;$$('.send,.attach,.reference,.model-select,.mi
 function stopPolls(){intervals.forEach(clearInterval);intervals=[];epoch++}
 function go(page){if(busy)return;if(page==='chat'&&!state.project){if(stateLoadError){notice('Project connection unavailable. Refresh Home or open a saved project first.');return}newSpace();return;}if(page==='home'){setMode('director');clearWorkflow();}document.body.classList.remove('drawer');current=page;$$('.page').forEach(x=>x.classList.toggle('active',x.id===page));$$('[data-page]').forEach(x=>x.classList.toggle('active',x.dataset.page===page));$('#crumb').textContent={home:'Home',chat:'AI Director',autofilm:'AutoFilm / AutoAds',library:'Library',settings:'Settings',manual:'Manual studio',tools:'Manual tools'}[page]||page;stopPolls();if(page!=='home'){stopShowcase();syncWorkflowMotion()}if(page==='settings')refreshShowcase(true);if(page==='home'){renderSpaces();refreshShowcase(true);if(showcaseAllowed()&&!showcaseTimer)playShowcase();load().catch(e=>notice(e.message))}if(page==='library'){filter='All';galleryProject='';gallerySelecting=false;gallerySelected.clear();$('#libraryDropdown').open=false;$('#libraryFilterLabel').textContent='Filters';refreshLibrary().catch(e=>notice(e.message))}if(page==='chat')renderThread({forceLatest:true});if(page==='autofilm')showAutoFilmProjects();if(page!=='chat')window.scrollTo(0,0)}
 function showModal(title,content){$('#modalTitle').textContent=title;const b=$('#modalBody');b.replaceChildren();if(typeof content==='string')b.append(el('p','notice',content));else b.append(content);$('#modal').classList.add('open');hydrate(b)}
-function closeModal(){$('#modal').classList.remove('open');$('#modalBody').replaceChildren()}
+function closeModal(){$('#modal').classList.remove('open');$('#modalBody').querySelectorAll('.proposal-audio-modal audio').forEach(player=>player.pause());$('#modalBody').replaceChildren()}
 function sync(){const c=(state.connected.argo?'ArgoLink connected':'ArgoLink not connected')+' · '+(state.connected.argo?'Director ready':'Local tools available');$('#keyStatus').textContent=c;$('#geminiStatus').textContent=state.connected.gemini?'Google Gemini key configured · native media review available (API access not yet verified)':'Google Gemini not connected · sampled visual review only';$('#connection').textContent=c;$('#projectTitle').textContent=state.project||'No project selected';renderAttachments();refreshMode();refreshWallet()} 
 let walletData=null,walletLoading=false,walletLast=0,walletConnected=false,walletVersion=0;
 const usd=x=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(x);
@@ -913,12 +915,14 @@ for(const ref of refs){
  tile.append(head);
  if(ref.kind==='planned_image'){tile.append(iconTile('png'),el('span','caption','Will be generated after approval'))}
  else if(state.files.some(f=>f.name===ref.name)){
-  const v=media(ref.name,state.project,ref.kind!=='audio');
-  if(ref.kind==='audio'){v.controls=true;v.preload='none';tile.append(v)}
-  else{const preview=btn('Preview '+ref.label,()=>{if(!busy)showModal(ref.name,media(ref.name,state.project,false))},'proposal-ref-preview');preview.replaceChildren(v);tile.append(preview)}
+  if(ref.kind==='audio'){
+   const preview=btn('Play '+ref.label+(ref.character?' — '+ref.character:''),()=>{if(busy)return;const panel=el('div','proposal-audio-modal'),player=media(ref.name,state.project,false);player.controls=true;player.preload='metadata';panel.append(el('span','caption',projectMediaLabel(ref.name)),player);showModal(ref.label+(ref.character?' · Voice of '+ref.character:''),panel);player.play().catch(()=>{})},'proposal-ref-preview');
+   preview.replaceChildren(el('span','proposal-audio-play','▶'),el('span','','Play audio'));tile.append(preview)
+  }
+  else{const preview=btn('Preview '+ref.label,()=>{if(!busy)showModal(ref.name,media(ref.name,state.project,false))},'proposal-ref-preview');preview.replaceChildren(media(ref.name,state.project,true));tile.append(preview)}
  }else tile.append(el('span','caption missing','File unavailable'));
  const desc=el('span','caption proposal-ref-name',projectMediaLabel(ref.name)+(ref.character?' · Voice of '+ref.character:'')+(ref.source?' · source '+(plan.direction==='backward'?'start':'end')+' '+Number(plan.context).toFixed(1)+'s':''));
- desc.title=desc.textContent;tile.append(desc);
+ desc.title=desc.textContent;if(ref.kind==='audio'&&ref.character)desc.textContent='Voice of '+ref.character;tile.append(desc);
  if(active&&ref.kind==='image'&&!ref.source){
   tile.append(btn('Replace image',()=>{
    if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');
