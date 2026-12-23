@@ -360,7 +360,7 @@ def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs
     source_seconds=[info(x)['duration'] for x in video_refs] if receipt is not None else []
     task=api(ARGO,'/videos/generations',key,body)['request_id']
     if receipt is not None:
-        receipt.update(endpoint='/videos/generations',model=body['model'],input_mode=mode,output_duration=body.get('duration'),resolution=res,aspect_ratio=body.get('aspect_ratio'),image_count=len(body.get('reference_images',[]))+sum(k in body for k in ('image','start_image','end_image','last_frame')),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=source_seconds)
+        receipt.update(endpoint='/videos/generations',model=body['model'],input_mode=mode,output_duration=body.get('duration'),resolution=res,aspect_ratio=body.get('aspect_ratio'),image_count=len(body.get('reference_images',[]))+sum(k in body for k in ('image','start_image','end_image','last_frame')),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=source_seconds,reference_files={'images':[Path(x).name for x in refs],'videos':[Path(x).name for x in video_refs],'audios':[Path(x).name for x in audio_refs]},submitted_prompt=body['prompt'])
     return task
 
 def job_path(job):
@@ -534,7 +534,7 @@ def submit_extension(key,path,prompt,seconds,res,direction='forward',context_sec
         if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
         task=api(ARGO,'/videos/generations',key,body)['request_id']
         if receipt is not None:
-            receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration]+visual_durations,original_source_seconds=d,trimmed=source!=path)
+            receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration]+visual_durations,original_source_seconds=d,trimmed=source!=path,reference_files={'images':[Path(x).name for x in refs],'videos':[path.name]+[Path(x).name for x in video_refs],'audios':[Path(x).name for x in audio_refs]},submitted_prompt=body['prompt'])
         return task
 
 def combine_extension(original,extension,out,direction='forward',allow_reencode=False):
