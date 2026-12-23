@@ -428,7 +428,7 @@ async function directorChat(body,onText,onStage,signal){
  const pause=ms=>new Promise((resolve,reject)=>{if(signal?.aborted){reject(Error('Response stopped.'));return}const timer=setTimeout(()=>{signal?.removeEventListener('abort',cancel);resolve()},ms);function cancel(){clearTimeout(timer);reject(Error('Response stopped.'))}signal?.addEventListener('abort',cancel,{once:true})});
  async function call(path,opts){let r;try{r=await fetch(path,{headers,credentials:'same-origin',cache:'no-store',signal,...opts})}catch(e){if(signal?.aborted)throw e;throw Object.assign(Error('Connection temporarily interrupted.'),{transient:true})}if(r.status===502||r.status===503||r.status===504||r.status===429)throw Object.assign(Error('Studio connection temporarily unavailable.'),{transient:true});let d;try{d=await r.json()}catch(e){throw Object.assign(Error('Studio returned an unreadable response.'),{transient:r.ok})}if(!r.ok||d.error&&d.state!=='interrupted')throw Error(d.error||'Director request failed (HTTP '+r.status+').');return d}
  let current,lastText='',lastStage='',misses=0,accepted=false;
- const deadline=Date.now()+15*60*1000;
+ const deadline=Date.now()+50*60*1000;
  while(Date.now()<deadline){
   if(signal?.aborted)throw Error('Response stopped.');
   try{
@@ -440,7 +440,7 @@ async function directorChat(body,onText,onStage,signal){
    if(current.state!=='running')throw Error('Invalid Director receipt. Refresh the project before retrying.');
    if(current.text&&current.text!==lastText){lastText=current.text;onText(current.text)}
    const stage=JSON.stringify(current.stage||{});if(current.stage&&stage!==lastStage){lastStage=stage;onStage?.(current.stage)}
-   await pause(1200)
+   await pause(current.stage?.step==='director-plan'?3000:1200)
   }catch(e){if(!e.transient||signal?.aborted)throw e;if(++misses>15)throw Error('Studio connection interrupted. The Director may still finish; refresh the project before retrying.');onStage?.({type:'stage',step:'request',label:'Reconnecting to Director',detail:'Recovering the same request; no duplicate prompt is sent',assets:[]});await pause(Math.min(5000,1000*misses))}
  }
  throw Error('Director response is still unavailable. Refresh the project before retrying.');
