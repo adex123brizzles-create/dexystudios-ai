@@ -225,7 +225,10 @@ aside{background:linear-gradient(180deg,#1c1c23 0%,#15161a 45%);border-right:1px
 #library #gallerySelect[aria-pressed=true]{color:#d1ff65;border-color:#d1ff65}
 #library .gallery-selection{display:flex;align-items:center;gap:8px;padding:9px;background:#272932;border:1px solid #d1ff6538;border-radius:12px;margin:0 0 13px;flex-wrap:wrap}
 #library .gallery-selection[hidden]{display:none}
-#library .gallery-selection span{flex:1;font-size:12px}
+#library .gallery-selection span{flex:1;min-width:76px;font-size:12px}
+#library .gallery-selection button{min-height:44px;white-space:nowrap;touch-action:manipulation}
+#library .gallery-selection .gallery-delete{background:#562d38;color:#ffb6bd;border:1px solid #b65b69;border-radius:8px;padding:7px 12px;font-size:13px;font-weight:700}
+@media(max-width:480px){#library .gallery-selection span{flex:1 0 100%}#library .gallery-selection button{flex:1 1 auto}}
 #library .gallery-selection .solid{padding:7px 12px;background:#d1ff65;color:#182009;font-size:12px;border-radius:8px}
 #library .gallery-groups{display:flex;flex-direction:column;gap:23px}
 #library .gallery-group{min-width:0}
@@ -385,8 +388,8 @@ aside{background:linear-gradient(180deg,#1c1c23 0%,#15161a 45%);border-right:1px
 <section class="page inner-page" id="library"><div class="page-head"><div><h1>Library</h1></div><div class="gallery-head-actions"><button type="button" class="quiet gallery-upload" id="libraryUpload"><i data-icon="plus"></i> Upload</button><details class="library-dropdown" id="libraryDropdown"><summary id="libraryFilterButton" aria-label="Detailed library category filter"><i data-icon="settings"></i><span id="libraryFilterLabel">Filters</span><i data-icon="chevron"></i></summary><div class="library-dropdown-panel"><div id="filters" class="library-category-list"></div></div></details></div></div>
 <div class="gallery-tabs" id="galleryTabs" aria-label="Media type"></div>
 <div class="gallery-toolbar"><div class="search"><i data-icon="search"></i><input aria-label="Search library" id="mediaSearch" placeholder="Search media"/></div><select id="galleryProject" aria-label="Filter by project"><option value="">All projects</option></select><button class="icon-button" id="refreshLibrary" title="Refresh library" aria-label="Refresh library"><span aria-hidden="true">↻</span></button></div>
-<div class="gallery-summary"><span class="dim" id="fileCount"></span><button class="quiet" id="libraryTrash" hidden>Project Trash</button><button type="button" class="quiet" id="gallerySelect">Select</button></div>
-<div class="gallery-selection" id="gallerySelection" hidden><span id="gallerySelectedCount"></span><button type="button" id="galleryAttachSelected" class="solid">Attach to Director</button><button type="button" id="galleryClear" class="quiet">Clear</button></div>
+<div class="gallery-summary"><span class="dim" id="fileCount"></span><button class="quiet" id="libraryTrash" hidden>Project Trash</button><button type="button" class="quiet" id="mediaTrash">Media Trash (0)</button><button type="button" class="quiet" id="gallerySelect">Select</button></div>
+<div class="gallery-selection" id="gallerySelection" hidden><span id="gallerySelectedCount"></span><button type="button" id="galleryAttachSelected" class="solid">Attach to Director</button><button type="button" id="galleryDeleteSelected" class="gallery-delete" disabled>Delete</button><button type="button" id="galleryClear" class="quiet">Clear</button></div>
 <div id="media" class="media-grid gallery-groups"></div>
 <dialog id="galleryViewer" aria-label="Media viewer"><div class="gallery-view-shell"><header class="gallery-view-header"><div><strong id="galleryViewName"></strong><small id="galleryViewInfo"></small></div><span id="galleryCapture"></span><button type="button" class="icon-button" id="galleryClose" aria-label="Close preview"><i data-icon="close"></i></button></header><div class="gallery-view-rail" id="galleryRail" aria-label="Browse nearby media"></div><div class="gallery-stage-wrap"><button type="button" class="gallery-arrow" id="galleryPrev" aria-label="Previous asset">‹</button><div class="gallery-stage" id="galleryStage"></div><button type="button" class="gallery-arrow" id="galleryNext" aria-label="Next asset">›</button></div><div id="galleryViewActions" class="gallery-view-actions"></div><div id="galleryViewMore" class="gallery-view-more" hidden></div></div></dialog>
 </section>
@@ -761,7 +764,7 @@ function refreshMode(){for(const b of $$('[data-gen-mode]'))b.setAttribute('aria
 function setMode(m){if(busy)return;if(m!=='director')clearWorkflow();const prev=mode;mode=m;if(m==='extend'){const picker=extensionPicker();selectedModel=picker.value;$('#extendEngine').replaceChildren(...picker.options);$('#extendEngine').value=selectedModel;syncQuality($('#extendEngine'),$('#extendQuality'))}else if(prev==='extend'&&extensionSource){if(!attached.includes(extensionSource))attached.unshift(extensionSource);extensionSource='';extensionKinds={}}refreshMode();renderAttachments()}
 $$('[data-gen-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.genMode));
 function modePicker(){const box=el('div'),query=el('input');query.placeholder='Search video or image generators';query.setAttribute('aria-label','Search generators');const list=el('div');box.append(query,list);function render(){list.replaceChildren();const q=query.value.toLowerCase();for(const [m,title] of Object.entries(modeLabels)){if(!['create','image'].includes(m)){if(!q||title.toLowerCase().includes(q))list.append(btn(title,()=>{setMode(m);closeModal()},'file-pick'));continue}const rows=m==='create'?Object.entries(state.models||{}):Object.entries(state.imageModels||{});list.append(el('h3','',title));for(const [key,r] of rows.filter(([k])=>k.toLowerCase().includes(q))){const price=m==='image'?' · $'+r+' / 1K': ' · from $'+Math.min(...Object.values(r).filter(x=>x!=null))+'/s';list.append(btn((labels[key]||key)+price,()=>{if(m==='image')selectedImage=key;else selectedModel=key;setMode(m);closeModal();if(current!=='home')go('chat')},'file-pick'))}if(m==='image')for(const key of (state.imagePending||[]).filter(k=>k.toLowerCase().includes(q))){const b=btn(key+' · pricing integration pending',()=>{},'file-pick');b.disabled=true;list.append(b)}}list.append(el('p','notice','Catalog snapshot. Each model has its own supported inputs. Review before spending; no silent model swaps. Token-priced image variants are listed but not enabled.'));}query.oninput=render;render();showModal('Choose a generator',box)}
-let globalFiles=[],libraryWarnings=[],libraryTrashCount=0,libraryLoaded=false,librarySequence=0;
+let globalFiles=[],libraryWarnings=[],libraryTrashCount=0,mediaTrashCount=0,libraryLoaded=false,librarySequence=0;
 function renderLibraryRecovery(message){
  const box=$('#media');box.replaceChildren(el('p','notice',message));
  if(!libraryLoaded){$('#fileCount').textContent='Library not loaded';return}
@@ -778,7 +781,7 @@ async function refreshLibrary(){
   const d=await api('library');
   if(seq!==librarySequence)return;
   if(!Array.isArray(d.files))throw Error('Unexpected Library response.');
-  globalFiles=d.files;libraryWarnings=d.warnings||[];libraryTrashCount=d.trash_count||0;libraryLoaded=true;
+  globalFiles=d.files;libraryWarnings=d.warnings||[];libraryTrashCount=d.trash_count||0;mediaTrashCount=d.media_trash_count||0;libraryLoaded=true;
   try{renderMedia();scheduleGalleryPending()}catch(e){console.error('Library cards failed:',e.message);renderLibraryRecovery('Saved files are available. Showing a simple list because media cards failed to load.')}
  }catch(e){if(seq===librarySequence)renderLibraryRecovery('Library refresh failed: '+e.message+'. '+(libraryLoaded?'Showing the last successful list.':'Refresh to try again.'));throw e}
 }
@@ -790,7 +793,7 @@ const galleryDate=ts=>{const d=new Date(Number(ts)*1000);return Number(ts)>0&&!i
 function galleryMatches(f,q){return (!galleryProject||f.project===galleryProject)&&(!q||(f.name+' '+mediaLabel(f)+' '+(f.project_label||f.project)).toLowerCase().includes(q))&&(filter==='All'||filter==='Favorites'&&galleryFavorites.has(galleryKey(f))||filter==='Videos'&&galleryKind(f)==='video'||filter==='Images'&&galleryKind(f)==='image'||filter==='Audio'&&galleryKind(f)==='audio'||f.kind===filter)}
 function galleryThumbnail(f){if(galleryKind(f)==='audio'){const a=el('span');a.innerHTML=svg('audio');return a}const v=media(f.name,f.project,true);if(v.tagName==='VIDEO'){v.setAttribute('aria-hidden','true');v.disablePictureInPicture=true}return v}
 function galleryToggle(f){const key=galleryKey(f);if(gallerySelected.has(key))gallerySelected.delete(key);else{if(gallerySelected.size>=70)return notice('Maximum 70 reference assets.');gallerySelected.add(key)}gallerySelecting=true;renderMedia()}
-function gallerySelectionUI(){const count=gallerySelected.size;$('#gallerySelect').textContent=gallerySelecting?'Done':'Select';$('#gallerySelect').setAttribute('aria-pressed',String(gallerySelecting));$('#gallerySelection').hidden=!gallerySelecting;$('#gallerySelectedCount').textContent=count+' selected';$('#galleryAttachSelected').disabled=!count||busy}
+function gallerySelectionUI(){const count=gallerySelected.size;$('#gallerySelect').textContent=gallerySelecting?'Done':'Select';$('#gallerySelect').setAttribute('aria-pressed',String(gallerySelecting));$('#gallerySelection').hidden=!gallerySelecting;$('#gallerySelectedCount').textContent=count+' selected';$('#galleryAttachSelected').disabled=!count||busy;$('#galleryDeleteSelected').disabled=!count||busy;$('#galleryClear').disabled=busy}
 function galleryChangeFilter(c){filter=c;$('#libraryDropdown').open=false;renderMedia()}
 function renderMedia(){
  const filters=$('#filters'),shortNames={'Generated videos':'Generated','Imported / other videos':'Imported','Images & stills':'Stills'};
@@ -800,7 +803,7 @@ function renderMedia(){
  const projectSelect=$('#galleryProject'),projects=new Map();for(const f of globalFiles)projects.set(f.project,(f.project_label||f.project)+(f.archived?' · archived':''));if(galleryProject&&!projects.has(galleryProject))galleryProject='';projectSelect.replaceChildren(new Option('All projects',''),...[...projects].map(([id,name])=>new Option(name,id)));projectSelect.value=galleryProject;
  const q=$('#mediaSearch').value.toLowerCase().trim(),files=globalFiles.filter(f=>galleryMatches(f,q)).sort((a,b)=>(b.date||0)-(a.date||0));galleryRows=files;
  const valid=new Set(globalFiles.map(galleryKey));for(const key of gallerySelected)if(!valid.has(key))gallerySelected.delete(key);
- $('#fileCount').textContent=libraryLoaded?files.length+' media files':'Loading your library…';const trash=$('#libraryTrash');trash.hidden=!libraryTrashCount;trash.textContent='Trash ('+libraryTrashCount+')';gallerySelectionUI();
+ $('#fileCount').textContent=libraryLoaded?files.length+' media files':'Loading your library…';const trash=$('#libraryTrash');trash.hidden=!libraryTrashCount;trash.textContent='Project Trash ('+libraryTrashCount+')';$('#mediaTrash').textContent='Media Trash ('+mediaTrashCount+')';gallerySelectionUI();
  const box=$('#media');box.replaceChildren();if(libraryWarnings.length)box.append(el('p','notice','Could not read: '+libraryWarnings.join(', ')+'. Check storage before assuming files are missing.'));
  const groups=new Map();const groupFor=date=>{const day=galleryDate(date);if(!groups.has(day)){const section=el('section','gallery-group'),grid=el('div','gallery-grid');section.append(el('h3','gallery-date',day),grid);section.dataset.date=String(Number(date)||0);groups.set(day,grid);box.append(section)}return groups.get(day)};
  if(!q&&['All','Videos','Generated videos','Extensions'].includes(filter)&&(!galleryProject||galleryProject===state.project))for(const job of galleryPending.values()){if(job.project!==state.project)continue;const grid=groupFor(job.submitted_at),card=el('button','gallery-tile gallery-pending');card.type='button';card.append(el('strong','',job.progress!=null?Math.round(job.progress)+'%':'…'),el('span','',job.label),el('small','',job.project));card.onclick=safe(async()=>{if(busy)return;await selectProject(job.project)});grid.append(card)}
@@ -817,7 +820,39 @@ function galleryDownload(f){const a=el('a','gallery-action');a.href=mediaUrl(f.n
 function toggleGalleryFavorite(f){const k=galleryKey(f);if(galleryFavorites.has(k))galleryFavorites.delete(k);else galleryFavorites.add(k);try{localStorage.setItem('dexy:library-favorites',JSON.stringify([...galleryFavorites]))}catch{}const b=$('#galleryViewActions').children[2];if(b){const label=galleryFavorites.has(k)?'Favorited':'Favorite';b.lastElementChild.textContent=label;b.setAttribute('aria-label',label);b.title=label}renderMedia()}
 async function galleryAttachFiles(files,dest='chat'){if(busy||!files.length)return;if(!state.project)return notice('Open or create a project first.');const p=state.project;if(files.some(f=>f.project!==p)&&!confirm('Copy selected media into “'+p+'”? Originals remain in their projects.'))return;setBusy(true,'Preparing references…');const names=[];try{for(const f of files){if(f.project===p)names.push(f.name);else{const d=await api('import-library',{project:p,source:f.project,file:f.name});names.push(d.name)}}await load(p)}finally{setBusy(false)}galleryClose();gallerySelecting=false;gallerySelected.clear();if(dest==='extend'||dest==='image'){attached=[names[0]];openManual(dest);renderAttachments();return}for(const name of names)attach(name);go('chat');setMode('director');renderAttachments();$('#chat .composer textarea').focus()}
 async function galleryRecreate(f){if(busy)return;if(f.archived)return notice('Restore the archived project to recreate its original generation.');galleryClose();await load(f.project);if(state.project!==f.project)return notice('Original project unavailable.');const job=Object.values(state.jobs||{}).find(j=>j.saved===f.name||j.extension===f.name||j.save_target===f.name);const plan=job?.production;if(!plan||!['video','extend'].includes(plan.action)||!plan.prompt||!plan.model){notice('Exact generation settings were not recorded for this asset. Use it as a new reference instead.');return}const refs=[...new Set([...(plan.source?[plan.source]:[]),...(plan.references||[])])];if(refs.some(n=>!state.files.some(x=>x.name===n)))return notice('Some original references are missing. Recreate manually instead.');attached=refs;openManual(plan.action);const set=(id,value)=>{const x=$(id);if(value==null)return true;if(Array.from(x.options).some(o=>o.value===String(value))){x.value=String(value);return true}return false};const modelOk=set('#manualModel',plan.model);if(modelOk)manualModels.video=plan.model;manualControls(false);const fieldsOk=[set('#manualQuality',plan.resolution),set('#manualDuration',plan.seconds),set('#manualRatio',plan.action==='extend'?null:plan.ratio),set('#manualInputMode',plan.input_mode),set('#manualDirection',plan.direction),set('#manualContext',plan.context)].every(Boolean);$('#manualPrompt').value=plan.prompt;renderAttachments();manualEstimate();notice(modelOk&&fieldsOk?'Original settings loaded. Review or generate when ready.':'Some original settings are unavailable. Review the current settings before generating.')}
-async function galleryDelete(f){if(busy||f.archived)return;const source=f.project;if(!confirm('Permanently delete '+f.name+' from '+source+'? Download a backup first.'))return;galleryClose();setBusy(true,'Deleting file…');stopPolls();try{await api('delete',{project:source,file:f.name,confirm:true});++loadSequence;globalFiles=globalFiles.filter(x=>x.project!==source||x.name!==f.name);if(state.project===source){state.files=state.files.filter(x=>x.name!==f.name);attached=attached.filter(x=>x!==f.name)}renderMedia();await load();notice('File deleted. Its project is kept.')}finally{setBusy(false)}}
+function mediaTrashSelection(files){return files.map(f=>({project:f.project,project_id:f.project_id,name:f.name}))}
+async function galleryDeleteMany(files){
+ if(busy||!files.length)return;
+ if(files.some(f=>!f.project_id))return notice('Refresh Library before deleting.');
+ const count=files.length;
+ if(!confirm('Move '+count+' selected media file'+(count===1?'':'s')+' to Media Trash? You can restore them later. Existing references may be unavailable until restored.'))return;
+ galleryClose();setBusy(true,'Moving media to Trash…');gallerySelectionUI();stopPolls();
+ try{
+  const d=await api('media-trash/move',{items:mediaTrashSelection(files),confirm:true});
+  const keys=new Set(files.map(galleryKey));++loadSequence;++librarySequence;
+  globalFiles=globalFiles.filter(f=>!keys.has(galleryKey(f)));
+  const removed=new Set(files.filter(f=>f.project===state.project).map(f=>f.name));
+  state.files=state.files.filter(f=>!removed.has(f.name));attached=attached.filter(n=>!removed.has(n));
+  gallerySelected.clear();gallerySelecting=false;mediaTrashCount+=d.count;renderMedia();renderAttachments();
+  try{await load();await refreshLibrary()}catch(e){notice(d.count+' moved to Media Trash. Refresh Library to sync.');return}
+  notice(d.count+' file'+(d.count===1?'':'s')+' moved to Media Trash.');
+ }finally{setBusy(false);gallerySelectionUI()}
+}
+async function galleryDelete(f){return galleryDeleteMany([f])}
+async function showMediaTrash(){
+ if(busy)return;const d=await api('media-trash');const box=el('div','project-actions');
+ box.append(el('p','caption','Restore media to its original project. Files are not permanently deleted.'));
+ if(!d.items.length)box.append(el('p','caption','Media Trash is empty.'));
+ for(const f of d.items){
+  const row=el('div','trash-row'),info=el('div');info.append(el('strong','',f.display_name||f.name),el('p','caption',f.project_label));row.append(info);
+  const restore=btn('Restore',safe(async()=>{
+   if(busy)return;setBusy(true,'Restoring media…');restore.disabled=true;
+   try{await api('media-trash/restore',{items:mediaTrashSelection([f]),confirm:true});closeModal();await load();await refreshLibrary();notice('Media restored to its original project.')}
+   finally{setBusy(false);restore.disabled=false}
+  }),'quiet');row.append(restore);box.append(row)
+ }
+ showModal('Media Trash',box)
+}
 function galleryRename(f){
  if(busy||f.archived)return;
  const more=$('#galleryViewMore'),form=el('form','gallery-rename-form'),input=el('input'),status=el('p','caption');
@@ -842,12 +877,14 @@ function renderGalleryViewer(){
  $('#galleryPrev').disabled=galleryIndex<=0;$('#galleryNext').disabled=galleryIndex>=viewerAssets.length-1;
  const actions=$('#galleryViewActions'),more=$('#galleryViewMore');more.hidden=true;
  actions.replaceChildren(galleryAction(k==='video'?'Extend':k==='image'?'New image':'Use reference',k==='video'?'extend':k==='image'?'image':'at',safe(()=>galleryAttachFiles([f],k==='video'?'extend':k==='image'?'image':'chat')),true),galleryDownload(f),galleryAction(favorite?'Favorited':'Favorite','spark',()=>toggleGalleryFavorite(f)),galleryAction('More','settings',()=>{more.hidden=!more.hidden}));
- more.replaceChildren(btn(k==='video'?'Edit with Director':'Attach to Director',safe(()=>galleryAttachFiles([f])),'quiet'));if(k==='video'){if(!f.archived)more.append(btn('Recreate original',safe(()=>galleryRecreate(f)),'quiet'))}if(!f.archived){more.append(btn('Open project',safe(async()=>{galleryClose();await selectProject(f.project)}),'quiet'),btn('Rename file',()=>galleryRename(f),'quiet'),btn('Delete file',safe(()=>galleryDelete(f)),'quiet'))}
+ more.replaceChildren(btn(k==='video'?'Edit with Director':'Attach to Director',safe(()=>galleryAttachFiles([f])),'quiet'));if(k==='video'){if(!f.archived)more.append(btn('Recreate original',safe(()=>galleryRecreate(f)),'quiet'))}if(!f.archived){more.append(btn('Open project',safe(async()=>{galleryClose();await selectProject(f.project)}),'quiet'),btn('Rename file',()=>galleryRename(f),'quiet'))}more.append(btn('Delete file',safe(()=>galleryDelete(f)),'quiet'))
 }
 $('#galleryProject').onchange=()=>{galleryProject=$('#galleryProject').value;renderMedia()};
 $('#gallerySelect').onclick=()=>{gallerySelecting=!gallerySelecting;if(!gallerySelecting)gallerySelected.clear();renderMedia()};
 $('#galleryClear').onclick=()=>{gallerySelected.clear();gallerySelecting=false;renderMedia()};
 $('#galleryAttachSelected').onclick=safe(()=>galleryAttachFiles(globalFiles.filter(f=>gallerySelected.has(galleryKey(f)))));
+$('#galleryDeleteSelected').onclick=safe(()=>galleryDeleteMany(globalFiles.filter(f=>gallerySelected.has(galleryKey(f)))));
+$('#mediaTrash').onclick=safe(showMediaTrash);
 $('#galleryClose').onclick=galleryClose;$('#galleryPrev').onclick=()=>galleryStep(-1);$('#galleryNext').onclick=()=>galleryStep(1);
 $('#galleryViewer').addEventListener('close',()=>{$('#galleryStage').replaceChildren();$('#galleryRail').replaceChildren();galleryIndex=-1});
 $('#galleryViewer').addEventListener('keydown',e=>{if(e.target.tagName==='VIDEO'||e.target.tagName==='AUDIO')return;if(e.key==='ArrowLeft'){e.preventDefault();galleryStep(-1)}if(e.key==='ArrowRight'){e.preventDefault();galleryStep(1)}});
