@@ -468,6 +468,20 @@ class AutoFilm:
                 # or silently retry an unconfirmed/timed-out submission.
                 j.setdefault('reconciled_requests',[]).append({'inflight':j['inflight'],'error':j.get('error'),'at':time.time()})
                 j.update(state='paused',inflight=None,error=None,pause_requested=False,message='Reference rejection reconciled. Existing sheets and reserved estimate are retained. Resume only after correcting the provider issue.')
+            elif action=='set-clip-reference':
+                if j['state'] not in ('paused','done') or p.name in self.s.ACTIVE or p.name in self.s.CHAT_ACTIVE or j.get('inflight'):raise ValueError('Pause safely or wait until the draft is finished before editing clip references.')
+                n=b.get('number')
+                if type(n) is not int or not 1<=n<=len(j['scenes']):raise ValueError('Choose a numbered clip.')
+                row=j['scenes'][n-1]
+                a=next((x for x in j['assets'] if x['id']==b.get('asset_id') and x['id'] in row['cast_assets'] and x['kind']=='character'),None)
+                if not a:raise ValueError('Choose a character in this clip.')
+                face=self.s.target(p,b.get('face'));body=self.s.target(p,b.get('body'))
+                if face.suffix.lower() not in self.e.IMAGE or body.suffix.lower() not in self.e.IMAGE:raise ValueError('Choose project images for face and body.')
+                lock={'face':face.name,'body':body.name,'physique':string(b.get('physique'),600),'at':time.time()}
+                prior=row.setdefault('reference_overrides',{}).get(a['id'])
+                row.setdefault('reference_override_history',[]).append({'asset_id':a['id'],'previous':prior,'replacement':lock})
+                row['reference_overrides'][a['id']]=lock
+                j['message']='Clip '+str(n+j.get('clip_start',1)-1)+' reference correction saved for its next explicitly authorised submission. Existing takes unchanged; no media submitted.'
             elif action=='set-crowd-size':
                 if j['state']!='paused' or p.name in self.s.ACTIVE or j.get('inflight'):raise ValueError('Pause safely before changing the crowd direction.')
                 count=b.get('count')
@@ -747,11 +761,19 @@ class AutoFilm:
                     raise ValueError('Current-project images exist for '+name+'. Select its exact original explicitly rather than reusing another film’s reference.')
                 elif len(exact)==1:chosen=exact[0]
                 elif exact and (not chosen or chosen not in exact):raise ValueError('Several original catalogue groups match '+name+'. Add the correct original to this project before resuming.')
+            profile=next((v for k,v in getattr(self.s,'physique_locks',lambda p:{ })(p).items() if k.casefold()==name.casefold()),None) if kind=='character' and not group else None
+            if profile:
+                face=self.s.target(p,profile['face']).name;body=self.s.target(p,profile['body']).name
+                originals=list(dict.fromkeys([face,body]))
+                roles={face:'face',body:'body'} if face!=body else {face:'face_and_body'}
+                saved_voices=[n for n in (chosen or {}).get('files',[]) if n.lower().endswith('.wav')]
+                chosen={'project':p.name,'alias':name,'files':originals+saved_voices,'local':True,'selected':False,'reference_roles':roles,'reference_reason':'Operator-approved project physique lock'}
+                appearance+=' Physique lock: '+profile['physique']
             if required and not chosen:raise ValueError('Original identity reference missing for '+name+'. Upload or explicitly select its original face in this project first.')
             if visual is None and chosen and kind=='character' and chosen['alias'].casefold()!=name.casefold() and not re.search(re.escape(name),chosen['alias'],re.I) and not (chosen['local'] and any(n in selected_images for n in chosen['files'])):raise ValueError('Ambiguous cast reference for '+name+'. Use the correct named catalogue entry.')
             # Explicitly selected originals exclude older photos and saved voices
             # accidentally bundled under the same alias.
-            if chosen and chosen['local'] and j['selected'] and any(n in selected_images for n in chosen['files']):
+            if not profile and chosen and chosen['local'] and j['selected'] and any(n in selected_images for n in chosen['files']):
                 chosen=dict(chosen,files=[n for n in chosen['files'] if n in selected_images or n in j['selected']])
             if chosen and chosen.get('project')!=p.name:raise ValueError('AutoFilm requires originals stored in this project; import the desired reference explicitly.')
             if chosen and kind=='character' and any(x['kind']=='character' and x['source'] and x['source']['project']==chosen['project'] and set(x['source']['files'])&set(chosen['files']) for x in assets):raise ValueError('One original photo was assigned to multiple characters. Assign exact separate references before rendering.')
@@ -1321,10 +1343,22 @@ class AutoFilm:
             if anonymous_group(a):
                 mapping.append(a['name']+' (anonymous extras only; use production crowd direction, never replicate named actors): '+a['appearance'])
                 continue
+            start=len(imgs)
+            # Operator-selected role locks override inferred/AI-produced proportions.
+            project_locks=getattr(self.s,'physique_locks',lambda p:{ })(p)
+            lock=(row.get('reference_overrides') or {}).get(a['id']) or next((v for k,v in project_locks.items() if k.casefold()==a['name'].casefold()),None)
+            if lock and a['kind']=='character':
+                for n in (lock['face'],lock['body']):
+                    self.s.target(p,n)
+                    if n not in imgs:imgs.append(n)
+                mapping.append(f"{a['name']} MASTER FACE: @Image{imgs.index(lock['face'])+1}; MASTER BODY: @Image{imgs.index(lock['body'])+1}. {lock['physique']}. The body image is authoritative for physique, height, chest and limb proportions. Clothing must drape naturally; do not copy any conflicting sheet or exaggerate chest/body size. Follow scripted wardrobe.")
+                if a['id'] in speakers:
+                    for n in a['voices']:
+                        if n not in voices:voices.append(n);mapping.append(a['name']+' LOCKED voice: @Audio'+str(len(voices))+' (only '+a['name']+' may speak with this voice)')
+                continue
             if a.get('text_only'):
                 mapping.append(a['name']+' (written visual reference; no rejected image): '+a['appearance'])
                 continue
-            start=len(imgs)
             # Original facial stills precede AI sheets: identity anchors are never taken from video frames.
             for n in ([] if a.get('sheet_only_render') else a['originals'][:2])+([a['sheet']] if a.get('use_sheet') else []):
                 if n not in imgs:imgs.append(n)
@@ -1484,7 +1518,7 @@ class AutoFilm:
             usable_flagged=bool(prior and prior.get('state')=='provisional' and any(
                 t.get('file')==prior.get('file') and t.get('technical_ok')
                 and t.get('review',{}).get('score',0)>=80
-                and not re.search(r'(?i)wrong (?:face|actor|character|location)|identity (?:swap|mismatch|changed)|face (?:changed|distorted)|severe|unusable|incoherent|missing (?:main|principal) character',t.get('review',{}).get('reason',''))
+                and not re.search(r'(?i)wrong (?:face|actor|character|location|physique|body)|body (?:distort|proportion|mismatch)|chest|identity (?:swap|mismatch|changed)|face (?:changed|distorted)|severe|unusable|incoherent|missing (?:main|principal) character',t.get('review',{}).get('reason',''))
                 for t in prior.get('takes',[])))
             if extend and not external and (not prior or (prior.get('state')!='done' and not unverified and not usable_flagged) or not prior.get('file') or prior.get('lineage_stale')):
                 fallback=f'Clip {row["number"]-1} did not pass review. This clip was generated fresh from locked references to avoid propagating its defect; review the join after correction.'
@@ -1580,7 +1614,7 @@ class AutoFilm:
             if boundary:record['boundary_reference']=boundary
             if reset:record['quality_reset']=reset
             if fallback:record['continuity_fallback']=fallback
-            take={'task_id':tid,'record':record,'refs':imgs,'submitted':time.time()}
+            take={'task_id':tid,'record':record,'refs':imgs,'reference_mapping':mapping,'submitted':time.time()}
             row['takes'].append(take);row['state']='rendering';j['inflight']=None;self.save(p,j)
         tid=take['task_id'];record=take['record']
         with self.s.LOCK:
@@ -1624,7 +1658,7 @@ class AutoFilm:
                     self.e.frame(previous,max(0,self.e.info(previous)['duration']-.15),frame)
                     images.append(('Previous accepted clip, near final frame: movement/setting boundary only, not a master identity reference',frame))
                 try:
-                    result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled locked master references, not merely the preceding clip; material accumulated facial drift, warped or degraded facial detail relative to the masters in an adequately visible shot is a defect even if the previous clip already had it. Check face, physique, complexion, wardrobe, product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Compare the exact submitted prompt to the observed sampled frames, including required sequence of actions, visible props and specific continuity details such as scars, location, emotional reactions, and planned ending. Fail material visible deviations, omitted required action when evidence supports omission, identity swaps, unrelated actors, inconsistent wardrobe, wrong product, or incoherent action. Distinguish an unobservable detail from a proven mismatch; do not claim unverifiable requirements passed. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. For a specified crowd size, assess whether a visible wide establishing view conveys the requested approximate scale and density; do not require exact head counts or judge hidden extras from close-ups. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':take['record'].get('production',{}).get('submitted_prompt',row['prompt']),'dialogue_expected':row['dialogue'],'reference_mapping':self.render_refs(p,j,row)[2],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
+                    result=self.text(p,j,"You are the strict visual continuity supervisor. Return JSON pass (boolean), score (integer 0–100), reason (specific concise defect or approval). Compare each visible actor against their separate labeled locked master references, not merely the preceding clip; material accumulated facial drift, warped or degraded facial detail relative to the masters in an adequately visible shot is a defect even if the previous clip already had it. Check face, physique, complexion, wardrobe; explicitly compare chest, shoulder width, waist, limb proportions, overall build and natural clothing drape to the designated body master. Enlarged or anatomically implausible chest/body shape, including under hospital gowns, is a material visual defect. Do not infer shape where it is occluded. Check product identity, location continuity, correct cast, staging, expressions, hook and obvious visual glitches. Compare the exact submitted prompt to the observed sampled frames, including required sequence of actions, visible props and specific continuity details such as scars, location, emotional reactions, and planned ending. Fail material visible deviations, omitted required action when evidence supports omission, identity swaps, unrelated actors, inconsistent wardrobe, wrong product, or incoherent action. Distinguish an unobservable detail from a proven mismatch; do not claim unverifiable requirements passed. Do NOT claim to hear audio or verify exact lip sync from sampled frames. Score only visible evidence. For a specified crowd size, assess whether a visible wide establishing view conveys the requested approximate scale and density; do not require exact head counts or judge hidden extras from close-ups. Passing requires 75+ and no material identity issue.",{'clip':row['number'],'prompt':take['record'].get('production',{}).get('submitted_prompt',row['prompt']),'dialogue_expected':row['dialogue'],'reference_mapping':take.get('reference_mapping') or ['Historical mapping unavailable; use exact submitted prompt and original recorded references.'],'duration':meta['duration'],'audio_track_present':meta['audio']},images,maximum=800,kind='review')
                     take['review']=self.verdict(result)
                 except Exception:
                     if (j.get('inflight') or {}).get('kind') not in (None,'review'):raise
@@ -1769,3 +1803,4 @@ class AutoFilm:
         finally:
             with self.s.LOCK:
                 if self.s.ACTIVE.get(p.name)==ident:self.s.ACTIVE.pop(p.name,None)
+
