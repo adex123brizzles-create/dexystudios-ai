@@ -370,14 +370,14 @@ if section=='AI operator':
             st.text(draft['prompt'])
             gm=st.selectbox('Model',list(e.MODELS),index=2,key='chat_gen_model_'+draft['id'])
             c1,c2,c3=st.columns(3)
-            sec=c1.selectbox('Seconds',list(range(4,31 if gm=='seedance-2.5' else 16)),index=6,key='chat_gen_seconds_'+gm+'_'+draft['id'])
+            sec=c1.selectbox('Seconds',list(range(4,31 if gm in e.EXTENSION_RATES else 16)),index=6,key='chat_gen_seconds_'+gm+'_'+draft['id'])
             res=c2.selectbox('Quality',list(e.MODELS[gm]),key='chat_gen_res_'+gm+'_'+draft['id'])
             ratio=c3.selectbox('Format',['16:9','9:16','1:1'],key='chat_gen_ratio_'+draft['id'])
             valid_refs=True
             try:images=[p for p in e.chat_targets(folder,draft['names']) if p.suffix.lower() in e.IMAGE]
             except ValueError as ex:images=[];valid_refs=False;error(ex)
             voices=[p for p in voice_dir.glob('*.wav') if p.is_file() and not p.is_symlink()]
-            audio_refs=st.multiselect('Voice references',voices,default=[p for p in voices if p.name in draft.get('voices',[])],format_func=lambda p:p.name,max_selections=10 if gm=='seedance-2.5' else 3,key='chat_gen_audio_'+gm+'_'+draft['id'])
+            audio_refs=st.multiselect('Voice references',voices,default=[p for p in voices if p.name in draft.get('voices',[])],format_func=lambda p:p.name,max_selections=10 if gm in e.EXTENSION_RATES else 3,key='chat_gen_audio_'+gm+'_'+draft['id'])
             rate=e.MODELS[gm][res]
             st.caption(f'Estimated ArgoLink charge: ${rate*sec:.3f}' if rate else 'Check provider pricing before approving.')
             if images:st.caption('Image references: '+', '.join(p.name for p in images))
@@ -510,9 +510,9 @@ if section=='Character voices':
 if section=='ArgoLink generation':
     prompt=st.text_area('Scene prompt',height=150,placeholder='Paste your finished cinematic prompt here…',key='create_prompt')
     with st.container(key='create_controls'):
-        gm=st.selectbox('Model',list(e.MODELS),format_func=lambda x:{'seedance-2.0-fast':'Seedance 2.0 Fast','seedance-2.0':'Seedance 2.0','seedance-2.5':'Seedance 2.5'}[x])
+        gm=st.selectbox('Model',list(e.MODELS),format_func=lambda x:{'seedance-2.0-fast':'Seedance 2.0 Fast','seedance-2.0':'Seedance 2.0','seedance-2.5':'Seedance 2.5','seedance-2.6':'Seedance 2.6'}.get(x,x))
         a,b,c=st.columns(3)
-        sec=a.selectbox('Duration (s)',list(range(4,31 if gm=='seedance-2.5' else 16)),index=1)
+        sec=a.selectbox('Duration (s)',list(range(4,31 if gm in e.EXTENSION_RATES else 16)),index=1)
         res=b.selectbox('Quality',list(e.MODELS[gm]))
         ratio=c.selectbox('Format',['16:9','9:16','1:1'])
     with st.expander('＋ Upload character or scene images'):
@@ -538,7 +538,7 @@ if section=='ArgoLink generation':
         cols=st.columns(min(4,len(refs)))
         for i,p in enumerate(refs):cols[i%len(cols)].image(p,caption=Path(p).name)
     voice_options=sorted(voice_dir.glob('*.wav'),key=lambda p:p.name)
-    audio_refs=st.multiselect('Character voice references (select in prompt order)',voice_options,format_func=lambda p:p.name,max_selections=10 if gm=='seedance-2.5' else 3,key='audio_refs_'+project+'_'+gm)
+    audio_refs=st.multiselect('Character voice references (select in prompt order)',voice_options,format_func=lambda p:p.name,max_selections=10 if gm in e.EXTENSION_RATES else 3,key='audio_refs_'+project+'_'+gm)
     voice_valid=True
     if audio_refs:
         for i,p in enumerate(audio_refs):
@@ -574,7 +574,7 @@ if section=='ArgoLink generation':
     st.caption('Task IDs are saved in your project. Do not resubmit a pending generation.')
 
 if section=='Extend video':
-    st.caption('Seedance 2.5 · native video continuation')
+    ext_model=st.selectbox('Native extension model',list(e.EXTENSION_RATES))
     st.caption('ArgoLink returns only new footage. Continuity of movement, sound and appearance is AI-generated and not guaranteed. No extra OpenAI key is required.')
     ext_journal=project_dir/'extensions.jsonl'
     def ext_log(row):
@@ -594,21 +594,21 @@ if section=='Extend video':
                 if context<d-.01:st.caption('Economy context: only the selected ending (or beginning for prequel) is uploaded. All original footage is retained.')
                 c1,c2=st.columns(2)
                 seconds=c1.slider('New footage length (seconds)',4,30,30,key='ext_seconds')
-                res=c2.selectbox('Extension resolution',list(e.EXT_RATES),key='ext_resolution')
+                res=c2.selectbox('Extension resolution',list(e.EXTENSION_RATES[ext_model]),key='ext_resolution')
                 use_audio=st.checkbox('Generate audio',value=True,key='ext_sound')
                 ext_imgs=st.multiselect('Optional character images',imgs,format_func=lambda p:p.name,max_selections=30,key='ext_imgs')
                 ext_audio=st.multiselect('Optional character voice samples',sorted(voice_dir.glob('*.wav')),format_func=lambda p:p.name,max_selections=10,key='ext_audio')
                 ext_prompt=st.text_area('Describe what happens next (or before)',height=150,key='ext_prompt',placeholder='Continue the same uninterrupted shot, preserving camera motion, lighting, character appearance, voice and ambience. Describe the next action…')
                 st.caption('Sent prompt starts with “Extend '+direction+': ” followed by your exact text.')
-                billed,estimate=e.extension_estimate(context,seconds,res)
+                billed,estimate=e.extension_estimate(context,seconds,res,ext_model)
                 st.metric('Estimated extension charge (USD)',f'${estimate:.2f}')
-                st.caption(f'Estimated {billed} billed seconds including input and provider minimum; actual charge may vary. [Current rates](https://argolink.io/en/models/seedance-2.5).')
+                st.caption(f'Estimated {billed} billed seconds including input and provider minimum; actual charge may vary. [Current rates](https://argolink.io/en/models/{ext_model}).')
                 confirmed=st.checkbox('Approve one paid extension and upload the selected video context and references I have permission to use.',key='ext_confirm')
                 if st.button('Generate extension',type='primary',use_container_width=True,disabled=not(confirmed and argo and ext_prompt.strip()),key='ext_go'):
                     try:
                         with st.spinner('Uploading video context and submitting extension…'):
-                            job=e.submit_extension(argo,src,ext_prompt,seconds,res,direction,context,ext_imgs,ext_audio,use_audio)
-                        ext_log({'task_id':job,'submitted_at':time.time(),'source':src.name,'direction':direction,'context_seconds':context,'new_seconds':seconds,'resolution':res,'estimated_usd':estimate,'time':time.strftime('%Y-%m-%d %H:%M:%S')})
+                            job=e.submit_extension(argo,src,ext_prompt,seconds,res,direction,context,ext_imgs,ext_audio,use_audio,model=ext_model)
+                        ext_log({'task_id':job,'model':ext_model,'submitted_at':time.time(),'source':src.name,'direction':direction,'context_seconds':context,'new_seconds':seconds,'resolution':res,'estimated_usd':estimate,'time':time.strftime('%Y-%m-%d %H:%M:%S')})
                         s['ext_recent_'+project]=job;s['ext_select_'+project]=job;s['ext_manual_'+project]='';st.success('Submitted. Task ID: '+job)
                     except Exception as ex:error(ex);st.warning('Check ArgoLink Tasks before resubmitting to avoid duplicate charges.')
         except Exception as ex:error(ex)

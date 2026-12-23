@@ -13,11 +13,12 @@ OPENAI = 'https://api.openai.com/v1'
 # Catalog snapshot, 2026-12-15. Rates USD/output second (no video input).
 MODELS = {
  'seedance-2.0-fast':{'480p':.0478,'720p':.103},'seedance-2.0':{'480p':.0598,'720p':.129,'1080p':.318,'4k':.661},'seedance-2.5':{'480p':.0874,'720p':.196,'1080p':.483,'4k':.777},
+ 'seedance-2.6':{'720p':.215,'1080p':.529,'4k':.859},
  'seedance-2.0-mini':{'480p':.0299,'720p':.0643},'seedance-2.5-flash':{'480p':.0572,'720p':.129},
  'wan-3':{'480p':.029,'720p':.058,'1080p':.116},'wan-3-prime':{'480p':.0442,'720p':.091,'1080p':.182},'happywan':{'480p':.029,'720p':.058,'1080p':.116},'happywan-prime':{'480p':.054054,'720p':.108108,'1080p':.216216},
  'grok-imagine-video-1.5':{'480p':.032,'720p':.056,'1080p':.1},'minimax-h3':{'768p':.039,'2k':.064},'gemini-omni-1.2-flash':{'720p':.0215,'1080p':.0215,'4k':.05},
  'kling-3.0':{'720p':.1134,'1080p':.1512,'4k':.378},'kling-4.0':{'720p':.1256,'1080p':.188},'kling-4.0-flash':{'720p':.07536},'kling-4.5-preview':{'480p':.0392,'1080p':.1576},'magi-2':{'1080p':.068}}
-DURATIONS={'seedance-2.0-fast':(4,15),'seedance-2.0':(4,15),'seedance-2.5':(4,30),'seedance-2.0-mini':(4,15),'seedance-2.5-flash':(4,30),'wan-3':(2,30),'wan-3-prime':(4,30),'happywan':(2,45),'happywan-prime':(2,45),'grok-imagine-video-1.5':(1,15),'minimax-h3':(4,15),'gemini-omni-1.2-flash':(3,15),'kling-3.0':(3,15),'kling-4.0':(3,30),'kling-4.0-flash':(3,20),'kling-4.5-preview':(4,45),'magi-2':(4,30)}
+DURATIONS={'seedance-2.0-fast':(4,15),'seedance-2.0':(4,15),'seedance-2.5':(4,30),'seedance-2.6':(4,30),'seedance-2.0-mini':(4,15),'seedance-2.5-flash':(4,30),'wan-3':(2,30),'wan-3-prime':(4,30),'happywan':(2,45),'happywan-prime':(2,45),'grok-imagine-video-1.5':(1,15),'minimax-h3':(4,15),'gemini-omni-1.2-flash':(3,15),'kling-3.0':(3,15),'kling-4.0':(3,30),'kling-4.0-flash':(3,20),'kling-4.5-preview':(4,45),'magi-2':(4,30)}
 IMAGE_RATES={'gpt-image-2':.015,'gpt-image-2.5-flare':.015,'gpt-image-2.5-sunburst':.015,'gpt-image-2.6-flare':.015,'gpt-image-2.6-sunburst':.015,'nano-banana-pro':.03,'nano-banana-2':.02,'nano-banana-2.1':.02,'nano-banana-3':.02,'nano-banana-2-lite':.01,'seedream-5.0-pro':.03,'seedream-5.0-flash':.009,'seedream-5.5':.01,'grok-imagine-image-2.0':.015}
 IMAGE_PENDING=['gpt-image-2.5-flare-azure','gpt-image-2.5-sunburst-azure','gpt-image-2.6-flare-token','gpt-image-2.6-sunburst-token']
 # Shared, documented ArgoLink video catalog, checked 2026-12-16.
@@ -27,6 +28,7 @@ BASIC=['16:9','9:16','1:1']
 def caps(i,v,a,total,lo,hi,billing='output',frames=0,edit=False,ratios=None,combined=False,prompt=12000):
     return dict(reference_images=i,reference_videos=v,reference_audios=a,total=total,reference_min=lo,reference_max=hi,billing=billing,frames=frames,edit=edit,ratios=ratios or WIDE,combined_output=combined,prompt_max=prompt)
 VIDEO_CAPABILITIES={
+ 'seedance-2.6':caps(30,10,10,50,2,30,'seedance',2,True),
  'seedance-2.0-fast':caps(9,3,3,15,2,15,'seedance',2),
  'seedance-2.0':caps(9,3,3,15,2,15,'seedance',2),
  'seedance-2.0-mini':caps(9,3,3,15,2,15,'seedance',2),
@@ -45,6 +47,7 @@ VIDEO_CAPABILITIES={
  'magi-2':caps(10,5,5,20,2,30),
  'grok-imagine-video-1.5':caps(3,0,0,3,1,15,frames=2,ratios=[*BASIC,'4:3','3:4','3:2','2:3'])}
 VIDEO_INPUT_RATES={
+ 'seedance-2.6':{'720p':.129,'1080p':.318,'4k':.529},
  'seedance-2.0-fast':{'480p':.0282,'720p':.0607},'seedance-2.0':{'480p':.0367,'720p':.0792,'1080p':.194,'4k':.397},'seedance-2.0-mini':{'480p':.0179,'720p':.0386},'seedance-2.5':{'480p':.0523,'720p':.117,'1080p':.289,'4k':.479},'seedance-2.5-flash':{'480p':.0351,'720p':.0792}}
 FIRST_ONLY={m for m,c in VIDEO_CAPABILITIES.items() if not c['reference_images']}
 REF_LIMIT={m:c['reference_images'] for m,c in VIDEO_CAPABILITIES.items()}
@@ -59,7 +62,7 @@ def validate_video_settings(model,seconds,res,ratio,imgs=(),voices=(),vids=(),mo
     elif mode in ('reference','edit'):
         if mode=='edit' and (not c['edit'] or not vids):raise ValueError('Editing requires a supported model and a source video as the first video reference.')
         if mode=='edit' and model=='gemini-omni-1.2-flash' and (imgs or voices or len(vids)!=1):raise ValueError('Gemini Omni editing takes only the source video.')
-        if voices and (model.startswith('seedance-2.0') or model=='wan-3-prime') and not (imgs or vids):raise ValueError('This model requires an image or video with audio references.')
+        if voices and (model.startswith('seedance-2.0') or model in ('wan-3-prime','seedance-2.6')) and not (imgs or vids):raise ValueError('This model requires an image or video with audio references.')
         if len(imgs)>c['reference_images'] or len(voices)>c['reference_audios'] or len(vids)>c['reference_videos'] or len(imgs)+len(voices)+len(vids)>c['total']:raise ValueError(f"{model} permits {c['reference_images']} images, {c['reference_videos']} videos, {c['reference_audios']} WAV audio and {c['total']} total reference assets. Frame mode is separate.")
     else:raise ValueError('Unsupported input mode.')
     if model=='grok-imagine-video-1.5' and res=='1080p' and (mode=='frames' or (imgs and mode=='reference')):raise ValueError('Grok frame pairs and reference-image mode require 480p or 720p.')
@@ -428,14 +431,27 @@ def execute(plan,assets,folder):
         return [join(assets,plan['ratio'],out)]
     raise ValueError('Unsupported action. No changes made.')
 
-# Native Seedance 2.5 extension (ArgoLink, documented December 2026).
+# https://argolink.io/en/models/seedance-2.6 (checked 2026-12-23)
+EXTENSION_RATES={m:VIDEO_INPUT_RATES[m] for m in ('seedance-2.5','seedance-2.6')}
+
+def extension_model(previous):
+    return previous if previous in EXTENSION_RATES else 'seedance-2.5'
+
+def check_script_engine(text,model):
+    versions=re.findall(r'(?i)\bseedance[\s-]*(2\.\d+)([ -]+flash)?\b',text)
+    if any(f'seedance-{v}'!=model or flash for v,flash in versions):
+        raise ValueError('The script and engine selection disagree. Select the same supported Seedance version in both before approval.')
+
+# Legacy callers that do not specify a model use the original 2.5 rates.
 EXT_RATES=VIDEO_INPUT_RATES['seedance-2.5'].copy()
 
-def extension_estimate(input_seconds, output_seconds, resolution):
-    if not 2<=input_seconds<=30 or not 4<=output_seconds<=30 or resolution not in EXT_RATES:
+def extension_estimate(input_seconds, output_seconds, resolution, model='seedance-2.5'):
+    rates=EXTENSION_RATES.get(model,{})
+    if resolution not in rates:raise ValueError('Unsupported native extension engine or quality. Seedance 2.6 requires 720p, 1080p or 4k.')
+    if not 2<=input_seconds<=30 or not 4<=output_seconds<=30:
         raise ValueError('Extension requires 2–30 seconds of source and 4–30 seconds of new footage.')
-    billed=max(math.ceil(output_seconds*5/3),output_seconds+math.ceil(input_seconds))
-    return billed,billed*EXT_RATES[resolution]
+    billed=output_seconds+max(math.ceil(output_seconds*2/3),input_seconds if model=='seedance-2.6' else math.ceil(input_seconds))
+    return billed,billed*rates[resolution]
 
 def video_reference_estimate(paths,seconds,res,model='seedance-2.5',mode='reference'):
     c=VIDEO_CAPABILITIES[model]
@@ -453,6 +469,9 @@ def video_reference_estimate(paths,seconds,res,model='seedance-2.5',mode='refere
     if mode=='edit' and seconds!=math.ceil(durations[0]):raise ValueError('Set duration to the source video length, rounded up to whole seconds. Edits retain source length.')
     kind=c['billing'];rate=MODELS[model][res]
     if kind=='output':return rate*seconds*(2 if mode=='edit' and model=='gemini-omni-1.2-flash' else 1)
+    if model=='seedance-2.6' and mode=='edit':
+        # The edit keeps its actual length, not the rounded UI duration.
+        return (durations[0]+math.floor(durations[0])+sum(durations[1:]))*VIDEO_INPUT_RATES[model][res]
     if kind=='seedance':return (seconds+max(math.ceil(seconds*2/3),total))*VIDEO_INPUT_RATES[model][res]
     if kind=='kling':return max(2*seconds,seconds+total)*rate
     return (seconds+total)*rate
@@ -488,16 +507,16 @@ def extension_visual_durations(source, context, video_refs):
         raise ValueError('Extension source context plus visual video references must total 30 seconds or less. Reduce source context or trim visual references. Voice-only videos do not count toward this limit.')
     return durations
 
-def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True,receipt=None,video_refs=()):
+def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True,receipt=None,video_refs=(),model='seedance-2.5'):
     if direction not in {'forward','backward'} or not prompt.strip() or int(seconds)!=seconds:
         raise ValueError('Choose a direction, whole-second duration and prompt.')
     path=Path(path); d=info(path)['duration']; context=d if context_seconds is None else float(context_seconds)
     if context>d+.01: raise ValueError('Context cannot exceed original duration.')
     visual_durations=extension_visual_durations(path,context,video_refs)
-    extension_estimate(context+sum(visual_durations),seconds,res)
+    extension_estimate(context+sum(visual_durations),seconds,res,model)
     if len(refs)+len(audio_refs)+len(video_refs)+1>50:raise ValueError('At most 50 total extension references.')
     if len(refs)>30: raise ValueError('At most 30 image references.')
-    validate_voice_refs('seedance-2.5',audio_refs,refs,'reference')
+    validate_voice_refs(model,audio_refs,refs,'reference')
     with tempfile.TemporaryDirectory() as td:
         source=path
         if context<d-.01 or path.suffix.lower() not in {'.mp4','.mov'} or path.stat().st_size>100*1024*1024:
@@ -510,9 +529,9 @@ def submit_extension(key,path,prompt,seconds,res,direction='forward',context_sec
             ff(['-ss',start,'-threads','1','-i',path,'-t',min(context,29.9),'-map','0:v:0','-map','0:a:0?','-filter_threads','1','-vf','scale=trunc(iw/2)*2:trunc(ih/2)*2',*encode_args(),'-threads','1',source])
         actual_source_duration=info(source)['duration'] if source!=path else context
         extension_visual_durations(path,actual_source_duration,video_refs)
-        body={'model':'seedance-2.5','omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key)]+[argo_video_upload(v,key) for v in video_refs]}
-        if refs:body['reference_images']=[argo_upload(p,key,'seedance-2.5') for p in refs]
-        if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,'seedance-2.5') for p in audio_refs]
+        body={'model':model,'omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key,model)]+[argo_video_upload(v,key,model) for v in video_refs]}
+        if refs:body['reference_images']=[argo_upload(p,key,model) for p in refs]
+        if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
         task=api(ARGO,'/videos/generations',key,body)['request_id']
         if receipt is not None:
             receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration]+visual_durations,original_source_seconds=d,trimmed=source!=path)

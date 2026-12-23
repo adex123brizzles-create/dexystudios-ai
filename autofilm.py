@@ -70,7 +70,7 @@ def full_script_parts(raw,default,continuing=False,source=None):
         duration_line=re.search(r'(?im)^[ \t]*(?:[-*]+[ \t]*)*duration[ \t]*:[ \t]*(\d{1,3})(?:[ \t]*(?:seconds?|secs?|s)\b)?',part)
         interval=SCRIPT_RANGE.search(title);explicit=SCRIPT_DURATION.search(title)
         sec=int(duration_line[1]) if duration_line else int(interval[2])-int(interval[1]) if interval else int(explicit[1]) if explicit else default
-        if not 4<=sec<=30:raise ValueError(f'Clip {i+1}: {sec} seconds is outside Seedance 2.5’s 4–30 second range. Split the script yourself; no timings are rewritten.')
+        if not 4<=sec<=30:raise ValueError(f'Clip {i+1}: {sec} seconds is outside Seedance’s 4–30 second range. Split the script yourself; no timings are rewritten.')
         if duration_line and (interval or explicit) and sec!=(int(interval[2])-int(interval[1]) if interval else int(explicit[1])):raise ValueError(f'Clip {i+1}: conflicting supplied durations.')
         switch=re.search(r'(?i)\[\s*(NEW(?: SCENE)?|EXTEND)\s*\]|(?:[:—–-]\s*|^\s*transition\s*:\s*)(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',title)
         if not switch:switch=re.search(r'(?im)^[ \t]*transition[ \t]*:[ \t]*(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',part)
@@ -209,8 +209,9 @@ class AutoFilm:
             j['updated']=time.time();atomic(self.path(p),j)
     def settings(self,b):
         brief=string(b.get('brief'),60000,10)
-        if b.get('model',MODEL)!=MODEL or re.search(r'(?i)\bseedance\s*[- ]?2\.(?:0|6)\b',brief):
-            raise ValueError('Autonomous native video extension currently uses Seedance 2.5 only. A different engine must be integrated and tested; no silent substitution.')
+        model=b.get('model',MODEL)
+        if model not in self.e.EXTENSION_RATES:raise ValueError('Choose Seedance 2.5 or 2.6 for AutoFilm.')
+        self.e.check_script_engine(brief,model)
         input_mode=b.get('input_mode','creative_brief')
         if input_mode not in ('creative_brief','full_script'):raise ValueError('Choose Creative Brief or Full Script.')
         continuing=b.get('continue_project') is True
@@ -229,7 +230,7 @@ class AutoFilm:
         # Ignore legacy clients' retake counts, including saved values of 1 or 2.
         retakes=0;mode='scene';kind=b.get('kind','film')
         if type(duration) is not int or not 4<=duration<=3600 or kind not in ('film','ad') or mode not in ('all','scene'):raise ValueError('Choose a 4–3600 second duration and a valid production mode.')
-        if res not in ('480p','720p','1080p') or ratio not in ('16:9','9:16','1:1'):raise ValueError('Choose supported resolution and format.')
+        if res not in self.e.EXTENSION_RATES[model] or ratio not in ('16:9','9:16','1:1'):raise ValueError('Choose supported resolution and format.')
         count=len(sections) if input_mode=='full_script' else math.ceil(duration/30)
         if count>MAX_CLIPS:raise ValueError('Maximum 120 clips.')
         durations=[x['seconds'] for x in sections] if input_mode=='full_script' else [duration//count+(i<duration%count) for i in range(count)]
@@ -238,12 +239,12 @@ class AutoFilm:
         if type(cap) not in (int,float) or not math.isfinite(cap) or cap<=0 or cap>100000:raise ValueError('Enter your maximum estimated media spend in USD.')
         selected=b.get('references',[])
         if not isinstance(selected,list) or len(selected)>20 or any(not isinstance(x,str) for x in selected):raise ValueError('Invalid attached reference selection.')
-        max_costs=[max(self.e.MODELS[MODEL][res]*n,self.e.extension_estimate(20,n,res)[1]) if i or source and sections[0].get('route')=='extend' else self.e.MODELS[MODEL][res]*n for i,n in enumerate(durations)]
+        max_costs=[max(self.e.MODELS[model][res]*n,self.e.extension_estimate(20,n,res,model)[1]) if i or source and sections[0].get('route')=='extend' else self.e.MODELS[model][res]*n for i,n in enumerate(durations)]
         base=round(sum(max_costs)+MAX_ASSETS*self.e.IMAGE_RATES[IMAGE_MODEL],4)
         if cap+1e-8<base:raise ValueError(f'Budget must cover estimated first-pass media: up to ${base:.2f} including {MAX_ASSETS} reference sheets. Reduce duration or resolution.')
         crowd=re.search(r'(?i)\b(?:crowd|mob)\s+(?:of|around|approximately|about)\s+(\d{1,3})\s+(?:people|persons|adults|extras)\b',brief)
         crowd_size=int(crowd.group(1)) if crowd and 5<=int(crowd.group(1))<=200 else None
-        return dict(input_mode=input_mode,**script_data,brief=brief,crowd_size=crowd_size,kind=kind,duration=duration,durations=durations,model=MODEL,resolution=res,ratio=ratio,retakes=retakes,continuity=mode,continuity_policy='director',budget=round(float(cap),4),base_estimate=base,recommended_cap=round(base+sum(max_costs)*retakes,4),max_costs=max_costs,selected=list(dict.fromkeys(selected)),allow_reencode=b.get('allow_reencode') is True,prepare_publisher=b.get('prepare_publisher') is True and not continuing)
+        return dict(input_mode=input_mode,**script_data,brief=brief,crowd_size=crowd_size,kind=kind,duration=duration,durations=durations,model=model,resolution=res,ratio=ratio,retakes=retakes,continuity=mode,continuity_policy='director',budget=round(float(cap),4),base_estimate=base,recommended_cap=round(base+sum(max_costs)*retakes,4),max_costs=max_costs,selected=list(dict.fromkeys(selected)),allow_reencode=b.get('allow_reencode') is True,prepare_publisher=b.get('prepare_publisher') is True and not continuing)
     def catalogue(self,p,selected):
         # AutoFilm uses this project's originals only. Other project catalogues are never enumerated.
         rows=[]; seen=set()
@@ -1003,7 +1004,7 @@ class AutoFilm:
             # Each selected asset has a sheet plus at most two preserved original stills.
             assets=[a for a in j['assets'] if a['id'] in cast]
             image_count=sum(1+min(2,sum(Path(n).suffix.lower() in self.e.IMAGE for n in (a.get('source') or {}).get('files',[]))) for a in assets if not anonymous_group(a))
-            voice_count=len(candidate['speakers']);caps=self.e.VIDEO_CAPABILITIES[MODEL]
+            voice_count=len(candidate['speakers']);caps=self.e.VIDEO_CAPABILITIES[j.get('model',MODEL)]
             if image_count>caps['reference_images'] or voice_count>caps['reference_audios'] or image_count+voice_count+1>caps['total']:
                 raise ValueError(label+'exceeds model reference capacity; preserve every principal identity but stage fewer characters in the shot.')
             # Reserve enough room for the exact dialogue, continuity and locked reference
@@ -1276,7 +1277,7 @@ class AutoFilm:
                         take['visual_review']=take['review'];take['review']={'pass':False,'score':min(74,take['review']['score']),'reason':why};self.save(p,j)
                         for made in created:made.unlink(missing_ok=True)
                         return False
-                    self.e.validate_voice_refs(MODEL,[temp],['identity'],'reference')
+                    self.e.validate_voice_refs(j.get('model',MODEL),[temp],['identity'],'reference')
                     # Never overwrite an existing original or established voice.
                     if out.exists():
                         # Same task-specific WAV can exist after interruption
@@ -1339,8 +1340,8 @@ class AutoFilm:
                 for n in a['voices']:
                     if n not in voices:voices.append(n);mapping.append(a['name']+' LOCKED voice: @Audio'+str(len(voices))+' (only '+a['name']+' may speak with this voice; preserve timbre, accent, cadence and pitch, never swap voices)')
         ip=[self.s.target(p,n) for n in imgs];vp=[self.s.target(p,n) for n in voices]
-        self.e.validate_video_settings(MODEL,row['seconds'],j['resolution'],j['ratio'],ip,vp,[])
-        self.e.validate_voice_refs(MODEL,vp,ip,'reference')
+        self.e.validate_video_settings(j.get('model',MODEL),row['seconds'],j['resolution'],j['ratio'],ip,vp,[])
+        self.e.validate_voice_refs(j.get('model',MODEL),vp,ip,'reference')
         return imgs,voices,mapping,ip,vp
     def first_pass_left(self,j,index):
         return sum(cost for n,cost in enumerate(j['max_costs']) if n>index and j['scenes'][n]['state'] not in FINISHED_CLIPS)
@@ -1399,8 +1400,8 @@ class AutoFilm:
                         if self.e.info(tmp).get('audio'):raise ValueError('Continuity reference must be silent.')
                         tmp.replace(excerpt)
                     finally:tmp.unlink(missing_ok=True)
-                self.e.validate_video_settings(MODEL,row['seconds'],j['resolution'],j['ratio'],ip,vp,[excerpt])
-                estimate=self.e.video_reference_estimate([excerpt],row['seconds'],j['resolution'],MODEL)
+                self.e.validate_video_settings(j.get('model',MODEL),row['seconds'],j['resolution'],j['ratio'],ip,vp,[excerpt])
+                estimate=self.e.video_reference_estimate([excerpt],row['seconds'],j['resolution'],j.get('model',MODEL))
                 if estimate>j['max_costs'][index]+1e-7 or j['spent_estimate']+estimate+self.first_pass_left(j,index)>j['budget']+1e-7:continue
                 return dict(clip=number,source_file=old['file'],source_task=old['selected_task'],file=excerpt.name,offset=offset,seconds=self.e.info(excerpt)['duration'],estimate=estimate)
             except (ValueError,RuntimeError,OSError):continue
@@ -1451,6 +1452,7 @@ class AutoFilm:
         self.save(p,j)
         if chosen:self.s.director_note(p,'AutoFilm '+('selected' if row['state']=='done' else 'saved provisional')+' Clip '+str(row['number']+j.get('clip_start',1)-1)+' after review.',outputs=[chosen['file']],task_id=chosen['task_id'])
     def render(self,p,j):
+        model=j.get('model',MODEL)
         index=next((i for i,r in enumerate(j['scenes']) if r['state'] not in FINISHED_CLIPS),len(j['scenes']))
         if index==len(j['scenes']):
             j.update(phase='assembly',message='Joining the selected original-quality clips.');self.save(p,j);return
@@ -1517,11 +1519,11 @@ class AutoFilm:
             imgs,voices,mapping,ip,vp=self.render_refs(p,j,row)
             if source:self.s.check_current_sources(p,[source])
             context=min(20,self.e.info(self.s.target(p,source))['duration']) if source else None
-            estimate=self.e.extension_estimate(context,row['seconds'],j['resolution'])[1] if source else self.e.MODELS[MODEL][j['resolution']]*row['seconds']
+            estimate=self.e.extension_estimate(context,row['seconds'],j['resolution'],model)[1] if source else self.e.MODELS[model][j['resolution']]*row['seconds']
             visual_ref=None if source or boundary_source else self.visual_continuity_reference(p,j,row,index,ip,vp)
             if visual_ref:estimate=visual_ref['estimate']
             if boundary_source:
-                boundary=self.s.boundary_reference(p,boundary_source,MODEL,row['seconds'],j['resolution'],j['ratio'],ip,vp,int(bool(source)))
+                boundary=self.s.boundary_reference(p,boundary_source,model,row['seconds'],j['resolution'],j['ratio'],ip,vp,int(bool(source)))
                 if boundary:
                     imgs.append(boundary['file']);ip.append(self.s.target(p,boundary['file']))
                 else:row['boundary_warning']='Ending still unavailable or reference capacity full; using available locked masters without a retake.'
@@ -1565,14 +1567,14 @@ class AutoFilm:
                 return
             row['state']='submitting';j['message']='Submitting Clip '+str(row['number'])+' / '+str(len(j['scenes']));self.reserve(p,j,'video',estimate)
             receipt={}
-            if source:tid=self.e.submit_extension(self.s.KEYS['argo'],self.s.target(p,source),prompt,row['seconds'],j['resolution'],'forward',context,ip,vp,True,receipt=receipt)
-            elif visual_ref:tid=self.e.submit(self.s.KEYS['argo'],MODEL,prompt,row['seconds'],j['resolution'],j['ratio'],ip,'reference',vp,video_refs=[self.s.target(p,visual_ref['file'])],receipt=receipt)
-            else:tid=self.e.submit(self.s.KEYS['argo'],MODEL,prompt,row['seconds'],j['resolution'],j['ratio'],ip,'reference',vp,receipt=receipt)
+            if source:tid=self.e.submit_extension(self.s.KEYS['argo'],self.s.target(p,source),prompt,row['seconds'],j['resolution'],'forward',context,ip,vp,True,receipt=receipt,model=model)
+            elif visual_ref:tid=self.e.submit(self.s.KEYS['argo'],model,prompt,row['seconds'],j['resolution'],j['ratio'],ip,'reference',vp,video_refs=[self.s.target(p,visual_ref['file'])],receipt=receipt)
+            else:tid=self.e.submit(self.s.KEYS['argo'],model,prompt,row['seconds'],j['resolution'],j['ratio'],ip,'reference',vp,receipt=receipt)
             self.e.job_path(tid)
-            plan={'action':'extend' if source else 'video','model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'input_mode':'reference','prompt':prompt}
+            plan={'action':'extend' if source else 'video','model':model,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'input_mode':'reference','prompt':prompt}
             if source:plan.update(source=source,direction='forward',context=context)
             if visual_ref:plan.update(visual_sources=[visual_ref['source_file']],reference_video_seconds=visual_ref['seconds'])
-            record={'task_id':tid,'submitted_at':time.time(),'model':MODEL,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number']+j.get('clip_start',1)-1,'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices+([visual_ref['file']] if visual_ref else []),prompt),'submission_receipt':receipt}
+            record={'task_id':tid,'submitted_at':time.time(),'model':model,'seconds':row['seconds'],'resolution':j['resolution'],'ratio':j['ratio'],'estimated_usd':estimate,'prompt':prompt,'kind':'extension' if source else 'generation','clip_number':row['number']+j.get('clip_start',1)-1,'autofilm_id':j['id'],'production':self.s.production_snapshot(plan,imgs+voices+([visual_ref['file']] if visual_ref else []),prompt),'submission_receipt':receipt}
             if source:record.update(source=source,direction='forward',context_seconds=context,new_seconds=row['seconds'])
             if visual_ref:record['continuity_reference']=visual_ref
             if boundary:record['boundary_reference']=boundary
