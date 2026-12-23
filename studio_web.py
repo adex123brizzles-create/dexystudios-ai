@@ -4712,7 +4712,8 @@ class Handler(BaseHTTPRequestHandler):
         data=json.dumps(obj,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(data)
     def jsonbody(self):
         n=int(self.headers.get('Content-Length','0'))
-        limit=512*1024 if urlsplit(self.path).path in ('/studio-api/chat','/studio-api/chat-run') else 256*1024
+        route=urlsplit(self.path).path
+        limit=2*1024*1024 if route in ('/studio-api/autofilm/preview','/studio-api/autofilm/start') else 512*1024 if route in ('/studio-api/chat','/studio-api/chat-run') else 256*1024
         if n<1 or n>limit or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Invalid request body or request too large.')
         x=json.loads(self.rfile.read(n));
         if not isinstance(x,dict):raise ValueError('Invalid request.')
