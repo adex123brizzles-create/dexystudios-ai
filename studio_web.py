@@ -3427,6 +3427,10 @@ def remove_proposal_reference(p,plan,body):
         draft['images']=[x for i,x in enumerate(draft.get('images',[])) if i!=planned_index]
     else:
         draft['references']=[n for n in draft.get('references',[]) if n!=name]
+        # An explicit operator removal is a deliberate per-proposal override,
+        # not a deletion of a verified voice or a change to the character profile.
+        if ref['kind']=='audio' and isinstance(draft.get('required_voice_files'),dict):
+            draft['required_voice_files']={a:n for a,n in draft['required_voice_files'].items() if n!=name}
         draft['visual_sources']=[n for n in draft.get('visual_sources',[]) if n!=name]
         # Removing a reference from this production must also remove it from
         # any planned image generation which would otherwise still submit it.
@@ -3452,6 +3456,51 @@ def remove_proposal_reference(p,plan,body):
     result['message']='Removed '+ref['label']+' from this render only. Other references are retained and their labels are updated; original Library files and character profiles are unchanged. Review the updated prompt and estimate before generating.'
     return result
 
+
+def add_proposal_references(p,plan,b):
+    names=b.get('files')
+    if not isinstance(names,list) or not names or len(names)>70 or any(not isinstance(n,str) for n in names):raise ValueError('Choose project reference files.')
+    if plan.get('input_mode') in ('first','frames'):raise ValueError('This model requires exact first/last frames. Replace the existing frame instead.')
+    draft=proposal_draft(plan,b)
+    old_rows=reference_mapping(plan)
+    added=[]
+    for n in names:
+        path=target(p,n)
+        if path.name==plan.get('source'):raise ValueError('The extension source is already included.')
+        if path.name in draft['references'] or path.name in added:continue
+        if plan['action']=='image' and path.suffix.lower() not in e.IMAGE:raise ValueError('Image proposals accept still pictures only.')
+        added.append(path.name)
+    if not added:raise ValueError('Those references are already attached.')
+    draft['references']=list(draft['references'])+added
+    if plan['action']=='image':
+        draft['images']=[dict(x,references=list(dict.fromkeys(x.get('references',[])+added))) for x in draft.get('images',[])]
+    if plan['action']=='extend':
+        draft['visual_sources']=list(dict.fromkeys(draft.get('visual_sources',[])+[n for n in added if Path(n).suffix.lower() in e.VIDEO]))
+    result=edited_proposal(p,draft,{})
+    # Adding a still shifts the numbering of planned generated images, but
+    # never change which existing image, video or voice a prompt token denotes.
+    rows=reference_mapping(result)
+    pairs=[]
+    for old in old_rows:
+        matches=[new for new in rows if (new['name'],new['kind'])==(old['name'],old['kind'])]
+        if len(matches)!=1:raise ValueError('The reference mapping changed unexpectedly. Existing proposal retained.')
+        pairs.append((old['label'],matches[0]['label']))
+    result['prompt']=remap_reference_tokens(result['prompt'],pairs)
+    if result['action']!='image' and len(proposal_prompt(result))>e.VIDEO_CAPABILITIES[result['model']]['prompt_max']:raise ValueError('The additional reference mapping exceeds the model prompt limit.')
+    result['message']='Added '+str(len(added))+' reference(s) to this proposal only. Review their roles, prompt and estimate before approving. No media submitted.'
+    return result
+
+def copy_proposal_for_edit(p,history,b):
+    index=b.get('index')
+    if type(index) is not int or not 0<=index<len(history):raise ValueError('Select a saved proposal.')
+    entry=history[index]
+    old=entry.get('proposal') or entry.get('approved_proposal')
+    if not isinstance(old,dict) or old.get('action') not in ('video','extend','image'):raise ValueError('No editable production proposal found.')
+    if any(entry[0]==p.name and entry[1].get('action') in ('video','extend','image') and time.time()-entry[3]<=3600 for entry in PENDING.values()) and b.get('replace_review') is not True:
+        raise ValueError('An active draft already exists. Confirm replacing that draft or edit it instead.')
+    result=edited_proposal(p,old,{})
+    result['message']='Copied the saved proposal into a new editable review. Historical submitted references, footage and approvals are unchanged. No media submitted.'
+    return result
 
 def replace_proposal_reference(p,plan,b):
     rows=reference_mapping(plan)
@@ -5253,6 +5302,14 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('A current production proposal already exists. Refresh the project.')
                     result=edited_proposal(p,history[index]['proposal'],{})
                     result['message']='Saved proposal reopened. Review the render settings and cost before generating.'
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
+                if u.path=='/studio-api/copy-proposal-for-edit':
+                    if p.name in ACTIVE:raise ValueError('Pause or end the active production before creating a new proposal.')
+                    result=copy_proposal_for_edit(p,e.read_chat(p),b)
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
+                if u.path=='/studio-api/add-proposal-references':
+                    if p.name in ACTIVE:raise ValueError('Pause or end the active production before editing a proposal.')
+                    old=get_proposal(p,b.get('token'));result=add_proposal_references(p,old,b)
                     append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/replace-proposal-reference':
                     old=get_proposal(p,b.get('token'));result=replace_proposal_reference(p,old,b)
