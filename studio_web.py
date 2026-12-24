@@ -3725,6 +3725,48 @@ class DetachedChat:
         emit.stage=stage;emit.buffered=True
         return emit
 
+def automation_resume_command(b):
+    """Exact operator commands only; never infer approval from a screenplay."""
+    return b.get('mode')=='director' and isinstance(b.get('text'),str) and bool(re.fullmatch(
+        r'(?i)\s*(?:please\s+)?(?:resume(?:\s+(?:the\s+)?(?:automation|production|director|movie))?|continue\s+(?:the\s+)?(?:automation|production|director|movie))(?:\s+please)?[.!]?\s*',b['text']))
+
+def resume_saved_automation(p,command):
+    """Resume only an already-approved, project-local job. No model or new plan."""
+    with LOCK:
+        numbered=production_read(p);auto=AUTOFILM.read(p)
+        numbered=numbered if numbered and numbered.get('state') not in af.TERMINAL else None
+        auto=auto if auto and auto.get('state') not in af.TERMINAL else None
+        if numbered and auto:
+            message='Two unfinished production queues exist in this project. Open Production and resolve the conflict before resuming; nothing was submitted.'
+        elif not numbered and not auto:
+            message='There is no unfinished approved automation in this project. If planning was interrupted, type Auto-continue to recover the saved planning batches, then review and approve the plan. No media submitted.'
+        else:
+            job=numbered or auto;kind='production' if numbered else 'autofilm'
+            state=job['state'];identifier=job['id']
+            if state in PRODUCTION_STATES or state=='running' or p.name in ACTIVE:
+                message='This project’s automation is already running or finishing its current clip. No second worker or duplicate submission was started.'
+            elif p.name in CHAT_ACTIVE:
+                message='The Director is still handling another request. Wait for it to finish, then type Continue automation again.'
+            elif state=='uncertain' and (numbered or (job.get('inflight') or {}).get('kind') not in ('planning','review')):
+                message='Automation is paused because a provider media submission is unresolved. Reconcile the task with the provider before resuming; no duplicate submission was started.'
+            elif state not in ('paused','assembly_failed','uncertain'):
+                message='This automation needs attention before it can continue. Open its production status to review the error; no retry or extra cost was approved.'
+            else:
+                try:
+                    result=production_action(p,'resume',{'id':identifier}) if numbered else AUTOFILM.action(p,'resume',{'id':identifier})
+                    if result.get('state')=='paused':
+                        message='Automation remains safely paused. '+str(result.get('error') or 'Review its status and resolve the blocker before resuming.')
+                    else:
+                        rows=result.get('scenes',[])
+                        next_row=next((r for r in rows if r.get('state') not in ('done','accepted','approved')),None)
+                        number=next_row.get('number') if next_row else None
+                        message='Automation resumed from '+(f'Clip {number}' if numbered and number is not None else 'the first unfinished step')+'. Existing progress, provider task IDs, references and the approved budget are retained.'
+                except (ValueError,RuntimeError) as ex:
+                    message='Automation could not resume: '+error_text(ex)
+        item={'role':'assistant','text':message,'automation_control':True}
+        append_chat_items(p,[{'role':'user','text':command.strip(),'attachments':[]},item])
+        return {'ok':True,'chat_reply':item,'keep_references':True}
+
 def start_chat_run(p,b):
     require_project_identity(p,b)
     import hashlib
@@ -3734,6 +3776,14 @@ def start_chat_run(p,b):
     if path.exists():
         saved=json.loads(path.read_text(encoding='utf-8'))
         if saved.get('fingerprint')!=fingerprint:raise ValueError('Request identifier was already used for a different message.')
+        return chat_run_status(p,ident)
+    if automation_resume_command(b):
+        # Record a durable receipt before issuing the resume. The existing job
+        # and worker lock make repeated operator commands safe.
+        chat_run_write(path,{'state':'running','fingerprint':fingerprint})
+        result=resume_saved_automation(p,b['text'])
+        final={'state':'final','fingerprint':fingerprint,'result':result,'status':200}
+        chat_run_write(path,final)
         return chat_run_status(p,ident)
     if p.name in CHAT_ACTIVE or (p.name in ACTIVE and not (b.get('reply_only') is True and b.get('mode')=='director')):raise ValueError('Director is still working in this project. Wait or refresh before retrying.')
     validate_chat_message(b)
@@ -4911,7 +4961,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.20';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.21';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -4953,7 +5003,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.20'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.21'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
@@ -5495,6 +5545,8 @@ class Handler(BaseHTTPRequestHandler):
                     if action in ('start','resume','retry') and auto and auto['state'] not in af.TERMINAL:raise ValueError('Complete or end AutoFilm first.')
                     result=production_action(p,action,b)
                     return self.reply(result if action=='preview' else {'job':result})
+                if u.path=='/studio-api/chat' and automation_resume_command(b):
+                    return self.reply(resume_saved_automation(p,b['text']))
                 if p.name in CHAT_ACTIVE:raise ValueError('Director is still working in this project. Wait or refresh before retrying.')
                 if u.path=='/studio-api/rename-project':
                     return self.reply({'project':rename_project(p,b.get('name'))})
