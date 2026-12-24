@@ -1306,6 +1306,37 @@ def save_bulk_take_reviews(p,rows):
         tmp.write_text(json.dumps(review,ensure_ascii=False),encoding='utf-8');tmp.replace(p/'take_reviews.json')
     finally:tmp.unlink(missing_ok=True)
 
+def approve_single_takes(p,number=None):
+    """Select only an unreviewed, saved, unambiguous numbered take.
+
+    Count every recorded take (including rejected/missing ones), never change
+    an existing selection, and persist the batch atomically. No provider calls.
+    Caller holds LOCK, including the autonomous save path.
+    """
+    groups={}
+    for row in take_options(p,number):groups.setdefault(row['clip_number'],[]).append(row)
+    selected=[];multiple=[];unavailable=[];already=[];review=take_reviews(p)
+    for n,rows in sorted(groups.items()):
+        if len(rows)!=1:multiple.append(n);continue
+        row=rows[0]
+        if str(n) in review['approved']:
+            already.append(n);continue
+        if not row['file'] or row['review_status']!='unreviewed':
+            unavailable.append(n);continue
+        if target(p,row['file']).stat().st_size<=0:
+            unavailable.append(n);continue
+        selected.append(row)
+    if selected:save_bulk_take_reviews(p,selected)
+    return {'approved':[row['clip_number'] for row in selected],
+            'multiple':multiple,'unavailable':unavailable,'already_approved':already}
+
+def single_take_approval_message(result):
+    lines=[f"**Approved {len(result['approved'])} single take(s).**"]
+    for key,label in (('approved','Newly approved'),('multiple','Multiple recorded takes — choose manually'),('unavailable','Missing or previously reviewed — unchanged'),('already_approved','Already approved — unchanged')):
+        if result[key]:lines.append(label+': '+', '.join(map(str,result[key]))+'.')
+    lines.append('No videos were changed, generated or stitched. Existing approvals are preserved.')
+    return '\n\n'.join(lines)
+
 def register_local_take(p,number,name):
     if type(number) is not int or not 1<=number<=9999:raise ValueError('Enter a clip number from 1 to 9999.')
     path=target(p,name)
@@ -5002,6 +5033,11 @@ def production_worker(p,ident):
                 job=production_read(p);row=job['scenes'][i]
                 production_record(p,dict(record,saved=path.name,**({'extension':path.name} if record['kind']=='extension' else {}),provider_usage=provider_usage(status)))
                 row.update(state='done',file=path.name,progress=100);job.update(state='queued',error=None);production_write(p,job)
+                if job.get('director_auto'):
+                    try:approve_single_takes(p,row['number'])
+                    except (OSError,ValueError) as ex:
+                        # Approval metadata must not interrupt a saved generation.
+                        director_note(p,'Single-take approval could not be saved: '+error_text(ex)+'. Use Takes to approve it later.')
                 director_note(p,f'Clip {row["number"]} saved.'+(' Fresh continuity shot to prevent repeated extension drift.' if row.get('quality_reset') else '')+' Continuing the authorised sequence.',outputs=[path.name],task_id=tid)
     except Exception as ex:
         with LOCK:
@@ -5284,6 +5320,13 @@ class Handler(BaseHTTPRequestHandler):
             item={'role':'assistant','text':answer[:11600]+'\n\nProduction is still running; this reply does not change its queue or submit media.'}
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+        if mode=='director' and not names and not any(b.get(k) for k in ('reply_only','attachments_only','production_mode','creative_workflow')) and re.fullmatch(r'\s*(?:please\s+)?(?:i\s+)?approve\s+all\s+(?:the\s+)?single\s+takes(?:\s+please)?[.!]?\s*',command,re.I):
+            with LOCK:
+                if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                result=approve_single_takes(p)
+                item={'role':'assistant','text':single_take_approval_message(result),'take_review_list':True}
+                append_chat_items(p,[{'role':'user','text':command,'attachments':[]},item])
+            return self.reply({'ok':True,'chat_reply':item})
         # Treat voice recovery as an explicit audio operation before any
         # auto-continue, extension, take-management, or text-planning branch.
         # This also works in local/manual chat for named extraction requests.
@@ -5797,6 +5840,12 @@ class Handler(BaseHTTPRequestHandler):
                     if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                     if b.get('confirm') is not True:raise ValueError('Confirm the clip label.')
                     tid=register_local_take(p,b.get('clip_number'),b.get('file'));return self.reply({'ok':True,'task':tid})
+                if u.path=='/studio-api/approve-single-takes':
+                    if p.name in ACTIVE or p.name in CHAT_ACTIVE:raise ValueError('Wait for the current production workflow.')
+                    if b.get('confirm') is not True:raise ValueError('Confirm approval of single takes.')
+                    result=approve_single_takes(p)
+                    append(p,{'role':'assistant','text':single_take_approval_message(result)})
+                    return self.reply({'ok':True,**result})
                 if u.path=='/studio-api/take-review':
                     if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                     if b.get('confirm') is not True:raise ValueError('Confirm the take decision.')
@@ -5981,4 +6030,5 @@ if __name__=='__main__':
         # The default five-connection listen queue is too small for mobile browsers.
         request_queue_size=128
     StudioHTTPServer(('127.0.0.1',8502),Handler).serve_forever()
+
 
