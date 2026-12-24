@@ -32,6 +32,31 @@ class AwarenessTests(unittest.TestCase):
         self.assertEqual(status['next_step']['clip'],9);self.assertFalse(status['next_step']['within_wallet'])
         self.assertIn('Insufficient',s.status_message(status))
         self.assertTrue(s.approved_selection(self.p,8,11)[1])
+    def test_automation_boundary_does_not_require_manual_approval(self):
+        source=self.take(80,'source80',approve=False)
+        self.take(81,'approved81',source)
+        s.production_write(self.p,{'id':'auto','state':'rendering','director_auto':True,'source':source,'scenes':[{'number':81,'state':'pending'},{'number':82,'state':'pending'}]})
+        rows=self.map()
+        self.assertEqual(rows[80]['state'],'selected')
+        self.assertIn('automation source',rows[80]['selection'])
+        self.assertEqual(rows[81]['state'],'selected')
+        self.assertNotIn('80',s.take_reviews(self.p)['approved'])
+    def test_reuse_approved_clip_preserves_alternate_task_and_spend(self):
+        source=self.take(80,'source80',approve=False)
+        name=self.take(81,'approved81',source)
+        job={'id':'auto','state':'rendering','director_auto':True,'source':source,'spent_estimate':2.66,'scenes':[{'number':81,'state':'rendering','task_id':'duplicate81','estimate':2.63},{'number':82,'state':'pending'}]}
+        s.production_write(self.p,job)
+        with patch.object(s.e,'info',return_value={'duration':30}):
+            self.assertTrue(s.production_reuse_saved_take(self.p,job,0))
+        self.assertEqual(job['scenes'][0]['file'],name)
+        self.assertEqual(job['scenes'][0]['task_id'],'approved81')
+        self.assertEqual(job['scenes'][0]['alternate_tasks'][0]['task_id'],'duplicate81')
+        self.assertEqual(job['spent_estimate'],2.66)
+        self.assertEqual(job['scenes'][1]['state'],'pending')
+    def test_never_switch_already_submitted_child(self):
+        self.take(81,'approved81')
+        job={'director_auto':True,'state':'rendering','scenes':[{'number':81,'state':'done','task_id':'duplicate81'},{'number':82,'state':'rendering','task_id':'task82'}]}
+        self.assertFalse(s.production_reuse_saved_take(self.p,job,0))
     def test_missing_gap_not_invented_start(self):
         self.take(7,'seven');self.take(9,'nine')
         rows=self.map();self.assertEqual(set(rows),{7,8,9});self.assertEqual(rows[8]['state'],'missing')

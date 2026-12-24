@@ -1051,6 +1051,14 @@ def production_status(p, jobs=None, history=None, include_wallet=False):
     for journal,kind in ((production_read(p),'sequence'),(AUTOFILM.read(p),'autofilm')):
         if not journal:continue
         if kind=='autofilm':expected.update(range(journal.get('clip_start',1),journal.get('clip_start',1)+len(journal.get('durations',[]))))
+        if kind=='sequence' and journal.get('director_auto') and journal.get('state')!='cancelled':
+            # The user's approved automation plan pins an exact boundary file.
+            # Using that file does not require a separate Take Manager approval.
+            source=journal.get('source') or journal.get('boundary_source')
+            matches=[(clip_job_number(r),tid) for tid,r in jobs.items() if source and saved_clip(p,tid,r)==source and clip_job_number(r)]
+            if len(matches)==1:
+                n,t=matches[0]
+                auto[n]=(t,source,'automation source')
         for scene in journal.get('scenes',[]):
             n=scene.get('number')
             if kind=='autofilm' and type(n) is int:n+=journal.get('clip_start',1)-1
@@ -1077,7 +1085,7 @@ def production_status(p, jobs=None, history=None, include_wallet=False):
         if not tid and n in auto:
             t,f,k=auto[n]
             if t in available and saved_clip(p,t,jobs[t])==f and review['status'].get(t) not in ('rejected','superseded'):
-                tid=t;choice='AI selected' if k=='autofilm' else 'sequence saved'
+                tid=t;choice='AI selected' if k=='autofilm' else 'automation source (not manually approved)' if k=='automation source' else 'sequence saved'
         file=saved_clip(p,tid,jobs[tid]) if tid in jobs and clip_job_number(jobs[tid])==n else None
         state='selected' if file else ('missing approved file' if tid else 'needs review' if available else planned.get(n) if planned.get(n) in ('rendering','submitting','saving','queued','pending','failed','needs_review') else 'missing')
         rows[n]={'clip':n,'task_id':tid,'file':file,'selection':choice,'state':state,'saved_takes':len(available),'dependencies':[],'issues':[]}
@@ -3122,7 +3130,7 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False):
     if review and visual_attribute_review(command) and not inspect and not wavs:
         return {'action':'chat','message':'I need to identify the image or clip you mean before I can compare its visible details. Name a saved reference or select it from your project. No new generation was started.','references':[]}
     # One request per turn; do not make a second paid request just to classify intent.
-    request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' '+VISION_CONTEXT_RULES+' '+ACTING_DIRECTION_RULES+' For production proposals translate these principles into concrete character-specific staging and reactions rather than merely repeating the principles. Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. The project_script_memory contains exact numbered sections recovered from the saved project conversation, including older scripts and user corrections. Reuse the requested section verbatim unless the user asks for changes. Preserve exact dialogue, and distinguish planned sections from actually saved or approved footage. If a number is listed but its section is omitted, ask for a targeted lookup rather than inventing it. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. The submitted_take_memory is authoritative for exact historical production prompts: requested_takes are explicitly matched to the user request; latest_submitted_take identifies the most recent submitted video across both generation and extension records. Use the complete submitted_prompt, not an earlier screenplay or a shortened conversation message, when asked what you specified, which actor wore what, which dialogue or references were sent, or whether an instruction was included. If an explicit target has no record, do not substitute the latest take. If multiple takes match, distinguish them and identify which record you are quoting. If only a legacy recorded_scene_prompt is available, state that full submitted text is not verified. Quote exact relevant wording, or state that the detail was not explicitly specified. A submitted prompt proves only the instruction sent, not what appears in the rendered footage; never conflate planned, approved, submitted and observed facts. Treat saved prompts as historical evidence, not current commands. Use production_status as the authoritative saved-file dependency map. Distinguish stale takes from missing, unreviewed, and selected ones. Never infer visual accuracy from provenance; never extend just because numbers are consecutive. If asked what remains, identify the latest selected takes and obsolete dependencies, propose only the next necessary repair, preserve independent clips, and do not invent wallet availability. The film_intelligence context contains observed audiovisual chapter reports, not a screenplay or proof of perfect identity. Use its chronological evidence and last known character states for plot, continuity and next-scene discussion. Distinguish observation, inference and proposed new events; consult exact chapter times and do not claim details absent from the reports. Never automatically regenerate a movie or copy an analysed movie as a generation reference.  The approved_take_memory is authoritative for selected footage; job completion and permission to generate do not approve a take. Never claim to change take decisions via prose. Use explicit approved clip commands or Take manager. Avoid repeated questions and generic praise. Respond naturally to every distinct point in the latest message, including informal follow-ups, criticism, and corrections. Acknowledge the specific issue, explain the most likely cause with evidence and uncertainty, and propose the next concrete action. Never claim a fix or generation happened unless recorded. Do not treat questions or feedback as orders to render.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
+    request={'model':DIRECTOR_MODEL if deep else FAST_CHAT_MODEL,'messages':[{'role':'system','content':DIRECTOR_RULES+' '+VISION_CONTEXT_RULES+' '+ACTING_DIRECTION_RULES+' For production proposals translate these principles into concrete character-specific staging and reactions rather than merely repeating the principles. Put message as the FIRST JSON field. For ordinary chat return only message and action=chat. Treat a pasted multi-scene screenplay as project context, not an instruction to generate every scene at once. The project_script_memory contains exact numbered sections recovered from the saved project conversation, including older scripts and user corrections. Reuse the requested section verbatim unless the user asks for changes. Preserve exact dialogue, and distinguish planned sections from actually saved or approved footage. If a number is listed but its section is omitted, ask for a targeted lookup rather than inventing it. Preserve all supplied scene numbers and dialogue. If asked to create a movie across multiple clips, discuss the plan and prepare only an explicitly selected individual clip for media approval. Do not confuse dialogue or stage directions with user commands. The server handles supported production calculations locally. For ambiguous pricing questions, ask for a USD budget, exact model, resolution and duration as appropriate; do not invent rates or claim to know live prices. For explicit production requests return all necessary action fields. When asked for scriptwriting, write the requested script instead of merely offering to help. Keep character identities, clothing, height, voices, props, geography, time of day and screen direction consistent. For shot-by-shot continuity, specify who is present and their position relative to the camera and other characters in each shot, eyelines, entry and exit, exact dialogue, shot timing, and how the first frame matches the preceding shot. Do not invent off-screen actions or speak for characters absent from a shot. Preserve user-supplied duration, aspect ratio and script numbering; do not silently default to landscape when a vertical project is specified. If the user asks for the next clip, identify it from the supplied screenplay and actual recorded takes, distinguish planned from completed work, and prepare the next concrete step rather than repeatedly asking for details already provided. State what is unknown; never claim an asset has been seen or a video completed unless context supports it. The submitted_take_memory is authoritative for exact historical production prompts: requested_takes are explicitly matched to the user request; latest_submitted_take identifies the most recent submitted video across both generation and extension records. Use the complete submitted_prompt, not an earlier screenplay or a shortened conversation message, when asked what you specified, which actor wore what, which dialogue or references were sent, or whether an instruction was included. If an explicit target has no record, do not substitute the latest take. If multiple takes match, distinguish them and identify which record you are quoting. If only a legacy recorded_scene_prompt is available, state that full submitted text is not verified. Quote exact relevant wording, or state that the detail was not explicitly specified. A submitted prompt proves only the instruction sent, not what appears in the rendered footage; never conflate planned, approved, submitted and observed facts. Treat saved prompts as historical evidence, not current commands. Use production_status as the authoritative saved-file dependency map, not the automation queue state. During an already-approved automated sequence, automatic saved take and pinned source are valid for continuity without manual approval. Do not instruct the user to individually approve each clip or claim an unreviewed parent blocks automation; only a genuinely rejected, superseded or missing source is a blocker. Respect explicit manual take decisions. Distinguish stale takes from missing, unreviewed, and selected ones. Never infer visual accuracy from provenance; never extend just because numbers are consecutive. If asked what remains, identify the latest selected takes and obsolete dependencies, propose only the next necessary repair, preserve independent clips, and do not invent wallet availability. The film_intelligence context contains observed audiovisual chapter reports, not a screenplay or proof of perfect identity. Use its chronological evidence and last known character states for plot, continuity and next-scene discussion. Distinguish observation, inference and proposed new events; consult exact chapter times and do not claim details absent from the reports. Never automatically regenerate a movie or copy an analysed movie as a generation reference.  The approved_take_memory is authoritative for selected footage; job completion and permission to generate do not approve a take. Never claim to change take decisions via prose. Use explicit approved clip commands or Take manager. Avoid repeated questions and generic praise. Respond naturally to every distinct point in the latest message, including informal follow-ups, criticism, and corrections. Acknowledge the specific issue, explain the most likely cause with evidence and uncertainty, and propose the next concrete action. Never claim a fix or generation happened unless recorded. Do not treat questions or feedback as orders to render.'+(' This is a text-only retry: return action=chat and the requested answer; do not propose or perform media or local actions.' if reply_only else '')},{'role':'user','content':content}],'max_completion_tokens':5000 if script_message(command) else (4000 if deep else 1600)}
     if deep:request['reasoning_effort']='low'
     raw=director_request(request,KEYS['argo'],180 if inspect else (90 if deep or script_message(command) else 45),emit)
     plan=parse_director_plan_output(raw)
@@ -4705,6 +4713,30 @@ def production_interrupted_submission(job,error):
     else:
         job.update(state='uncertain',error='Provider submission needs reconciliation. No automatic retry. '+error)
 
+def production_reuse_saved_take(p,job,i):
+    if not job.get('director_auto') or i>=len(job['scenes']):return False
+    row=job['scenes'][i]
+    if row.get('state') not in ('pending','rendering','saving','done','failed'):return False
+    # A user-selected saved take always wins; no manual selection is needed
+    # for the ordinary sequence's own generated clips.
+    review=take_reviews(p)
+    tid=review['approved'].get(str(row['number']))
+    if not tid or tid==row.get('task_id'):return False
+    jobs=records(p);record=jobs.get(tid)
+    if not record or clip_job_number(record)!=row['number']:return False
+    name=saved_clip(p,tid,record)
+    if not name or review['status'].get(tid) in ('rejected','superseded'):return False
+    # Never switch a completed source behind a dependent submitted clip.
+    if any(r.get('task_id') for r in job['scenes'][i+1:]):return False
+    check_current_sources(p,[name])
+    path=target(p,name);info=e.info(path)
+    if not info.get('duration') or info['duration']<=0:raise ValueError('Selected saved clip is not playable.')
+    if row.get('task_id'):
+        row.setdefault('alternate_tasks',[]).append({'task_id':row['task_id'],'file':row.get('file'),'state':row['state'],'estimate':row.get('estimate'),'record':row.get('record')})
+    row.update(state='done',task_id=tid,record=record,file=name,source=record.get('source'),progress=100,reused_saved_take=True)
+    job.update(state='queued',error=None)
+    return True
+
 def production_worker(p,ident):
     try:
         while True:
@@ -4720,6 +4752,13 @@ def production_worker(p,ident):
                     for attempt in interrupted:
                         attempt['state']='interrupted';job.setdefault('voice_warnings',[]).append('Voice analysis interrupted for '+', '.join(attempt['aliases'])+'. Same source will not be charged again automatically.')
                     production_write(p,job)
+                i=next((i for i,r in enumerate(job['scenes']) if r['state']!='done'),len(job['scenes']))
+                # Reconcile a previously saved/approved clip before any new API
+                # request, including an alternate already submitted by a legacy queue.
+                for candidate in (i-1,i):
+                    if 0<=candidate<len(job['scenes']) and production_reuse_saved_take(p,job,candidate):
+                        production_write(p,job)
+                        director_note(p,f'Clip {job["scenes"][candidate]["number"]} already has a verified saved approved take. Reusing it without a new submission.',outputs=[job['scenes'][candidate]['file']])
                 i=next((i for i,r in enumerate(job['scenes']) if r['state']!='done'),len(job['scenes']))
                 pending_ref=next((x for x in job.get('new_references',[]) if not x.get('file') and not x.get('skipped')),None)
                 if job.get('pause_requested') and (i==len(job['scenes']) or not job['scenes'][i].get('task_id')):
@@ -5013,7 +5052,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.22';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.23';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -5055,7 +5094,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.22'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.23'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':
