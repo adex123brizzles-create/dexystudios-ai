@@ -10,8 +10,10 @@ MODEL='seedance-2.5'
 IMAGE_MODEL='gpt-image-2'
 MAX_ASSETS=12
 MAX_CLIPS=120
-MAX_FULL_SCRIPT_CLIPS=150
-MAX_FULL_SCRIPT_CHARS=350000
+MAX_FULL_SCRIPT_CLIPS=200
+MAX_FULL_SCRIPT_CHARS=1400000
+CAST_BATCH_CHARS=24000
+CAST_BATCH_CLIPS=12
 SCENE_BATCH=2
 ACTIVE_STATES={'running'}
 TERMINAL={'done','cancelled'}
@@ -60,6 +62,12 @@ def full_script_parts(raw,default,continuing=False,source=None):
     first=int(heads[0][1]) if continuing else 1
     if first<1 or [int(m[1]) for m in heads]!=list(range(first,first+len(heads))):raise ValueError('Use consecutive CLIP headings; new movies start at Clip 1, continuations start at the next original clip number.')
     preamble=raw[:heads[0].start()].strip()
+    declared_start=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*STARTING CLIP[ \t]*:[ \t]*(\d+)\b',preamble)
+    declared_end=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*FINAL CLIP[ \t]*:[ \t]*(\d+)\b',preamble)
+    declared_count=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*TOTAL NEW CLIPS[ \t]*:[ \t]*(\d+)\b',preamble)
+    if declared_start and int(declared_start[1])!=first:raise ValueError(f'Screenplay declares starting Clip {declared_start[1]} but begins at Clip {first}. No media submitted.')
+    if declared_end and int(declared_end[1])!=first+len(heads)-1:raise ValueError(f'Screenplay declares final Clip {declared_end[1]} but received through Clip {first+len(heads)-1}. Paste the complete original. No media submitted.')
+    if declared_count and int(declared_count[1])!=len(heads):raise ValueError(f'Screenplay declares {declared_count[1]} new clips but received {len(heads)}. Paste the complete original. No media submitted.')
     if len(preamble)>6500:raise ValueError('Shared script instructions exceed 6,500 characters. Shorten them without changing your story.')
     rows=[];assembly=''
     for i,m in enumerate(heads):
@@ -68,12 +76,12 @@ def full_script_parts(raw,default,continuing=False,source=None):
             tail=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*(?:FINAL ASSEMBLY|ASSEMBLY INSTRUCTIONS)\s*:',part)
             if tail:assembly=part[tail.start():];part=part[:tail.start()].rstrip()
         title=part.splitlines()[0]
-        if len(part)<25 or len(part)>6500:raise ValueError(f'Clip {i+1}: supply complete scene directions (25–6,500 characters).')
+        if len(part)<25 or len(part)>6500:raise ValueError(f'Clip {first+i}: supply complete scene directions (25–6,500 characters).')
         duration_line=re.search(r'(?im)^[ \t]*(?:[-*]+[ \t]*)*duration[ \t]*:[ \t]*(\d{1,3})(?:[ \t]*(?:seconds?|secs?|s)\b)?',part)
         interval=SCRIPT_RANGE.search(title);explicit=SCRIPT_DURATION.search(title)
         sec=int(duration_line[1]) if duration_line else int(interval[2])-int(interval[1]) if interval else int(explicit[1]) if explicit else default
-        if not 4<=sec<=30:raise ValueError(f'Clip {i+1}: {sec} seconds is outside Seedance’s 4–30 second range. Split the script yourself; no timings are rewritten.')
-        if duration_line and (interval or explicit) and sec!=(int(interval[2])-int(interval[1]) if interval else int(explicit[1])):raise ValueError(f'Clip {i+1}: conflicting supplied durations.')
+        if not 4<=sec<=30:raise ValueError(f'Clip {first+i}: {sec} seconds is outside Seedance’s 4–30 second range. Split the script yourself; no timings are rewritten.')
+        if duration_line and (interval or explicit) and sec!=(int(interval[2])-int(interval[1]) if interval else int(explicit[1])):raise ValueError(f'Clip {first+i}: conflicting supplied durations.')
         switch=re.search(r'(?i)\[\s*(NEW(?: SCENE)?|EXTEND)\s*\]|(?:[:—–-]\s*|^\s*transition\s*:\s*)(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',title)
         if not switch:switch=re.search(r'(?im)^[ \t]*transition[ \t]*:[ \t]*(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',part)
         mode=next((x for x in switch.groups() if x),None) if switch else None
@@ -82,7 +90,7 @@ def full_script_parts(raw,default,continuing=False,source=None):
             declared=method[1].strip()
             method_mode='extend' if re.match(r'(?i)(?:NATIVE\s+(?:VIDEO\s+)?)?EXTENSION\b|EXTEND\b',declared) else 'new_scene' if re.match(r'(?i)NEW\b|FRESH\b',declared) else None
             if method_mode:
-                if mode and ('new_scene' if mode.upper().startswith('NEW') else 'extend')!=method_mode:raise ValueError(f'Clip {i+1}: conflicting supplied generation methods.')
+                if mode and ('new_scene' if mode.upper().startswith('NEW') else 'extend')!=method_mode:raise ValueError(f'Clip {first+i}: conflicting supplied generation methods.')
                 mode=declared if method_mode=='extend' else 'NEW SCENE'
         route='new_scene' if mode and mode.upper().startswith('NEW') else 'extend' if mode else None
         explicit_source=re.search(r'(?i)\b(?:extend|extension\s+(?:of|from))\s+clip\s*#?\s*(\d+)',mode or '')
@@ -188,6 +196,39 @@ def atomic(p,data):
         finally:os.close(fd)
     finally:temp.unlink(missing_ok=True)
 
+def save_screenplay_draft(p,raw,references=()):
+    if not isinstance(raw,str) or not raw.strip() or len(raw)>MAX_FULL_SCRIPT_CHARS:raise ValueError('Save a screenplay of 1–1,400,000 characters; no text was truncated.')
+    if not isinstance(references,(list,tuple)) or len(references)>70 or any(not isinstance(n,str) or len(n)>255 for n in references):raise ValueError('Invalid screenplay attachments.')
+    digest=hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    directory=p/'screenplays'
+    if directory.is_symlink():raise ValueError('Invalid screenplay directory.')
+    directory.mkdir(exist_ok=True)
+    file=directory/(digest+'.json')
+    if file.is_symlink():raise ValueError('Invalid screenplay file.')
+    # An immutable content-addressed original, plus the latest project draft.
+    if not file.exists():atomic(file,{'id':digest,'text':raw,'references':list(dict.fromkeys(references))})
+    else:
+        original=json.loads(file.read_text(encoding='utf-8'))
+        if original.get('text')!=raw:raise ValueError('Saved screenplay checksum mismatch.')
+    receipt={'id':digest,'references':list(dict.fromkeys(references)),'characters':len(raw),'clip_count':len(list(SCRIPT_HEADING.finditer(raw)))}
+    atomic(directory/'latest.json',receipt)
+    return receipt
+
+def read_screenplay_draft(p,ident=None):
+    directory=p/'screenplays'
+    if directory.is_symlink():raise ValueError('Invalid screenplay directory.')
+    latest=directory/'latest.json'
+    if latest.is_symlink():raise ValueError('Invalid screenplay pointer.')
+    receipt=json.loads(latest.read_text(encoding='utf-8')) if latest.is_file() else {}
+    ident=ident or receipt.get('id')
+    if not ident:return None
+    if not isinstance(ident,str) or not re.fullmatch(r'[a-f0-9]{64}',ident):raise ValueError('Invalid screenplay identifier.')
+    file=directory/(ident+'.json')
+    if file.is_symlink() or not file.is_file():raise ValueError('Screenplay not found in this project.')
+    data=json.loads(file.read_text(encoding='utf-8'))
+    if data.get('id')!=ident or hashlib.sha256(data['text'].encode('utf-8')).hexdigest()!=ident:raise ValueError('Saved screenplay checksum mismatch.')
+    return dict(data,references=receipt.get('references',[]) if receipt.get('id')==ident else data.get('references',[]))
+
 class AutoFilm:
     def __init__(self,studio,poll_delay=12):
         self.s=studio;self.e=studio.e;self.poll_delay=poll_delay
@@ -211,6 +252,9 @@ class AutoFilm:
             j['updated']=time.time();atomic(self.path(p),j)
     def settings(self,b):
         brief=string(b.get('brief'),MAX_FULL_SCRIPT_CHARS if b.get('input_mode')=='full_script' else 60000,10,'Production script')
+        if b.get('input_mode')=='full_script':
+            brief=b['brief']
+            if len(brief)>MAX_FULL_SCRIPT_CHARS:raise ValueError('Full Script is too large; maximum 1,400,000 characters.')
         model=b.get('model',MODEL)
         if model not in self.e.EXTENSION_RATES:raise ValueError('Choose Seedance 2.5 or 2.6 for AutoFilm.')
         self.e.check_script_engine(brief,model)
@@ -223,7 +267,10 @@ class AutoFilm:
         script_data={}
         if input_mode=='full_script':
             shared,sections,assembly=full_script_parts(brief,b.get('default_clip_seconds',30),continuing,source)
-            script_data=dict(script_global=shared,script_sections=sections,script_assembly=assembly)
+            script_data=dict(script_global=shared,script_sections=sections,script_assembly=assembly,script_sha256=hashlib.sha256(brief.encode('utf-8')).hexdigest(),default_clip_seconds=b.get('default_clip_seconds',30))
+            for i,section in enumerate(sections):
+                if len(shared)+len(section['text'])+len(section['title'])+1500>self.e.VIDEO_CAPABILITIES[model]['prompt_max']:
+                    raise ValueError(f'Clip {int(SCRIPT_HEADING.search(brief)[1])+i}: shared directions and exact scene exceed the provider prompt limit with required continuity metadata. No media submitted.')
             if continuing:script_data.update(continue_project=True,continuation_source=source,clip_start=int(SCRIPT_HEADING.search(brief)[1]))
             duration=sum(x['seconds'] for x in sections)
         else:duration=b.get('duration',180)
@@ -335,7 +382,8 @@ class AutoFilm:
         jobs=self.s.clip_jobs(p)
         existing=[self.s.clip_job_number(r) for tid,r in jobs.items() if self.s.saved_clip(p,tid,r)]
         existing=[n for n in existing if n]
-        if existing and start<=max(existing):raise ValueError('Continue after the last saved numbered clip (Clip '+str(max(existing))+'). Existing footage cannot be regenerated by a handoff.')
+        if existing and start!=max(existing)+1:raise ValueError('Continuation must start at the next unused clip (Clip '+str(max(existing)+1)+'). Existing footage cannot be overwritten or skipped.')
+        if not existing and start!=1 and not (source and re.search(r'(?i)\bclip[ _-]*'+str(start-1)+r'(?=\D|$)',source)):raise ValueError('No saved numbered footage precedes this continuation. Register the preceding clip first.')
         if source:
             path=self.s.target(p,source)
             if path.suffix.lower() not in self.e.VIDEO:raise ValueError('The selected ending must be a saved video in this project.')
@@ -347,12 +395,25 @@ class AutoFilm:
         if not self.s.KEYS['argo']:raise ValueError('Connect ArgoLink first.')
         with self.s.LOCK:
             current=self.read(p)
+            request_id=b.get('request_id')
+            fingerprint=None
+            if request_id is not None:
+                if not isinstance(request_id,str) or not re.fullmatch(r'[a-f0-9]{32}',request_id):raise ValueError('Invalid production request identifier.')
+                fingerprint=hashlib.sha256(json.dumps(b,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+                candidates=[current] if current else []
+                for journal in p.glob('autofilm-*.json'):
+                    if journal.is_file() and not journal.is_symlink():candidates.append(json.loads(journal.read_text(encoding='utf-8')))
+                for old in candidates:
+                    if old.get('request_id')==request_id:
+                        if old.get('request_fingerprint')!=fingerprint:raise ValueError('This approved request ID belongs to different settings. Review again.')
+                        return old
             if p.name in self.s.ACTIVE or p.name in self.s.CHAT_ACTIVE or current and current['state'] not in TERMINAL:raise ValueError('Finish, resume or end the current production first.')
             numbered=self.s.production_read(p)
             if numbered and numbered['state'] not in TERMINAL:raise ValueError('End or complete the existing numbered production first.')
             settings=self.settings(b);self.check_handoff(p,settings);catalog=self.catalogue(p,settings['selected'])
+            if settings['input_mode']=='full_script':save_screenplay_draft(p,settings['brief'],settings['selected'])
             ident=secrets.token_hex(16)
-            job=dict(settings, id=ident, state='running',phase='outline',created=time.time(),spent_estimate=0.0,text_calls=0,images_done=0,assets=[],scenes=[],catalog=catalog,pause_requested=False,inflight=None,warnings=[],message='Reading your exact script and identifying cast references.' if settings['input_mode']=='full_script' else 'Planning the story and locking cast identities.')
+            job=dict(settings, id=ident, request_id=request_id, request_fingerprint=fingerprint, state='running',phase='outline',created=time.time(),spent_estimate=0.0,text_calls=0,images_done=0,assets=[],scenes=[],catalog=catalog,pause_requested=False,inflight=None,warnings=[],message='Reading your exact script and identifying cast references.' if settings['input_mode']=='full_script' else 'Planning the story and locking cast identities.')
             self.refresh_cast_catalogue(p,job)
             # Retain past finished job journals without overwrite.
             if current:atomic(p/('autofilm-'+current['id']+'.json'),current)
@@ -363,6 +424,8 @@ class AutoFilm:
         try:threading.Thread(target=self.worker,args=(p,j['id']),daemon=True).start()
         except BaseException:self.s.ACTIVE.pop(p.name,None);raise
     def action(self,p,action,b):
+        if action=='draft':
+            with self.s.LOCK:return save_screenplay_draft(p,b.get('brief'),b.get('references',[]))
         if action=='preview':
             s=self.settings(b);self.check_handoff(p,s);return {k:s[k] for k in ('base_estimate','recommended_cap','duration','resolution','durations','budget','input_mode')}
         if action=='start':return self.begin(p,b)
@@ -560,7 +623,7 @@ class AutoFilm:
         j['spent_estimate']=round(j['spent_estimate']+amount,4)
         if kind in ('planning','review'):
             # Fixed bounded number of text/vision calls. Their actual provider charges are separate.
-            if j['text_calls']>=5+math.ceil(len(j['durations'])/SCENE_BATCH)*3+len(j['durations'])*(j['retakes']+2)*4+MAX_ASSETS*3+sum(r.get('draft_retake_count',0)*4 for r in j['scenes']):raise ValueError('AI analysis call limit reached.')
+            if j['text_calls']>=5+len(j.get('script_sections',[]))+math.ceil(len(j['durations'])/SCENE_BATCH)*3+len(j['durations'])*(j['retakes']+2)*4+MAX_ASSETS*3+sum(r.get('draft_retake_count',0)*4 for r in j['scenes']):raise ValueError('AI analysis call limit reached.')
             j['text_calls']+=1
         j['inflight']={'kind':kind,'at':time.time()};self.save(p,j)
     def text(self,p,j,system,payload,images=(),maximum=5000,kind='planning'):
@@ -657,6 +720,40 @@ class AutoFilm:
         if re.search(r'\bdexy\b',a['name'],re.I):return {n:role for role,n in old.items() if role in ('face','body') and n}
         return {}
 
+    def cast_batches(self,sections):
+        batches=[];batch=[];chars=0
+        for section in sections:
+            size=len(section['text'])
+            if batch and (len(batch)>=CAST_BATCH_CLIPS or chars+size>CAST_BATCH_CHARS):
+                batches.append(batch);batch=[];chars=0
+            batch.append(section);chars+=size
+        if batch:batches.append(batch)
+        return batches
+    def cast_index_context(self,p,j):
+        """Scan long scripts in bounded, restart-safe chunks; keep original text intact."""
+        sections=j['script_sections'];batches=self.cast_batches(sections)
+        if len(batches)==1:return {'clips':sections}
+        saved=j.setdefault('cast_index_batches',[])
+        if len(saved)>len(batches):raise ValueError('Saved cast index is inconsistent; no media submitted.')
+        for i,batch in enumerate(batches):
+            # Validate checkpoint identity and exact coverage, even after restart.
+            numbers=[x['number'] for x in batch]
+            digest=hashlib.sha256(json.dumps(batch,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+            if i<len(saved):
+                if saved[i].get('numbers')!=numbers or saved[i].get('sha256')!=digest:raise ValueError('Saved cast index no longer matches the original screenplay.')
+                continue
+            live=self.read(p)
+            if live and live.get('pause_requested'):return None
+            first=j.get('clip_start',1)
+            j['message']=f'Indexing cast evidence: batch {i+1}/{len(batches)} · Clips {first+numbers[0]-1}–{first+numbers[-1]-1}. No media submitted.'
+            self.save(p,j)
+            obj=self.text(p,j,"Extract concise cast evidence ONLY from these exact scenes. Return JSON with numbers (all supplied internal clip numbers in order, exactly once), evidence (a compact string, maximum 1800 characters). Include all named principal identities, wardrobe/appearance constraints, explicit reference assignments, recurring locations and props; distinguish anonymous extras. Never rewrite the script or assign images. Preserve exact names and mention conflicting evidence. Do not ignore a character introduced late.",{'shared_instructions':j['script_global'],'clips':batch},maximum=1800)
+            if obj.get('numbers')!=numbers:raise ValueError('Cast-index batch returned incomplete numbering; resume this batch after checking the response.')
+            evidence=string(obj.get('evidence'),1800,1,'Cast evidence')
+            saved.append(dict(numbers=numbers,sha256=digest,evidence=evidence))
+            self.save(p,j)
+        return {'cast_evidence_batches':saved,'clip_count':len(sections)}
+
     def make_outline(self,p,j):
         faithful=j.get('input_mode')=='full_script'
         self.refresh_cast_catalogue(p,j);self.save(p,j)
@@ -664,11 +761,14 @@ class AutoFilm:
         if faithful:
             # Restore deterministic method directives in already-paused, unrendered
             # journals created before Generation method: was recognized.
-            shared,sections,assembly=full_script_parts(j['brief'],30 if not j.get('script_sections') else j['script_sections'][0]['seconds'],j.get('continue_project',False),j.get('continuation_source'))
+            shared,sections,assembly=full_script_parts(j['brief'],j.get('default_clip_seconds',30 if not j.get('script_sections') else j['script_sections'][0]['seconds']),j.get('continue_project',False),j.get('continuation_source'))
             if [x['seconds'] for x in sections]==j['durations'] and not j.get('scenes') and not j.get('assets') and not j.get('spent_estimate'):
                 j.update(script_global=shared,script_sections=sections,script_assembly=assembly)
                 self.save(p,j)
-            context={'shared_instructions':j['script_global'],'clips':j['script_sections'],'catalogue':j['catalog'],'ratio':j['ratio']}
+            indexed=self.cast_index_context(p,j)
+            if indexed is None:return
+            context={'shared_instructions':j['script_global'],**indexed,'catalogue':j['catalog'],'ratio':j['ratio']}
+            # Never include the complete long screenplay in the final multimodal cast call.
             system=("FULL SCRIPT CAST INDEX ONLY. Return a JSON object with assets (1–12 objects; each has name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean). Extract exact principal cast names, wardrobe, environment and important reusable props from the authoritative supplied script. No story, scene prose, visual_style, beats, title, logline or publishing copy is required. Name max 80 characters; appearance max 1800 characters, preferably 200–700. Use exact supplied names; one consistent asset per identity/wardrobe. Do not assign named principals to anonymous extras. A crowd of unnamed people is anonymous background casting; it never requires an original image. Fictional characters, locations and props without a user-provided original are created automatically; set requires_original=false. Never invent or change a real character's appearance. Prioritize only the production's current project originals; for Dexy or another real actor mark requires_original=true. Use null for a fictional character without an original. Return only compact valid JSON.")
         else:
             system="Return JSON title, logline, story (full story with beginning, middle, ending), visual_style, assets (1–12 objects with name, kind character/location/product/prop, appearance, catalogue_id exact R id or null, requires_original boolean), and beats (one concise plot beat for EVERY clip in order). Also return description and tags for publishing. Use exact supplied names; one consistent asset per identity/wardrobe. For real or existing actors including Dexy, choose the original catalogue image group or mark requires_original=true; never invent their identity. Invent fictional characters only where appropriate. Assign visually distinctive descriptions to every cast member. Use a unique asset name. Use only CURRENT PROJECT originals for their intended characters. Never search another project or substitute a library image. Never inherit another film's clothes, earrings, jewelry or styling; use this production's specified appearance and do not invent accessories. Do not select unrelated assets. Field limits: title 100, logline 600, story 10000, visual_style 2500, each beat 700, name 80, appearance 1800 characters."
@@ -979,10 +1079,11 @@ class AutoFilm:
                 clean.extend(self.validate_scenes(j,{'scenes':[local]},section['number']-1,section['number'],previous))
         j['scenes'].extend(clean)
         if len(j['scenes'])==len(j['script_sections']):
+            if [r['number'] for r in j['scenes']]!=list(range(1,len(j['script_sections'])+1)) or any(r['prompt']!=section['text'] for r,section in zip(j['scenes'],j['script_sections'])):raise ValueError('Exact screenplay validation failed; no media submitted.')
             used={aid for row in j['scenes'] for aid in row['cast_assets']}
             j['assets']=[a for a in j['assets'] if a['id'] in used]
             j.update(phase='references',message='Exact script ready. Preparing only the relevant cast and environment references.')
-        else:j['message']='Indexed exact script through Clip '+str(end)+'.'
+        else:j['message']='Indexed exact script through Clip '+str(j.get('clip_start',1)+end-1)+'.'
         self.save(p,j)
 
     def validate_scenes(self,j,obj,start,end,prev):
