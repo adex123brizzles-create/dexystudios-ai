@@ -7,6 +7,7 @@ import engine as e
 import autopublisher as ap
 import autofilm as af
 import movie_intelligence as mi
+import film_editor as fe
 import sys
 ROOT=Path(os.environ.get('DEXY_DATA_DIR','/var/data/projects')).resolve()
 ROOT.mkdir(parents=True,exist_ok=True)
@@ -5273,6 +5274,7 @@ PUBLISHER=ap.Publisher(ROOT.parent/(ROOT.name+'.autopublisher'),
 
 AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
+FILM_EDITOR=fe.FilmEditor(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
     server_version='DexyStudio/5.6.23';protocol_version='HTTP/1.0'
@@ -5365,6 +5367,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.guard()
                 with LOCK:
                     p=project(q['project']);return self.reply({'job':production_read(p),'catalogue':production_catalog(p)})
+            if u.path=='/studio-api/film-editor':
+                self.guard()
+                with LOCK:
+                    p=project(q['project']);return self.reply({'job':FILM_EDITOR.status(p,q['request_id']) if q.get('request_id') else FILM_EDITOR.latest(p)})
             if u.path=='/studio-api/movie-analysis':
                 self.guard()
                 with LOCK:
@@ -5848,6 +5854,15 @@ class Handler(BaseHTTPRequestHandler):
                 require_project_identity(p,b)
                 if u.path.startswith('/studio-api/secure-share/'):
                     return self.reply(secure_share_action(p,b,u.path.rsplit('/',1)[1]))
+                if u.path.startswith('/studio-api/film-editor/'):
+                    action=u.path.rsplit('/',1)[1]
+                    if action=='preview':return self.reply(FILM_EDITOR.preview(p,b.get('file')))
+                    if action=='start':return self.reply({'job':FILM_EDITOR.start(p,b)},202)
+                    if action=='resume':return self.reply({'job':FILM_EDITOR.resume(p,b)},202)
+                    if action=='cancel':return self.reply({'job':FILM_EDITOR.cancel(p,b)})
+                    if action=='edit-plan':return self.reply(fe.edit_plan(FILM_EDITOR.status(p,b.get('request_id')),b.get('ids'),b.get('covers')))
+                    if action=='render':return self.reply({'job':FILM_EDITOR.render(p,b)},202)
+                    raise ValueError('Unknown film editor operation.')
                 if u.path.startswith('/studio-api/movie-analysis/'):
                     action=u.path.rsplit('/',1)[1]
                     if action=='preview':return self.reply(MOVIE_INTELLIGENCE.preview(p,b.get('file')))
