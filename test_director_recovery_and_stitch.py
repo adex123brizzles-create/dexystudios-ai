@@ -103,6 +103,13 @@ class StitchTest(unittest.TestCase):
         r=requests.post(self.base+'/studio-api/'+path,json={'project':self.p.name,**body},headers={'X-Dexy-Request':'1'},timeout=30)
         self.assertEqual(r.status_code,200,r.text)
         return r.json()
+    def wait_assembly(self):
+        import time
+        for _ in range(300):
+            if self.p.name not in s.ACTIVE:break
+            time.sleep(.02)
+        self.assertNotIn(self.p.name,s.ACTIVE)
+        self.assertEqual(s.ASSEMBLY_PROGRESS[s.project_identity(self.p)]['state'],'done')
     def test_director_http_stream_recovers_and_saves_reply(self):
         events=[error()]
         recovered=response(body={'choices':[{'message':{'content':REPLY}}]})
@@ -182,6 +189,7 @@ class StitchTest(unittest.TestCase):
             review=e.read_chat(self.p)[-1]
             self.assertEqual(review['join_review'],clip_names[:2])
             self.post('action',token=review['approval'],approve=True)
+            self.wait_assembly()
         item=e.read_chat(self.p)[-1]
         self.assertEqual(item['assembly_sources'],clip_names[:2])
         out=self.p/'Media'/item['outputs'][0]
@@ -204,6 +212,7 @@ class StitchTest(unittest.TestCase):
                 self.assertTrue(review['bulk_join'])
                 self.assertFalse(s.take_reviews(self.p)['approved'])
             self.post('action',token=review['approval'],approve=True,approval_text='I approve all clips')
+            self.wait_assembly()
         item=e.read_chat(self.p)[-1]
         self.assertEqual(item['assembly_sources'],names)
         self.assertEqual(len(s.take_reviews(self.p)['approved']),3)
@@ -251,6 +260,33 @@ class StitchTest(unittest.TestCase):
         for name,data in original.items():self.assertEqual((self.p/'Media'/name).read_bytes(),data)
         self.assertFalse(s.PENDING)
 
+    def test_join_all_starts_at_available_takes_not_screenplay(self):
+        for n in (18,19,20):
+            name=f'clip{n}.mp4'
+            (self.p/'Media'/name).write_bytes(b'local sample')
+            s.register_local_take(self.p,n,name)
+        s.approve_single_takes(self.p)
+        # Simulate the project's older Hydra screenplay with unavailable
+        # opening footage and further planned-but-not-yet-rendered clips.
+        original=s.production_status
+        def status_with_script(*args,**kwargs):
+            result=original(*args,**kwargs)
+            result['clips']=sorted(result['clips']+[{'clip':n,'state':'missing'} for n in list(range(1,18))+list(range(21,130))],key=lambda x:x['clip'])
+            return result
+        with patch.object(s,'production_status',side_effect=status_with_script):
+            self.post('chat',text='Join all approved takes',files=[],mode='director')
+            review=e.read_chat(self.p)[-1]
+            self.assertEqual(review['join_review'],['clip18.mp4','clip19.mp4','clip20.mp4'])
+            self.assertIn('Approved Clips 18–20',review['text'])
+            (self.p/'Media'/'clip19.mp4').unlink()
+            self.post('chat',text='Join all approved takes',files=[],mode='director')
+            review=e.read_chat(self.p)[-1]
+            self.assertIn('Clip 19: approved file is missing',review['text'])
+            self.assertNotIn('approval',review)
+            (self.p/'Media'/'clip18.mp4').unlink()
+            self.post('chat',text='Join all approved takes',files=[],mode='director')
+            self.assertIn('Clip 18: approved file is missing',e.read_chat(self.p)[-1]['text'])
+
     def test_feature_length_129_clips_background_join_and_missing_guard(self):
         import time
         self.assertEqual(s.numbered_join_request('Join approved Clips 1–129'),(1,129))
@@ -266,20 +302,24 @@ class StitchTest(unittest.TestCase):
         review=e.read_chat(self.p)[-1];self.assertEqual(review['join_review'],[p.name for p in paths])
         self.assertEqual(len(s.bulk_join_selection(self.p)[0]),129)
         entered=threading.Event();release=threading.Event()
-        def copy_join(selected,out):
-            self.assertEqual(selected,paths);entered.set();release.wait(5);out.write_bytes(b'assembled');return out
+        def copy_join(selected,out,progress=None):
+            self.assertEqual(selected,paths);progress('Stitching footage',50,100);entered.set();release.wait(5);out.write_bytes(b'assembled');return out
         try:
             with patch.object(e,'copy_join',side_effect=copy_join):
                 result=self.post('action',token=review['approval'],approve=True)
                 self.assertTrue(result['assembly_started']);self.assertTrue(entered.wait(2))
                 self.assertIn(self.p.name,s.ACTIVE)
-                self.assertEqual(requests.get(self.base+'/studio-api/state',headers={'X-Dexy-Request':'1'},params={'project':self.p.name},timeout=2).status_code,200)
+                snapshot=requests.get(self.base+'/studio-api/state',headers={'X-Dexy-Request':'1'},params={'project':self.p.name},timeout=2)
+                self.assertEqual(snapshot.status_code,200)
+                self.assertEqual(snapshot.json()['assembly_progress']['phase'],'Stitching footage')
+                self.assertEqual(snapshot.json()['assembly_progress']['done'],50)
                 self.assertFalse(list((self.p/'Media').glob('joined*')))
                 release.set()
                 for _ in range(100):
                     if self.p.name not in s.ACTIVE:break
                     time.sleep(.02)
                 self.assertNotIn(self.p.name,s.ACTIVE)
+                self.assertEqual(s.ASSEMBLY_PROGRESS[s.project_identity(self.p)]['state'],'done')
                 self.assertEqual(e.read_chat(self.p)[-1]['assembly_sources'],[p.name for p in paths])
                 self.assertEqual(len(list((self.p/'Media').glob('joined*'))),1)
                 self.assertTrue(all(p.read_bytes()==b'local sample' for p in paths))
