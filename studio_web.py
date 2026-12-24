@@ -4737,6 +4737,52 @@ def production_reuse_saved_take(p,job,i):
     job.update(state='queued',error=None)
     return True
 
+# One-time, user-requested pacing amendment to the active Uninvited Husband
+# sequence. The production worker applies this only under its existing lock.
+_UNINVITED_PACING_JOB = '195b1cf07b7b3f2b94e797dc'
+_UNINVITED_PACING_SECONDS = {
+    104:18, 105:15, 106:25, 107:30, 108:15, 109:18,
+    110:15, 111:18, 112:15, 113:14, 114:16, 115:23,
+    116:25, 117:18, 118:26, 119:12, 120:18, 121:18,
+    122:15, 123:16, 124:25, 125:24, 126:15, 127:25,
+    128:22, 129:30,
+}
+
+def production_apply_uninvited_pacing(p,job):
+    if p.name!='Yhe uninvited husband' or job.get('id')!=_UNINVITED_PACING_JOB or not job.get('director_auto'):
+        return False
+    if job.get('pacing_amendment')=='uninvited-final-v1':
+        return False
+    changed=[]
+    for i,row in enumerate(job['scenes']):
+        n=row.get('number')
+        # Never change submitted, uncertain, failed, retried or completed takes.
+        if n not in _UNINVITED_PACING_SECONDS or row.get('state')!='pending' or row.get('task_id') or row.get('submission_stage') or row.get('attempts'):
+            continue
+        old=row.get('seconds',job['seconds'])
+        model=row.get('model',job['model'])
+        low,high=e.DURATIONS[model]
+        if row.get('render_mode')=='extend':low=max(4,low)
+        sec=max(low,min(high,old,_UNINVITED_PACING_SECONDS[n]))
+        if sec>old:continue
+        proposed=dict(row,seconds=sec)
+        proposed['prompt']=row['prompt']+(
+            f'\\nFINAL TIMING OVERRIDE FOR CLIP {n}: Render exactly {sec} seconds. This supersedes any earlier 30-second or batch timing instruction. '
+            'Keep every scripted spoken line and story action. Begin the relevant action or conversation promptly; natural Nigerian English conversational rhythm, '
+            'realistic quick responses, no artificially drawn-out words, no empty looks or repeated actions to fill time. '
+            'Use motivated reaction shots, movement and purposeful cuts only, with enough time for important emotional and physical beats. '
+            'Preserve the established cast, voices, references, wardrobe, continuity and ending. Do not invent extra dialogue or repeat footage.'
+        )
+        job['scenes'][i]=proposed
+        try:production_prompt(job,i)
+        except ValueError:
+            job['scenes'][i]=row
+            continue
+        changed.append({'number':n,'old_seconds':old,'seconds':sec})
+    job['pacing_amendment']='uninvited-final-v1'
+    job['pacing_changes']=changed
+    return True
+
 def production_worker(p,ident):
     try:
         while True:
@@ -4747,6 +4793,7 @@ def production_worker(p,ident):
                     if production_recover_reference(p,job):production_write(p,job);continue
                     production_interrupted_submission(job,'Studio stopped during submission.');production_write(p,job);return
                 if job['state'] not in PRODUCTION_STATES:return
+                if production_apply_uninvited_pacing(p,job):production_write(p,job)
                 interrupted=[a for a in job.get('voice_attempts',[]) if a.get('state')=='analyzing']
                 if interrupted:
                     for attempt in interrupted:
