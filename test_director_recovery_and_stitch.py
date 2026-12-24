@@ -222,6 +222,35 @@ class StitchTest(unittest.TestCase):
         self.assertIn('Clip 1',review['text'])
         self.assertFalse(s.take_reviews(self.p)['approved'])
 
+    def test_single_take_button_and_chat_preserve_multiple_and_rejected(self):
+        tasks={}
+        for name,n in [('single.mp4',30),('a.mp4',31),('b.mp4',31),('rejected.mp4',32),('approved.mp4',33),('missing.mp4',34),('empty.mp4',35)]:
+            (self.p/'Media'/name).write_bytes(b'test' if n!=35 else b'')
+            tasks[name]=self.post('register-take',file=name,clip_number=n,confirm=True)['task']
+        self.post('take-review',task=tasks['rejected.mp4'],decision='rejected',confirm=True)
+        self.post('take-review',task=tasks['approved.mp4'],decision='approved',confirm=True)
+        (self.p/'Media'/'missing.mp4').unlink()
+        original={x.name:x.read_bytes() for x in (self.p/'Media').iterdir()}
+        other=s.project('Other movie',True)
+        (other/'Media'/'other.mp4').write_bytes(b'other')
+        s.register_local_take(other,30,'other.mp4')
+        with patch.object(s,'director_plan',side_effect=AssertionError('Must not call AI')):
+            result=self.post('approve-single-takes',confirm=True)
+            self.assertEqual(result['approved'],[30]);self.assertEqual(result['multiple'],[31])
+            self.assertEqual(result['unavailable'],[32,34,35]);self.assertEqual(result['already_approved'],[33])
+            self.assertEqual(s.take_reviews(self.p)['approved'],{'30':tasks['single.mp4'],'33':tasks['approved.mp4']})
+            history=list(s.take_reviews(self.p)['history'])
+            self.assertEqual(self.post('approve-single-takes',confirm=True)['approved'],[])
+            self.assertEqual(s.take_reviews(self.p)['history'],history)
+            (self.p/'Media'/'new.mp4').write_bytes(b'new')
+            t=self.post('register-take',file='new.mp4',clip_number=36,confirm=True)['task']
+            self.post('chat',text='Approve all single takes',files=[],mode='director')
+            self.assertEqual(s.take_reviews(self.p)['approved']['36'],t)
+        self.assertEqual(s.take_reviews(other)['approved'],{})
+        self.assertEqual(s.take_reviews(self.p)['status'][tasks['rejected.mp4']],'rejected')
+        for name,data in original.items():self.assertEqual((self.p/'Media'/name).read_bytes(),data)
+        self.assertFalse(s.PENDING)
+
     def test_bulk_stitch_changed_selection_blocks_execution(self):
         for name,n in [('a.mp4',1),('b.mp4',2)]:
             (self.p/'Media'/name).write_bytes(b'test')
@@ -235,3 +264,4 @@ class StitchTest(unittest.TestCase):
         self.assertEqual(r.status_code,400);join.assert_not_called()
 
 if __name__=='__main__':unittest.main()
+
