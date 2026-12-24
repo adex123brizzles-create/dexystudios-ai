@@ -20,11 +20,19 @@ MAX_UPLOAD=100*1024*1024
 MAX_CHAT_CHARS=60000
 MAX_PRODUCTION_CHARS=12000
 
+def long_screenplay_submission(b):
+    text=b.get('text','')
+    if not isinstance(text,str) or b.get('mode')!='director' or any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only')):return False
+    count=len(list(af.SCRIPT_HEADING.finditer(text)))
+    return count>=20 or (count>=2 and len(text)>MAX_CHAT_CHARS)
+
 def validate_chat_message(b):
     text=b.get('text','');names=b.get('files',[])
     if not isinstance(text,str) or not text.strip():raise ValueError('Enter a message or attach reference media.')
-    command=text.strip()
-    if len(command)>MAX_CHAT_CHARS:raise ValueError(f'Your message is {len(command):,} characters. Director accepts up to {MAX_CHAT_CHARS:,} characters per message. Your draft is retained.')
+    long_script=long_screenplay_submission(b)
+    command=text if long_script else text.strip()
+    limit=af.MAX_FULL_SCRIPT_CHARS if long_script else MAX_CHAT_CHARS
+    if len(command)>limit:raise ValueError(f'Your message is {len(command):,} characters. Maximum is {limit:,} for this mode. Your draft is retained; use AutoFilm Full Script for long numbered screenplays.')
     if not isinstance(names,list) or len(names)>70:raise ValueError('Attach up to 70 reference files (model limits apply). Remove extra attachments and retry.')
     if b.get('production_mode') is not None and len(command)>MAX_PRODUCTION_CHARS:raise ValueError('Individual media prompts are limited to 12,000 characters. Paste the full script in Director mode first, then select one scene for production.')
     return command,names
@@ -4150,7 +4158,7 @@ def director_voice_extract(p,job,attempt):
             out.unlink(missing_ok=True);warnings.append(alias+': '+error_text(exc))
     return found,warnings
 
-DIRECTOR_MAX_REMAINING=150
+DIRECTOR_MAX_REMAINING=200
 DIRECTOR_BATCH_SIZE=10
 
 def director_auto_bounds(command,first,saved):
@@ -4786,7 +4794,7 @@ class Handler(BaseHTTPRequestHandler):
     def jsonbody(self):
         n=int(self.headers.get('Content-Length','0'))
         route=urlsplit(self.path).path
-        limit=2*1024*1024 if route in ('/studio-api/autofilm/preview','/studio-api/autofilm/start') else 512*1024 if route in ('/studio-api/chat','/studio-api/chat-run') else 256*1024
+        limit=8*1024*1024 if route in ('/studio-api/autofilm/preview','/studio-api/autofilm/start','/studio-api/autofilm/draft','/studio-api/chat','/studio-api/chat-run') else 256*1024
         if n<1 or n>limit or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Invalid request body or request too large.')
         x=json.loads(self.rfile.read(n));
         if not isinstance(x,dict):raise ValueError('Invalid request.')
@@ -4822,6 +4830,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'job_id':job['id'],'title':job['title'],'source_duration':ap.probe(p/'movie.mp4')[2]})
                 if action=='job':return self.reply(PUBLISHER.read(PUBLISHER.folder(q.get('id'))))
                 return self.reply({'error':'Not found'},404)
+            if u.path=='/studio-api/autofilm/draft':
+                self.guard()
+                with LOCK:
+                    p=project(q['project']);require_project_identity(p,q);return self.reply({'draft':af.read_screenplay_draft(p,q.get('id'))})
             if u.path=='/studio-api/autofilm':
                 self.guard()
                 with LOCK:
@@ -4909,6 +4921,14 @@ class Handler(BaseHTTPRequestHandler):
     def handle_chat(self,p,b):
         require_project_identity(p,b)
         command,names=validate_chat_message(b);mode=b.get('mode','local')
+        if long_screenplay_submission(b):
+            # Store original, not an LLM summary; do not launch a paid request.
+            for name in names:target(p,name)
+            with LOCK:
+                receipt=af.save_screenplay_draft(p,b['text'],names)
+            item={'role':'assistant','text':f"Complete screenplay saved ({receipt['clip_count']} clip headings, {receipt['characters']:,} characters). Open Full Script to validate the original numbering, references, durations and budget. Processing will be batched in the saved project; nothing has been generated.",'screenplay_draft':receipt['id']}
+            append_chat_items(p,[{'role':'user','text':f"Submitted full screenplay ({receipt['clip_count']} numbered headings).",'screenplay_draft':receipt['id'],'attachments':names},item])
+            return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
         if p.name in ACTIVE:
             if mode!='director' or b.get('reply_only') is not True or b.get('production_mode') is not None or b.get('creative_workflow') is not None:raise ValueError('Wait for the current production workflow.')
             if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
@@ -5317,7 +5337,7 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path.startswith('/studio-api/autofilm/'): 
                     action=u.path.rsplit('/',1)[1]
                     result=AUTOFILM.action(p,action,b)
-                    return self.reply(result if action=='preview' else {'job':result})
+                    return self.reply(result if action in ('preview','draft') else {'job':result})
                 if u.path.startswith('/studio-api/director-auto/'):
                     action=u.path.rsplit('/',1)[1]
                     if action not in ('preview','start'):raise ValueError('Unknown Director automation action.')
