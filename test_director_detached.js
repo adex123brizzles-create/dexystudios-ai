@@ -13,7 +13,7 @@ const source=html.slice(html.indexOf('async function directorChat('),html.indexO
   if(polls.length===2)return reply({state:'running',text:'Preparing scene',stage:{step:'context',label:'Context loaded'}});
   return reply({state:'final',status:200,result:{ok:true}});
  };
- const ctx=vm.createContext({crypto,Uint8Array,fetch,Date,JSON,encodeURIComponent,setTimeout:fn=>{return global.setTimeout(fn,0)},clearTimeout});
+ const ctx=vm.createContext({state:{project:"Film",project_id:"fixture"},AbortSignal,crypto,Uint8Array,fetch,Date,JSON,encodeURIComponent,setTimeout:fn=>{return global.setTimeout(fn,0)},clearTimeout});
  vm.runInContext(source,ctx);
  const result=await ctx.directorChat({project:'Film',text:'Plan scene'},t=>texts.push(t),s=>stages.push(s),new AbortController().signal);
  assert.equal(result.ok,true);assert.equal(posts.length,2);assert.equal(posts[0].request_id,posts[1].request_id);assert.equal(polls.length,3);assert.ok(polls.every(p=>p.includes(posts[0].request_id)));assert.deepEqual(texts,['Preparing scene']);assert.ok(stages.some(s=>s.label==='Reconnecting to Director'));

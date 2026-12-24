@@ -58,7 +58,7 @@ class AutoFilmTests(unittest.TestCase):
         Image.new('RGB',(100,100),'#826749').save(f);return f.name
     def submit(self,key,model,prompt,seconds,res,ratio,refs,mode,audio_refs,receipt,video_refs=()):
         self.calls.append(('video',None,[x.name for x in refs],prompt,[x.name for x in audio_refs]));self.visual_calls.append([x.name for x in video_refs]);return 'task-'+str(len(self.calls))
-    def extend(self,key,path,prompt,seconds,res,direction,context,refs,voices,generate_audio,receipt):
+    def extend(self,key,path,prompt,seconds,res,direction,context,refs,voices,generate_audio,receipt,model="seedance-2.5"):
         self.calls.append(('video',path.name,[x.name for x in refs],prompt,[x.name for x in voices]));return 'task-'+str(len(self.calls))
     def info(self,path):
         return {'duration':60 if 'AutoFilm ' in path.name or '.autofilm-' in path.name else 30,'fps':25,'audio':True}

@@ -96,7 +96,7 @@ class DirectorAutoTests(unittest.TestCase):
                 f.setnchannels(1);f.setsampwidth(2);f.setframerate(24000);f.writeframes(struct.pack('<h',800)*72000)
         def identify(p,source,aliases,*args,**kw):
             calls.append(('analyze',source.name,aliases,kw['extra_context']['director_voice_mapping']))
-            return [{'alias':'Sandra','start':3,'end':6,'confirmed':True,'matched_dialogue':'I have been waiting for you.','heard_words':'I have been waiting for you','reason':'Words match Sandra script.'}],30
+            return [{'alias':'Sandra','start':3,'end':6,'confirmed':True,'matched_dialogue':'I have been waiting for you.','heard_words':'I have been waiting for you','reason':'Words match Sandra script.'},{'alias':'Dexy','start':8,'end':11,'confirmed':True,'matched_dialogue':'The road was dangerous.','heard_words':'The road was dangerous','reason':'Words match Dexy script.'}],30
         def ext(key,path,prompt,sec,res,direction,context,refs,voices,generate_audio,**kw):
             calls.append(('extend',[x.name for x in voices],prompt));return 'voice-seven'
         def fresh(key,model,prompt,sec,res,ratio,imgs,mode,voices,**kw):
@@ -108,7 +108,9 @@ class DirectorAutoTests(unittest.TestCase):
         self.assertEqual(result['state'],'done',result.get('error'))
         self.assertEqual([x[0] for x in calls],['analyze','extend','new'])
         self.assertEqual(calls[0][1],'Clip 6.mp4')
-        self.assertEqual(calls[1][1],calls[2][1])
+        self.assertEqual(len(calls[1][1]),2)
+        self.assertEqual(len(calls[2][1]),1)
+        self.assertIn(calls[2][1][0],calls[1][1])
         self.assertIn('exclusively Sandra',calls[1][2])
         self.assertEqual(result['voice_locks']['Sandra']['clip'],6)
         self.assertIn(result['voice_locks']['Sandra']['file'],s.memory(self.p)['Sandra'])

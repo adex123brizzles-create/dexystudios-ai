@@ -64,7 +64,7 @@ class ProductionTests(unittest.TestCase):
         with self.assertRaises(ValueError):s.production_action(self.p,'start',self.payload)
         with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,source=None))
         with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,references=[]))
-        with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,model='seedance-2.6'))
+        with self.assertRaises(ValueError):s.production_prepare(self.p,dict(self.payload,model='wan-3'))
     def test_uncertain_submission_never_retried(self):
         self.create()
         job=self.execute(submit=lambda *a,**k:(_ for _ in ()).throw(TimeoutError('ambiguous')))

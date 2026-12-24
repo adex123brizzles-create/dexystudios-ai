@@ -10,8 +10,8 @@ MODEL='seedance-2.5'
 IMAGE_MODEL='gpt-image-2'
 MAX_ASSETS=12
 MAX_CLIPS=120
-MAX_FULL_SCRIPT_CLIPS=150
-MAX_FULL_SCRIPT_CHARS=350000
+MAX_FULL_SCRIPT_CLIPS=200
+MAX_FULL_SCRIPT_CHARS=600000
 SCENE_BATCH=2
 ACTIVE_STATES={'running'}
 TERMINAL={'done','cancelled'}
@@ -373,6 +373,9 @@ class AutoFilm:
                 if j['state']!='running':raise ValueError('No running AutoFilm job.')
                 j['pause_requested']=True
             elif action=='resume':
+                if j.get('state')=='uncertain' and (j.get('inflight') or {}).get('kind') in ('planning','review'):
+                    self.pause_text_request(j)
+                    self.save(p,j,False)
                 if j['state']!='paused' or p.name in self.s.ACTIVE or j['inflight']:raise ValueError('Only a safe paused job can resume. Reconcile uncertain provider submissions separately.')
                 if j['phase']=='outline':self.refresh_cast_catalogue(p,j)
                 if j.get('input_mode')=='full_script' and j['phase']=='scripts' and 'Full Script metadata needs attention' in str(j.get('error') or ''):
@@ -535,6 +538,7 @@ class AutoFilm:
             elif action=='retry-quality':
                 raise ValueError('Video retakes are only authorised after the entire first pass. Resume safely to keep the current take and finish the draft.')
             elif action=='cancel':
+                if j['state']=='uncertain' and (j.get('inflight') or {}).get('kind') in ('video','image'):raise ValueError('Reconcile the unresolved provider media request before ending production.')
                 if j['state']=='running' or p.name in self.s.ACTIVE or b.get('confirm') is not True:raise ValueError('Pause first and confirm. Completed files remain.')
                 j.update(state='cancelled',pause_requested=False)
             else:raise ValueError('Unknown AutoFilm action.')
@@ -544,15 +548,25 @@ class AutoFilm:
         # Legacy production journals stored the exact HTTP rejection text. Timeouts,
         # server failures, ambiguous responses, and video submissions are never eligible.
         return j.get('state')=='uncertain' and j.get('phase')=='references' and (j.get('inflight') or {}).get('kind')=='image' and bool(re.match(r'^API returned HTTP (?:400|401|403|422)\b',str(j.get('error') or '')))
+    @staticmethod
+    def pause_text_request(j):
+        # A text/vision request can have its own analysis charge but can never
+        # create a video/image. Keep the receipt and allow explicit safe resume.
+        j.setdefault('interrupted_analysis',[]).append({'request':j['inflight'],'error':j.get('error'),'at':time.time()})
+        j.update(state='paused',inflight=None,pause_requested=False,error='Text/vision analysis interrupted. No media generation was submitted by this request. Resume to continue from saved progress.')
     def recover(self):
         for name in self.s.project_names():
             try:
                 p=self.s.project(name);j=self.read(p)
-                if not j or j['state']!='running':continue
+                if not j:continue
+                if j['state'] in ('running','uncertain') and (j.get('inflight') or {}).get('kind') in ('planning','review'):
+                    self.pause_text_request(j);self.save(p,j,False);continue
+                if j['state']!='running':continue
                 if j['inflight']:
                     j.update(state='uncertain',error='Server stopped during a paid request with no confirmed receipt. No automatic duplicate charge. Check the provider.')
                     self.save(p,j,False)
-                else:self.start(p,j)
+                else:
+                    j.update(state='paused',pause_requested=False,error='Studio restarted. Original script, saved clips and provider task IDs are retained. Resume to continue.');self.save(p,j,False)
             except Exception as ex:print('AutoFilm recovery:',self.s.error_text(ex),flush=True)
     def reserve(self,p,j,kind,amount=0):
         if j.get('inflight'):raise ValueError('Unreconciled paid request.')
@@ -1802,7 +1816,9 @@ class AutoFilm:
                 else:raise ValueError('Unknown production phase.')
         except Exception as ex:
             if j:
-                j.update(state='uncertain' if j.get('inflight') else 'paused',error=self.s.error_text(ex))
+                j['error']=self.s.error_text(ex)
+                if (j.get('inflight') or {}).get('kind') in ('planning','review'):self.pause_text_request(j)
+                else:j.update(state='uncertain' if j.get('inflight') else 'paused')
                 self.save(p,j)
         finally:
             with self.s.LOCK:

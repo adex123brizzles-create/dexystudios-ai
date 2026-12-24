@@ -1194,7 +1194,7 @@ function directorAutoLive(job){
  const actions=el('div','production-actions'),call=async(action,body={})=>{await api('production/'+action,{project:p,id:job.id,...body});await load(p)};
  if(['queued','rendering','saving','submitting','assembling'].includes(job.state)&&!job.pause_requested)actions.append(btn('Pause after current clip',safe(()=>call('pause')),'chip'));
  if(job.state==='paused'||job.state==='assembly_failed')actions.append(btn('Resume',safe(()=>call('resume')),'solid'));
- if(!['done','cancelled','queued','rendering','saving','submitting','assembling'].includes(job.state))actions.append(btn('End automation',safe(async()=>{if(confirm('End automation? All saved footage is retained.'))await call('cancel',{confirm:true})}),'chip'));
+ if(!['done','cancelled','queued','rendering','saving','submitting','assembling','uncertain'].includes(job.state))actions.append(btn('End automation',safe(async()=>{if(confirm('End automation? All saved footage is retained.'))await call('cancel',{confirm:true})}),'chip'));
  if(job.state==='done'){box.append(el('p','caption','All planned clips saved. Review takes and request retakes only if needed.'));actions.append(btn('Approve all & stitch',safe(reviewAllSavedClips),'solid'));}
  if(job.state==='uncertain')box.append(el('p','notice','Check the provider before retrying any uncertain submission. No automatic retry.'));
  if(!isCancelledDirectorAuto(job)){actions.append(btn('Refresh',safe(()=>load(p)),'chip'));box.append(actions)}
@@ -1295,7 +1295,7 @@ async function openProduction(text='',background=false){
      const cost=failed?.source?Math.max(Math.ceil(sec*5/3),sec+job.context)*extensionRates(failed?.model||job.model)[q]:sec*state.models[failed?.model||job.model][q];
      if(Number.isFinite(cost))actions.append(btn('Retry failed clip · est. $'+cost.toFixed(2),safe(async()=>{if(confirm('Approve an additional estimated $'+cost.toFixed(2)+' to retry only the confirmed failed clip?'))await call('retry',{confirm:true,approved_retry:cost})}),'solid'));
    }
-   if(!['queued','rendering','saving','assembling','submitting'].includes(job.state))actions.append(btn('End sequence',safe(async()=>{if(confirm('End this sequence? Saved clips will remain. An uncertain provider request may still complete.'))await call('cancel',{confirm:true})}),'chip'));
+   if(!['queued','rendering','saving','assembling','submitting','uncertain'].includes(job.state))actions.append(btn('End sequence',safe(async()=>{if(confirm('End this sequence? Saved clips will remain. An uncertain provider request may still complete.'))await call('cancel',{confirm:true})}),'chip'));
    box.append(actions);$('#autoFilmWorkspace').replaceChildren(box);return;
  }
  if(job?.state==='done'){box.append(el('p','notice','Previous production completed. '+(job.assemble?'Saved assembly: '+job.assembly_file:'All clips saved.')));for(const row of job.scenes){if(row.file){const link=el('a','chip','Clip '+row.number+' · '+row.file);link.href=mediaUrl(row.file,p)+'&download=1';box.append(link)}}}if(legacyAutoFilmMode&&showcaseDraftProject!==p){box.append(el('p','caption','Saved legacy production. Start new productions with Creative Brief or Full Script.'),btn('New AutoFilm production',safe(async()=>{legacyAutoFilmMode=null;await openAutoFilm('',false,true)}),'solid'));$('#autoFilmWorkspace').replaceChildren(box);return}if(autoFilmMode()==='independent'){renderIndependentBatch(p,box);$('#autoFilmWorkspace').replaceChildren(box);return}
@@ -1501,7 +1501,7 @@ function autoFilmStatusView(p,j){
    box.append(el('p','notice','The reference image request was rejected. Check your provider dashboard before retrying. Completed reference sheets and the reserved budget estimate are retained.'));
    actions.append(btn('Resolve rejected reference',safe(async()=>{if(confirm('Confirm you checked the provider dashboard and found no accepted or successful image for this rejected request. This unlocks Resume safely without submitting or refunding anything.'))await call('reconcile-rejected-reference',{confirm:true})}),'solid'));
  }
- if(['paused','uncertain'].includes(j.state))actions.append(btn('End production',safe(async()=>{if(confirm('End this production? Existing reference sheets and clips are retained.'))await call('cancel',{confirm:true})}),'chip'));
+ if(j.state==='paused')actions.append(btn('End production',safe(async()=>{if(confirm('End this production? Existing reference sheets and clips are retained.'))await call('cancel',{confirm:true})}),'chip'));
  if(['done','cancelled'].includes(j.state))actions.append(btn('New autonomous production',safe(()=>openAutoFilm('',false,true)),'solid'));
  box.append(actions);return box;
 }
@@ -1527,11 +1527,11 @@ async function openAutoFilm(text='',statusOnly=false,newJob=false,background=fal
  const cost=el('p','notice',''),review=el('div','production-review');
  let validEstimate=false;
  function estimate(){validEstimate=false;const total=Number(duration.value);let n=Math.ceil(total/30),durations=[];if(faithful){
-  if(brief.value.length>350000){cost.textContent='Full Script exceeds 350,000 characters. Your complete draft is retained; shorten or split it before approval.';return}
+  if(brief.value.length>600000){cost.textContent='Full Script exceeds 600,000 characters. Your complete draft is retained; shorten or split it before approval.';return}
   const sections=[...brief.value.matchAll(/^[ \t#*>-]*clip[ \t]*#?[ \t]*(\d{1,3})(?=[ \t*:.–—-]|\[|\(|$)/gim)];
   const first=handoff?Number(sections[0]?.[1]):1;if(!sections.length||sections.some((m,i)=>Number(m[1])!==i+first)||handoff&&first<nextNumber){cost.textContent='Enter consecutive CLIP headings starting at '+(handoff?'Clip '+nextNumber+' or your next unsaved clip':'Clip 1')+'.';return}
   durations=sections.map((m,i)=>{const part=brief.value.slice(m.index,sections[i+1]?.index??brief.value.length),title=part.split('\n')[0],explicit=part.match(/^[ \t*-]*duration[ \t]*:[ \t]*(\d{1,3})/im),range=title.match(/\b(\d{1,3})[ \t]*s?[ \t]*[–—-][ \t]*(\d{1,3})[ \t]*(?:seconds?|secs?|s)\b/i),seconds=title.match(/\b(\d{1,3})[ \t]*(?:seconds?|secs?|s)\b/i);return explicit?Number(explicit[1]):range?Number(range[2])-Number(range[1]):seconds?Number(seconds[1]):total});
-  n=durations.length;if(n>150){cost.textContent='Full Script supports up to 150 consecutive clips. Your complete draft is retained.';return}if(durations.some(x=>!Number.isInteger(x)||x<4||x>30)){cost.textContent='Every numbered clip must be 4–30 seconds.';return}
+  n=durations.length;if(n>200){cost.textContent='Full Script supports up to 200 consecutive clips. Your complete draft is retained.';return}if(durations.some(x=>!Number.isInteger(x)||x<4||x>30)){cost.textContent='Every numbered clip must be 4–30 seconds.';return}
  }else{if(!Number.isInteger(total)||total<4||total>3600){cost.textContent='Choose 4–3600 seconds.';return}durations=Array.from({length:n},(_,i)=>Math.floor(total/n)+(i<total%n?1:0))}
   let video=0;for(let i=0;i<n;i++){const sec=durations[i],first=state.models[engine.value][res.value]*sec,ext=Math.max(Math.ceil(sec*5/3),sec+20)*extensionRates(engine.value)[res.value];video+=i||handoff&&sourceSelect.value?Math.max(first,ext):first}
   const images=12*(state.imageModels?.['gpt-image-2']||.015),base=video+images;validEstimate=true;cost.textContent=n+' clip(s) · first-pass estimate up to $'+base.toFixed(2)+' · one video submission per clip; retakes only after completion';budget.value=(Math.ceil(base*100)/100).toFixed(2);review.replaceChildren()

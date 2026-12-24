@@ -338,6 +338,8 @@ def argo_upload(path,key,model):
     return {'url':media}
 
 def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs=(),receipt=None):
+    checkpoint=receipt.get('_checkpoint') if receipt is not None else None
+    if checkpoint:checkpoint('preflight')
     validate_video_settings(model,seconds,res,ratio,refs,audio_refs,video_refs,mode)
     c=VIDEO_CAPABILITIES[model]
     if not prompt.strip() or len(prompt)>c['prompt_max']:raise ValueError('Enter a prompt within the model prompt limit.')
@@ -358,6 +360,7 @@ def submit(key,model,prompt,seconds,res,ratio,refs,mode,audio_refs=(),video_refs
     if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
     if video_refs:body['reference_videos']=[argo_video_upload(p,key,model) for p in video_refs]
     source_seconds=[info(x)['duration'] for x in video_refs] if receipt is not None else []
+    if checkpoint:checkpoint('provider')
     task=api(ARGO,'/videos/generations',key,body)['request_id']
     if receipt is not None:
         receipt.update(endpoint='/videos/generations',model=body['model'],input_mode=mode,output_duration=body.get('duration'),resolution=res,aspect_ratio=body.get('aspect_ratio'),image_count=len(body.get('reference_images',[]))+sum(k in body for k in ('image','start_image','end_image','last_frame')),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=source_seconds,reference_files={'images':[Path(x).name for x in refs],'videos':[Path(x).name for x in video_refs],'audios':[Path(x).name for x in audio_refs]},submitted_prompt=body['prompt'])
@@ -508,6 +511,8 @@ def extension_visual_durations(source, context, video_refs):
     return durations
 
 def submit_extension(key,path,prompt,seconds,res,direction='forward',context_seconds=None,refs=(),audio_refs=(),generate_audio=True,receipt=None,video_refs=(),model='seedance-2.5'):
+    checkpoint=receipt.get('_checkpoint') if receipt is not None else None
+    if checkpoint:checkpoint('preflight')
     if direction not in {'forward','backward'} or not prompt.strip() or int(seconds)!=seconds:
         raise ValueError('Choose a direction, whole-second duration and prompt.')
     path=Path(path); d=info(path)['duration']; context=d if context_seconds is None else float(context_seconds)
@@ -532,6 +537,7 @@ def submit_extension(key,path,prompt,seconds,res,direction='forward',context_sec
         body={'model':model,'omni_reference_task_type':'extend','prompt':f'Extend {direction}: '+prompt,'duration':int(seconds),'resolution':res,'generate_audio':bool(generate_audio),'reference_videos':[argo_video_upload(source,key,model)]+[argo_video_upload(v,key,model) for v in video_refs]}
         if refs:body['reference_images']=[argo_upload(p,key,model) for p in refs]
         if audio_refs:body['reference_audios']=[argo_audio_upload(p,key,model) for p in audio_refs]
+        if checkpoint:checkpoint('provider')
         task=api(ARGO,'/videos/generations',key,body)['request_id']
         if receipt is not None:
             receipt.update(endpoint='/videos/generations',model=body['model'],input_mode='extend',output_duration=body['duration'],resolution=res,aspect_ratio='source',image_count=len(body.get('reference_images',[])),video_count=len(body.get('reference_videos',[])),audio_count=len(body.get('reference_audios',[])),source_video_seconds=[actual_source_duration]+visual_durations,original_source_seconds=d,trimmed=source!=path,reference_files={'images':[Path(x).name for x in refs],'videos':[path.name]+[Path(x).name for x in video_refs],'audios':[Path(x).name for x in audio_refs]},submitted_prompt=body['prompt'])
@@ -609,7 +615,8 @@ def read_chat(project):
 def save_chat(project, history):
     p=Path(project)/'studio_chat.json'; tmp=p.with_name('studio_chat_'+uuid.uuid4().hex+'.tmp')
     try:
-        tmp.write_text(json.dumps(history,ensure_ascii=False),encoding='utf-8')
+        with tmp.open('w',encoding='utf-8') as f:
+            json.dump(history,f,ensure_ascii=False);f.flush();__import__('os').fsync(f.fileno())
         tmp.replace(p)
     finally: tmp.unlink(missing_ok=True)
 

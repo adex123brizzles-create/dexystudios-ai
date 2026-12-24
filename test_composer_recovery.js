@@ -48,7 +48,7 @@ const streamSource = html.slice(html.indexOf('async function streamChat('),html.
 (async()=>{
   let reads=0, cancelled=false;
   const reader={read:async()=>{if(++reads>1)throw Error('Connection reset after final receipt');return {value:new TextEncoder().encode('data: '+JSON.stringify({type:'final',status:200,result:{ok:true}})+'\n\n'),done:false}},cancel:async()=>{cancelled=true}};
-  const streamCtx=vm.createContext({fetch:async()=>({headers:{get:()=> 'text/event-stream'},body:{getReader:()=>reader}}),TextDecoder,Uint8Array});
+  const streamCtx=vm.createContext({state:{project:"Film"},fetch:async()=>({headers:{get:()=> 'text/event-stream'},body:{getReader:()=>reader}}),TextDecoder,Uint8Array});
   vm.runInContext(streamSource,streamCtx);
   const receipt=await streamCtx.streamChat({},()=>{},()=>{});
   assert.equal(receipt.ok,true);
