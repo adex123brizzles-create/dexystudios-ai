@@ -1213,10 +1213,12 @@ def production_status_request(command):
     return bool(re.fullmatch(r"\s*(?:please\s+)?(?:what(?:'s| is) left(?: to (?:do|render|finish))?|what remains|show (?:me )?(?:the )?production status|production status|which clips (?:are missing|need (?:a )?rerender|need to be rerendered)|what(?:'s| is) the production status)\s*[?.!]*\s*",command,re.I))
 
 def all_approved_join_proposal(p):
-    # A full assembly is the numbered project timeline, not a guess at which
-    # unreviewed/rejected take the user meant. Missing approvals block assembly.
+    # The screenplay can include footage produced elsewhere. Infer the
+    # assembly bounds from saved takes and existing approval records, not
+    # script headings. Preserve strict checks for gaps within that range.
     review=take_reviews(p)
-    numbers=[r['clip'] for r in production_status(p)['clips']]
+    numbers=sorted({x['clip_number'] for x in take_options(p) if x['file']} |
+                   {int(k) for k in review['approved'] if k.isdigit()})
     if not review['approved']:
         return {'role':'assistant','text':'I can stitch your right takes together. First approve the intended saved take for each numbered clip in Take manager. No unreviewed or rejected videos will be included.','take_review_list':True}
     if len(numbers)<2:
@@ -1344,13 +1346,21 @@ def start_long_take_assembly(p,plan,current,rows,token,approval):
     ident='assembly_'+secrets.token_hex(12)
     ACTIVE[p.name]=ident
     current=list(current);plan=dict(plan);rows=list(rows) if rows is not None else None
+    key=project_identity(p)
+    ASSEMBLY_PROGRESS[key]={'id':ident,'state':'running','phase':'Checking clips','done':0,'total':len(current),'clips':len(current)}
+    def progress(phase,done,total):
+        with LOCK:
+            old=ASSEMBLY_PROGRESS.get(key,{})
+            if old.get('id')==ident:
+                ASSEMBLY_PROGRESS[key]=dict(old,phase=phase,done=done,total=total)
+
     def run():
         output=None
         # Work outside Media. A partially joined file cannot appear in the Library.
         try:
             with tempfile.TemporaryDirectory(prefix='.take-assembly-',dir=p) as temp:
                 output=Path(temp)/'movie.mp4'
-                e.copy_join([target(p,name) for name in current],output)
+                e.copy_join([target(p,name) for name in current],output,progress=progress)
                 with LOCK:
                     if rows is None:
                         selected,issues=approved_selection(p,*plan['approved_range'])
@@ -1362,8 +1372,11 @@ def start_long_take_assembly(p,plan,current,rows,token,approval):
                     if rows is not None:save_bulk_take_reviews(p,rows)
                     dest=e.unique(p/'Media','joined_original_quality','.mp4')
                     output.replace(dest)
+                    ASSEMBLY_PROGRESS[key]=dict(ASSEMBLY_PROGRESS[key],state='done',phase='Movie saved',done=1,total=1)
                     director_note(p,f'All {len(current)} selected clips stitched in numerical order without recompression. Originals preserved.',outputs=[dest.name],assembly_sources=current)
         except Exception as ex:
+            with LOCK:
+                ASSEMBLY_PROGRESS[key]=dict(ASSEMBLY_PROGRESS[key],state='failed',phase='Assembly stopped',error=error_text(ex))
             director_note(p,'Assembly could not finish: '+error_text(ex)+'. Original takes remain intact; request a fresh assembly when ready.')
         finally:
             with LOCK:
@@ -1622,6 +1635,7 @@ def production_calculator(command,history=(),chosen=()):
 def needs_production_model(command,chosen):
     return bool(chosen or re.search(r'\b(?:generate|create|render|extend|continue|analyse|analyze|extract|trim|crop|join|produce|inspect|compare)\b',command,re.I) or re.match(r'^\s*(?:please\s+)?(?:make|do it|go ahead|proceed|yes\b)',command,re.I))
 ACTIVE={}
+ASSEMBLY_PROGRESS={}
 def model_capability_answer(command):
     # Direct factual lookups use the catalog, not an LLM's memory. Do not intercept creative work.
     q=command.lower().strip()
@@ -5312,7 +5326,7 @@ class Handler(BaseHTTPRequestHandler):
                     spaces=spaces_info(projects)
                     wanted=q.get('project');name=wanted if wanted in projects else spaces[0]['name']
                     p=project(name)
-                    return self.reply({'project':p.name,'project_id':project_identity(p),'projects':projects,'spaces':spaces,'trash':trash_items(),'history':[dict(x,approval=None) if x.get('approval') not in PENDING or time.time()-PENDING[x['approval']][3]>3600 else x for x in e.read_chat(p)],'files':files(p),'physique_locks':physique_locks(p),'jobs':clip_jobs(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'videoCapabilities':e.VIDEO_CAPABILITIES,'imageModels':e.IMAGE_RATES,'imagePending':e.IMAGE_PENDING,'durations':e.DURATIONS,'extensionRates':e.EXT_RATES,'extensionModels':e.EXTENSION_RATES,'director_running':p.name in ACTIVE,'director_auto_job':(lambda j:j if j and j.get('director_auto') else None)(production_read(p)),'director_budget':director_budget(p),'missing_project':wanted if wanted and wanted not in projects else None})
+                    return self.reply({'project':p.name,'project_id':project_identity(p),'projects':projects,'spaces':spaces,'trash':trash_items(),'history':[dict(x,approval=None) if x.get('approval') not in PENDING or time.time()-PENDING[x['approval']][3]>3600 else x for x in e.read_chat(p)],'files':files(p),'physique_locks':physique_locks(p),'jobs':clip_jobs(p),'connected':{k:bool(v) for k,v in KEYS.items()},'models':e.MODELS,'videoCapabilities':e.VIDEO_CAPABILITIES,'imageModels':e.IMAGE_RATES,'imagePending':e.IMAGE_PENDING,'durations':e.DURATIONS,'extensionRates':e.EXT_RATES,'extensionModels':e.EXTENSION_RATES,'director_running':p.name in ACTIVE,'assembly_progress':ASSEMBLY_PROGRESS.get(project_identity(p)),'director_auto_job':(lambda j:j if j and j.get('director_auto') else None)(production_read(p)),'director_budget':director_budget(p),'missing_project':wanted if wanted and wanted not in projects else None})
             if u.path=='/studio-api/media':
                 p=library_project(q['project']);asset=target(p,q['file']);download=q.get('download')=='1'
                 return self.media(asset,download,media_display_names(p).get(asset.name) if download else None)
@@ -5983,21 +5997,12 @@ class Handler(BaseHTTPRequestHandler):
                         rows,issues=bulk_join_selection(p)
                         current=[x['file'] for x in rows]
                         if issues or current!=item[2] or [[x['clip_number'],x['task_id']] for x in rows]!=item[1]['bulk_takes']:raise ValueError('Selected takes changed since review. Request a fresh assembly.')
-                        if len(current)>100:
-                            start_long_take_assembly(p,item[1],current,rows,t,approval);return self.reply({'ok':True,'assembly_started':True})
-                        out=e.chat_execute(item[1],current,p/'Media',p/'Voices')
-                        save_bulk_take_reviews(p,rows);PENDING.pop(t)
-                        record_typed_approval(p,approval)
-                        append(p,{'role':'assistant','text':f'All {len(rows)} selected clips approved and stitched in numerical order without recompression. Originals preserved.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
+                        start_long_take_assembly(p,item[1],current,rows,t,approval);return self.reply({'ok':True,'assembly_started':True})
                     if item[1].get('approved_range'):
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                         first,last=item[1]['approved_range'];current,issues=approved_selection(p,first,last)
                         if issues or current!=item[2]:raise ValueError('Approved takes changed since review. Request a fresh assembly before joining.')
-                        if len(current)>100:
-                            start_long_take_assembly(p,item[1],current,None,t,approval);return self.reply({'ok':True,'assembly_started':True})
-                        out=e.chat_execute(item[1],current,p/'Media',p/'Voices');PENDING.pop(t)
-                        record_typed_approval(p,approval)
-                        append(p,{'role':'assistant','text':f'Approved Clips {first}–{last} joined in numerical order without recompression. All original takes remain in the Library.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
+                        start_long_take_assembly(p,item[1],current,None,t,approval);return self.reply({'ok':True,'assembly_started':True})
                     PENDING.pop(t);out=e.chat_execute(item[1],item[2],p/'Media',p/'Voices');record_typed_approval(p,approval);append(p,{'role':'assistant','text':'Saved to your library.','outputs':[x.name for x in out]});return self.reply({'ok':True,'references':[x.name for x in out] if item[1]['action']=='set_reference' else []})
                 if u.path=='/studio-api/generate':
                     if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
