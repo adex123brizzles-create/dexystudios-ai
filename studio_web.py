@@ -516,7 +516,7 @@ def clip_int(value):
 def prompt_clip_number(text):
     if not isinstance(text,str):return None
     # Recognise headings and explicit generation requests, not casual mentions of source clips.
-    pattern=r'(?im)^\s*(?:[#*>\-]+[ \t]*|🎬[ \t]*)*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:(?:please\s+)?(?:can you\s+|could you\s+)?(?:prepare|generate|create|render|produce|make)\s+(?:the\s+)?)?(?:scene\s+\d+\s*[,/:\-–—]\s*)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')'
+    pattern=r'(?im)^[ \t#*>🎬-]*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:(?:please\s+)?(?:can you\s+|could you\s+)?(?:prepare|generate|create|render|produce|make)\s+(?:the\s+)?)?(?:scene\s+\d+\s*[,/:\-–—]\s*)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')'
     values=set()
     for match in re.finditer(pattern,text):
         n=clip_int(match[1]);rest=text[match.end():].split('\n',1)[0]
@@ -527,7 +527,7 @@ def prompt_clip_number(text):
 def script_headings(text):
     """Recognize actual script headings, not references to source clips."""
     if not isinstance(text,str):return []
-    pattern=r'(?im)^\s*(?:[#*>\-]+[ \t]*|🎬[ \t]*)*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:scene\s+\d+\s*[,/:–—-]\s*)?(clip|scene|shot)\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')(?=[ \t*:.–—-]|$)'
+    pattern=r'(?im)^[ \t#*>🎬-]*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:scene\s+\d+\s*[,/:–—-]\s*)?(clip|scene|shot)\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')(?=[ \t*:.–—-]|$)'
     return [m for m in re.finditer(pattern,text) if 1<=clip_int(m[2])<=9999]
 
 def full_screenplay_message(text):

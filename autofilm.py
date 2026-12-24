@@ -50,7 +50,7 @@ CRITIC_SYSTEM += " " + ROUTING_RULES
 # Explicit numbered routing directives are deterministic, not up to the language model.
 # The numbered line is reserved for routing, leaving ordinary plot prose untouched.
 # Full Script is an execution contract, not AI-generated screenplay text.
-SCRIPT_HEADING=re.compile(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)*clip[ \t]*#?[ \t]*(\d{1,3})(?=[ \t*:.–—-]|\[|\(|$)')
+SCRIPT_HEADING=re.compile(r'(?im)^[ \t#*>-]*clip[ \t]*#?[ \t]*(\d{1,3})(?=[ \t*:.–—-]|\[|\(|$)')
 SCRIPT_DURATION=re.compile(r'(?i)\b(\d{1,3})[ \t]*(?:seconds?|secs?|s)\b')
 SCRIPT_RANGE=re.compile(r'(?i)\b(\d{1,3})[ \t]*s?[ \t]*[–—-][ \t]*(\d{1,3})[ \t]*(?:seconds?|secs?|s)\b')
 def full_script_parts(raw,default,continuing=False,source=None):
@@ -65,11 +65,11 @@ def full_script_parts(raw,default,continuing=False,source=None):
     for i,m in enumerate(heads):
         part=raw[m.start():heads[i+1].start() if i+1<len(heads) else len(raw)].strip()
         if i==len(heads)-1:
-            tail=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*(?:FINAL ASSEMBLY|ASSEMBLY INSTRUCTIONS)\s*:',part)
+            tail=re.search(r'(?im)^[ \t#*]*(?:FINAL ASSEMBLY|ASSEMBLY INSTRUCTIONS)\s*:',part)
             if tail:assembly=part[tail.start():];part=part[:tail.start()].rstrip()
         title=part.splitlines()[0]
         if len(part)<25 or len(part)>6500:raise ValueError(f'Clip {i+1}: supply complete scene directions (25–6,500 characters).')
-        duration_line=re.search(r'(?im)^[ \t]*(?:[-*]+[ \t]*)*duration[ \t]*:[ \t]*(\d{1,3})(?:[ \t]*(?:seconds?|secs?|s)\b)?',part)
+        duration_line=re.search(r'(?im)^[ \t*-]*duration[ \t]*:[ \t]*(\d{1,3})(?:[ \t]*(?:seconds?|secs?|s)\b)?',part)
         interval=SCRIPT_RANGE.search(title);explicit=SCRIPT_DURATION.search(title)
         sec=int(duration_line[1]) if duration_line else int(interval[2])-int(interval[1]) if interval else int(explicit[1]) if explicit else default
         if not 4<=sec<=30:raise ValueError(f'Clip {i+1}: {sec} seconds is outside Seedance’s 4–30 second range. Split the script yourself; no timings are rewritten.')
@@ -77,7 +77,7 @@ def full_script_parts(raw,default,continuing=False,source=None):
         switch=re.search(r'(?i)\[\s*(NEW(?: SCENE)?|EXTEND)\s*\]|(?:[:—–-]\s*|^\s*transition\s*:\s*)(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',title)
         if not switch:switch=re.search(r'(?im)^[ \t]*transition[ \t]*:[ \t]*(NEW SCENE|EXTEND(?:\s+CLIP\s*#?\s*\d+)?)\b',part)
         mode=next((x for x in switch.groups() if x),None) if switch else None
-        method=re.search(r'(?im)^[ \t]*(?:[-*]+[ \t]*)*generation method[ \t]*:[ \t]*(?:\*\*)?([^\n]+)',part)
+        method=re.search(r'(?im)^[ \t*-]*generation method[ \t]*:[ \t]*(?:\*\*)?([^\n]+)',part)
         if method:
             declared=method[1].strip()
             method_mode='extend' if re.match(r'(?i)(?:NATIVE\s+(?:VIDEO\s+)?)?EXTENSION\b|EXTEND\b',declared) else 'new_scene' if re.match(r'(?i)NEW\b|FRESH\b',declared) else None
@@ -705,7 +705,7 @@ class AutoFilm:
             # These descriptive fields are NOT needed to execute a supplied script.
             # Derive a stable local index; no model-written screenplay to truncate,
             # omit or exceed a length limit. Scene text remains entirely verbatim.
-            title_line=re.search(r'(?im)^[ \t]*(?:[#*]+[ \t]*)*TITLE[ \t]*:[ \t]*(.+)$',j['script_global'])
+            title_line=re.search(r'(?im)^[ \t#*]*TITLE[ \t]*:[ \t]*(.+)$',j['script_global'])
             title=(title_line[1].strip().strip('*') if title_line else p.name)[:100] or 'Untitled production'
             story='\n'.join(x['title'] for x in j['script_sections'])
             style='Follow the exact original production directions and scene scripts.'
