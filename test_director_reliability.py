@@ -86,6 +86,34 @@ class ReliabilityTests(unittest.TestCase):
         s.production_write(self.p,{'id':'one','state':'uncertain','scenes':[]})
         with self.assertRaisesRegex(ValueError,'unresolved'):
             s.production_action(self.p,'cancel',{'id':'one','confirm':True})
+    def test_saved_reference_receipt_recovered_without_charge(self):
+        from PIL import Image
+        basename='reference_recovery_'+'a'*24
+        Image.new('RGB',(16,16)).save(self.p/'Media'/(basename+'.png'))
+        ref={'name':'Room','model':'gpt-image-2','recovery_basename':basename,'submission_stage':'provider'}
+        job={'state':'submitting','spent_estimate':.015,'new_references':[ref],'scenes':[]}
+        with patch.object(s,'remember') as remember:
+            self.assertTrue(s.production_recover_reference(self.p,job))
+            remember.assert_called_once()
+        self.assertEqual(ref['file'],basename+'.png')
+        self.assertEqual(job['spent_estimate'],.015)
+        self.assertEqual(job['state'],'queued')
+    def test_missing_image_receipt_never_resubmitted(self):
+        ref={'name':'Room','model':'gpt-image-2','recovery_basename':'reference_recovery_'+'b'*24,'submission_stage':'provider'}
+        job={'state':'submitting','spent_estimate':.015,'new_references':[ref],'scenes':[]}
+        self.assertFalse(s.production_recover_reference(self.p,job))
+        s.production_interrupted_submission(job,'timeout')
+        self.assertEqual(job['state'],'uncertain')
+        self.assertEqual(job['spent_estimate'],.015)
+    def test_safe_restart_resumes_and_preserves_intentional_pause(self):
+        job={'id':'test','state':'rendering','scenes':[{'task_id':'known-task','state':'rendering'}]}
+        with patch.object(s,'project_names',return_value=['sample']),patch.object(s,'project',return_value=self.p),patch.object(s,'production_read',return_value=job),patch.object(s,'production_start_worker') as start:
+            s.production_recover()
+            start.assert_called_once_with(self.p,job)
+            job['state']='paused'
+            start.reset_mock()
+            s.production_recover()
+            start.assert_not_called()
     def test_200_clip_bound(self):
         self.assertEqual(s.director_auto_bounds('Generate clips 30 through 229',30,self.ctx['saved_scenes']),229)
         with self.assertRaises(ValueError):s.director_auto_bounds('Generate clips 30 through 230',30,{})

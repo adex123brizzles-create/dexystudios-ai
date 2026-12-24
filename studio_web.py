@@ -3613,6 +3613,8 @@ def director_image(p,item,key):
     if model.startswith('gpt-image'):body.update(size={'1:1':'1024x1024','16:9':'1024x576','9:16':'576x1024'}[ratio],quality='auto')
     else:body.update(aspect_ratio=ratio,resolution='1k')
     if item['references']:body['images']=[{'image_url':e.image_data(target(p,x))} for x in item['references']]
+    checkpoint=item.get('_checkpoint')
+    if checkpoint:checkpoint('provider')
     data=e.api(e.ARGO,'/images/edits' if item['references'] else '/images/generations',key,body,600)
     raw=base64.b64decode(data['data'][0]['b64_json'],validate=True)
     if len(raw)>25*1024*1024:raise ValueError('Returned image too large.')
@@ -3620,7 +3622,16 @@ def director_image(p,item,key):
         im.verify();fmt=im.format
     ext={'PNG':'.png','JPEG':'.jpg','WEBP':'.webp'}.get(fmt)
     if not ext:raise ValueError('Unexpected image format.')
-    dest=e.unique(p/'Media','reference_'+item['name'],ext);dest.write_bytes(raw);return dest.name
+    base=item.get('recovery_basename')
+    if base:
+        if not re.fullmatch(r'reference_recovery_[a-f0-9]{24}',base):raise ValueError('Invalid reference recovery name.')
+        dest=p/'Media'/(base+ext)
+        tmp=dest.with_name('.'+dest.name+'.partial')
+        with tmp.open('wb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
+        tmp.replace(dest)
+    else:
+        dest=e.unique(p/'Media','reference_'+item['name'],ext);dest.write_bytes(raw)
+    return dest.name
 
 def director_worker(p,plan,run,key):
     # Durable intent record precedes every provider submission. No automatic retries after ambiguous failure.
@@ -4656,9 +4667,34 @@ def production_prompt(job,i):
     if row.get('quality_reset'):
         guidance+='\nQUALITY RESET (approved in production plan): use a fresh camera setup in the same scene, not native extension, even if the script says EXTEND. Start immediately at the next scripted action in the same time and location. Match the existing set, wardrobe, props, weather, lighting, character positions, direction of travel, and locked voices. Use the original reference images as identity masters, not degraded generated faces. Preserve every scripted action and line; do not replay, skip or add events. Choose a natural cinematic cut with no black frame or dissolve.'
         if i>0:guidance+='\nPrevious clip context (continuity only, do not repeat it): '+job['scenes'][i-1]['prompt'][-650:]
-    prompt=(job['global_prompt']+'\n\n'+row['prompt']+'\n\nDirection: generate only this numbered clip. '+guidance+'\n'+update).strip()
+    fallback=' '.join('Location continuity (text-only reference): '+x['prompt'] for x in job.get('new_references',[]) if x.get('skipped') and x['name'] in row.get('new_references',[]))
+    prompt=(job['global_prompt']+'\n\n'+row['prompt']+'\n\nDirection: generate only this numbered clip. '+guidance+'\n'+update+'\n'+fallback).strip()
     if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Queued instructions exceed the prompt limit. No generation submitted.')
     return prompt
+
+def production_recover_reference(p,job):
+    # Recover only an exact, durable receipt filename; never guess from similar names.
+    ref=next((x for x in job.get('new_references',[]) if x.get('submission_stage') and not x.get('file') and not x.get('skipped')),None)
+    if not ref:return False
+    base=ref.get('recovery_basename','')
+    if not re.fullmatch(r'reference_recovery_[a-f0-9]{24}',base):return False
+    from PIL import Image
+    for ext in ('.png','.jpg','.webp'):
+        path=p/'Media'/(base+ext)
+        if not path.is_file() or path.is_symlink():continue
+        try:
+            with Image.open(path) as im:im.verify()
+        except (OSError,ValueError):continue
+        ref['file']=path.name;ref.pop('submission_stage',None)
+        job.update(state='queued',error=None)
+        remember(p,ref['name'],[path.name])
+        return True
+    if ref.get('submission_stage')=='preflight':
+        job['spent_estimate']=round(max(0,job['spent_estimate']-e.IMAGE_RATES[ref['model']]),4)
+        ref.pop('submission_stage',None)
+        job.update(state='queued',error=None)
+        return True
+    return False
 
 def production_interrupted_submission(job,error):
     row=next((r for r in job.get('scenes',[]) if r.get('state')=='submitting' and not r.get('task_id')),None)
@@ -4676,6 +4712,7 @@ def production_worker(p,ident):
                 job=production_read(p)
                 if job['id']!=ident:return
                 if job['state']=='submitting':
+                    if production_recover_reference(p,job):production_write(p,job);continue
                     production_interrupted_submission(job,'Studio stopped during submission.');production_write(p,job);return
                 if job['state'] not in PRODUCTION_STATES:return
                 interrupted=[a for a in job.get('voice_attempts',[]) if a.get('state')=='analyzing']
@@ -4684,7 +4721,7 @@ def production_worker(p,ident):
                         attempt['state']='interrupted';job.setdefault('voice_warnings',[]).append('Voice analysis interrupted for '+', '.join(attempt['aliases'])+'. Same source will not be charged again automatically.')
                     production_write(p,job)
                 i=next((i for i,r in enumerate(job['scenes']) if r['state']!='done'),len(job['scenes']))
-                pending_ref=next((x for x in job.get('new_references',[]) if not x.get('file')),None)
+                pending_ref=next((x for x in job.get('new_references',[]) if not x.get('file') and not x.get('skipped')),None)
                 if job.get('pause_requested') and (i==len(job['scenes']) or not job['scenes'][i].get('task_id')):
                     job.update(state='paused',pause_requested=False);production_write(p,job);return
                 voice_attempt=None
@@ -4701,6 +4738,7 @@ def production_worker(p,ident):
                     if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
                     cost=e.IMAGE_RATES[pending_ref['model']]
                     if job['spent_estimate']+cost>job['estimated_cap']+1e-7:raise ValueError('New reference exceeds approved budget.')
+                    pending_ref.update(submission_stage='preflight',recovery_basename='reference_recovery_'+secrets.token_hex(12))
                     job.update(state='submitting',spent_estimate=round(job['spent_estimate']+cost,4));production_write(p,job);operation='reference'
                 elif i==len(job['scenes']):
                     job.update(state='assembling' if job['assemble'] else 'done')
@@ -4787,10 +4825,16 @@ def production_worker(p,ident):
                     if warnings:director_note(p,'Voice continuity review: '+'; '.join(warnings)+'. No video will be retaken or another speaker substituted.')
                 continue
             if operation=='reference':
-                name=director_image(p,pending_ref,key)
+                def ref_checkpoint(stage):
+                    with LOCK:
+                        live=production_read(p)
+                        if live['id']!=ident or live['state']!='submitting':raise RuntimeError('Production changed before image submission.')
+                        ref=next(x for x in live['new_references'] if x['name']==pending_ref['name'])
+                        ref['submission_stage']=stage;production_write(p,live)
+                name=director_image(p,dict(pending_ref,_checkpoint=ref_checkpoint),key)
                 with LOCK:
                     job=production_read(p);ref=next(x for x in job['new_references'] if x['name']==pending_ref['name'])
-                    ref['file']=name;job.update(state='queued',error=None);production_write(p,job)
+                    ref['file']=name;ref.pop('submission_stage',None);job.update(state='queued',error=None);production_write(p,job)
                     remember(p,ref['name'],[name])
                     director_note(p,'New approved reference created: '+ref['name'],outputs=[name])
                 continue
@@ -4856,7 +4900,9 @@ def production_worker(p,ident):
         with LOCK:
             job=production_read(p)
             if job and job['id']==ident:
-                if job['state']=='submitting':production_interrupted_submission(job,error_text(ex))
+                if job['state']=='submitting':
+                    if production_recover_reference(p,job):job.update(state='paused',error='Reference preparation interrupted. No duplicate generation was submitted. Resume safely.')
+                    else:production_interrupted_submission(job,error_text(ex))
                 else:job.update(state='assembly_failed' if job['state']=='assembling' else 'paused',error=error_text(ex))
                 production_write(p,job)
     finally:
@@ -4947,9 +4993,15 @@ def production_recover():
             p=project(name);job=production_read(p)
             if not job or job['state'] not in PRODUCTION_STATES:continue
             if job['state']=='submitting':
-                production_interrupted_submission(job,'Restart during submission.');production_write(p,job)
-            else:
-                job.update(state='paused',pause_requested=False,error='Studio restarted. Saved clips and provider task IDs are retained. Resume to continue without resubmitting completed clips.');production_write(p,job)
+                if not production_recover_reference(p,job):
+                    production_interrupted_submission(job,'Restart during submission.')
+                    if job['state']=='paused' and not job.get('pause_requested'):job.update(state='queued',error=None)
+                production_write(p,job)
+            if job['state'] in PRODUCTION_STATES:
+                if job.get('pause_requested') and not any(r.get('task_id') and r.get('state')!='done' for r in job['scenes']):
+                    job.update(state='paused',pause_requested=False,error=None);production_write(p,job)
+                else:
+                    production_start_worker(p,job)
         except Exception as ex:print('Production recovery:',error_text(ex),flush=True)
 
 # Separate persistent publishing namespace; never writes inside an existing project.
@@ -4961,7 +5013,7 @@ AUTOFILM=af.AutoFilm(sys.modules[__name__])
 MOVIE_INTELLIGENCE=mi.MovieIntelligence(sys.modules[__name__])
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='DexyStudio/5.6.21';protocol_version='HTTP/1.0'
+    server_version='DexyStudio/5.6.22';protocol_version='HTTP/1.0'
     def log_message(self,fmt,*args):pass
     def event(self,obj):
         with self.event_lock:
@@ -5003,7 +5055,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
-            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.21'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
+            if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.22'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
             if u.path=='/autopublisher':

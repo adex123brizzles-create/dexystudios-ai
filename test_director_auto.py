@@ -62,7 +62,10 @@ class DirectorAutoTests(unittest.TestCase):
     def test_image_uncertainty_no_retry(self):
         job=s.production_prepare(self.p,self.payload(self.plan(),new_references=['Mira']))
         job.update(id='director-auto-test',state='queued',pause_requested=False,assembly_file='unused.mp4');s.production_write(self.p,job)
-        with patch.object(s,'director_image',side_effect=TimeoutError('uncertain')) as mock:
+        def timed_out(p,item,key):
+            item['_checkpoint']('provider')
+            raise TimeoutError('uncertain')
+        with patch.object(s,'director_image',side_effect=timed_out) as mock:
             s.production_worker(self.p,job['id']);s.production_worker(self.p,job['id'])
         self.assertEqual(mock.call_count,1)
         self.assertEqual(s.production_read(self.p)['state'],'uncertain')

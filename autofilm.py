@@ -566,7 +566,9 @@ class AutoFilm:
                     j.update(state='uncertain',error='Server stopped during a paid request with no confirmed receipt. No automatic duplicate charge. Check the provider.')
                     self.save(p,j,False)
                 else:
-                    j.update(state='paused',pause_requested=False,error='Studio restarted. Original script, saved clips and provider task IDs are retained. Resume to continue.');self.save(p,j,False)
+                    if j.get('pause_requested'):
+                        j.update(state='paused',pause_requested=False,error=None);self.save(p,j,False)
+                    else:self.start(p,j)
             except Exception as ex:print('AutoFilm recovery:',self.s.error_text(ex),flush=True)
     def reserve(self,p,j,kind,amount=0):
         if j.get('inflight'):raise ValueError('Unreconciled paid request.')
