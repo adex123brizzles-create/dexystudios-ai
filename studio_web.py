@@ -1,5 +1,5 @@
 """Private native studio UI. Only reachable through the authenticated Caddy proxy."""
-import os, json, time, re, threading, secrets, shutil, mimetypes, math, hashlib
+import os, json, time, re, threading, secrets, shutil, mimetypes, math, hashlib, tempfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote, quote
@@ -20,6 +20,7 @@ MAX_UPLOAD=100*1024*1024
 MAX_CHAT_CHARS=60000
 MAX_SCREENPLAY_CHARS=600000
 MAX_PRODUCTION_CHARS=12000
+MAX_ASSEMBLY_CLIPS=200
 
 def validate_chat_message(b):
     text=b.get('text','');names=b.get('files',[])
@@ -1016,7 +1017,7 @@ def numbered_join_request(command):
     m=re.fullmatch(r'(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:join|stit?ch|combine|merge|assemble)\s+(?:the\s+)?(?:approved\s+)?clips?\s*#?('+_CLIP_NUMBER+r')\s*(?:to|through|[-–—])\s*(?:clip\s*#?)?('+_CLIP_NUMBER+r')(?:\s+(?:together|into one video|into a single video|into one movie))?(?:\s+please)?',q)
     if not m:return None
     a,b=map(clip_int,m.groups())
-    if not 1<=a<b<=9999 or b-a>=100:raise ValueError('Choose an ascending range of 2–100 numbered clips.')
+    if not 1<=a<b<=9999 or b-a>=MAX_ASSEMBLY_CLIPS:raise ValueError('Choose an ascending range of 2–200 numbered clips.')
     return a,b
 
 def all_approved_join_request(command):
@@ -1075,7 +1076,7 @@ def production_status(p, jobs=None, history=None, include_wallet=False):
             by_file.setdefault(name,set()).add((n,tid))
     expected.update(int(n) for n in review['approved'] if n.isdigit() and 1<=int(n)<=9999)
     # Fill only gaps inside the known range, never invent a missing beginning.
-    if expected and max(expected)-min(expected)<100:expected.update(range(min(expected),max(expected)+1))
+    if expected and max(expected)-min(expected)<MAX_ASSEMBLY_CLIPS:expected.update(range(min(expected),max(expected)+1))
     rows={}
     for n in sorted(expected):
         tids=groups.get(n,[])
@@ -1221,8 +1222,8 @@ def all_approved_join_proposal(p):
     if len(numbers)<2:
         return {'role':'assistant','text':'At least two numbered clips are needed to create an assembly. Approve the next saved take in Take manager, then ask me to stitch the right takes.','take_review_list':True}
     first,last=numbers[0],numbers[-1]
-    if last-first>=100:
-        return {'role':'assistant','text':'This timeline covers more than 100 clip numbers. Please choose a numbered range of 2–100 clips, for example “Join approved Clips 1–100”.','take_review_list':True}
+    if last-first>=MAX_ASSEMBLY_CLIPS:
+        return {'role':'assistant','text':'This timeline covers more than 200 clip numbers. Please choose a numbered range of 2–200 clips, for example “Join approved Clips 1–200”.','take_review_list':True}
     return clip_join_proposal(p,first,last)
 
 def approved_selection(p,first,last):
@@ -1234,6 +1235,7 @@ def approved_selection(p,first,last):
         if not name:issues.append(f'Clip {n}: '+('approved file is missing' if tid else 'no approved take'))
         elif states.get(n,{}).get('state')=='stale':issues.append(f'Clip {n}: selected take depends on superseded footage; review the production status and repair before assembly.')
         else:ordered.append(name)
+    if len(set(ordered))!=len(ordered):issues.append('The same video was selected more than once.')
     return ordered,issues
 
 def clip_join_proposal(p,first,last):
@@ -1250,7 +1252,7 @@ def bulk_join_selection(p):
     saved=[x for x in options if x['file']]
     numbers=sorted({x['clip_number'] for x in saved})
     if len(numbers)<2:return [],['At least two numbered saved clips are required.']
-    if numbers[-1]-numbers[0]>=100:return [],['Choose a range of at most 100 clips.']
+    if numbers[-1]-numbers[0]>=MAX_ASSEMBLY_CLIPS:return [],['Choose a range of at most 200 clips.']
     selected=[];issues=[]
     for n in range(numbers[0],numbers[-1]+1):
         choices=[x for x in saved if x['clip_number']==n and x['review_status'] not in ('rejected','superseded')]
@@ -1336,6 +1338,43 @@ def single_take_approval_message(result):
         if result[key]:lines.append(label+': '+', '.join(map(str,result[key]))+'.')
     lines.append('No videos were changed, generated or stitched. Existing approvals are preserved.')
     return '\n\n'.join(lines)
+
+def start_long_take_assembly(p,plan,current,rows,token,approval):
+    """Keep feature-length copying/verification off the HTTP request and global lock."""
+    ident='assembly_'+secrets.token_hex(12)
+    ACTIVE[p.name]=ident
+    current=list(current);plan=dict(plan);rows=list(rows) if rows is not None else None
+    def run():
+        output=None
+        # Work outside Media. A partially joined file cannot appear in the Library.
+        try:
+            with tempfile.TemporaryDirectory(prefix='.take-assembly-',dir=p) as temp:
+                output=Path(temp)/'movie.mp4'
+                e.copy_join([target(p,name) for name in current],output)
+                with LOCK:
+                    if rows is None:
+                        selected,issues=approved_selection(p,*plan['approved_range'])
+                    else:
+                        refreshed,issues=bulk_join_selection(p)
+                        selected=[x['file'] for x in refreshed]
+                        if [[x['clip_number'],x['task_id']] for x in refreshed]!=plan['bulk_takes']:issues.append('Selected takes changed.')
+                    if issues or selected!=current:raise ValueError('Selected takes changed during assembly. Request a fresh review.')
+                    if rows is not None:save_bulk_take_reviews(p,rows)
+                    dest=e.unique(p/'Media','joined_original_quality','.mp4')
+                    output.replace(dest)
+                    director_note(p,f'All {len(current)} selected clips stitched in numerical order without recompression. Originals preserved.',outputs=[dest.name],assembly_sources=current)
+        except Exception as ex:
+            director_note(p,'Assembly could not finish: '+error_text(ex)+'. Original takes remain intact; request a fresh assembly when ready.')
+        finally:
+            with LOCK:
+                if ACTIVE.get(p.name)==ident:ACTIVE.pop(p.name,None)
+    try:
+        record_typed_approval(p,approval)
+        director_note(p,f'Stitching {len(current)} clips in the background. The project remains available to view. Refresh to check the saved result; if interrupted, request a fresh assembly. No generation credits are used.')
+        threading.Thread(target=run,daemon=True).start()
+        PENDING.pop(token,None)
+    except Exception:
+        ACTIVE.pop(p.name,None);raise
 
 def register_local_take(p,number,name):
     if type(number) is not int or not 1<=number<=9999:raise ValueError('Enter a clip number from 1 to 9999.')
@@ -5944,6 +5983,8 @@ class Handler(BaseHTTPRequestHandler):
                         rows,issues=bulk_join_selection(p)
                         current=[x['file'] for x in rows]
                         if issues or current!=item[2] or [[x['clip_number'],x['task_id']] for x in rows]!=item[1]['bulk_takes']:raise ValueError('Selected takes changed since review. Request a fresh assembly.')
+                        if len(current)>100:
+                            start_long_take_assembly(p,item[1],current,rows,t,approval);return self.reply({'ok':True,'assembly_started':True})
                         out=e.chat_execute(item[1],current,p/'Media',p/'Voices')
                         save_bulk_take_reviews(p,rows);PENDING.pop(t)
                         record_typed_approval(p,approval)
@@ -5952,6 +5993,8 @@ class Handler(BaseHTTPRequestHandler):
                         if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
                         first,last=item[1]['approved_range'];current,issues=approved_selection(p,first,last)
                         if issues or current!=item[2]:raise ValueError('Approved takes changed since review. Request a fresh assembly before joining.')
+                        if len(current)>100:
+                            start_long_take_assembly(p,item[1],current,None,t,approval);return self.reply({'ok':True,'assembly_started':True})
                         out=e.chat_execute(item[1],current,p/'Media',p/'Voices');PENDING.pop(t)
                         record_typed_approval(p,approval)
                         append(p,{'role':'assistant','text':f'Approved Clips {first}–{last} joined in numerical order without recompression. All original takes remain in the Library.','outputs':[x.name for x in out],'assembly_sources':current});return self.reply({'ok':True})
@@ -6030,5 +6073,6 @@ if __name__=='__main__':
         # The default five-connection listen queue is too small for mobile browsers.
         request_queue_size=128
     StudioHTTPServer(('127.0.0.1',8502),Handler).serve_forever()
+
 
 

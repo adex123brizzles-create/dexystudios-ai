@@ -251,6 +251,44 @@ class StitchTest(unittest.TestCase):
         for name,data in original.items():self.assertEqual((self.p/'Media'/name).read_bytes(),data)
         self.assertFalse(s.PENDING)
 
+    def test_feature_length_129_clips_background_join_and_missing_guard(self):
+        import time
+        self.assertEqual(s.numbered_join_request('Join approved Clips 1–129'),(1,129))
+        self.assertEqual(s.numbered_join_request('Join approved Clips 1–200'),(1,200))
+        with self.assertRaises(ValueError):s.numbered_join_request('Join approved Clips 1–201')
+        paths=[]
+        for n in range(1,130):
+            name=f'clip{n:03}.mp4';path=self.p/'Media'/name;path.write_bytes(b'local sample')
+            paths.append(path);s.register_local_take(self.p,n,name)
+        result=s.approve_single_takes(self.p)
+        self.assertEqual(result['approved'],list(range(1,130)))
+        self.post('chat',text='Join all approved takes',files=[],mode='director')
+        review=e.read_chat(self.p)[-1];self.assertEqual(review['join_review'],[p.name for p in paths])
+        self.assertEqual(len(s.bulk_join_selection(self.p)[0]),129)
+        entered=threading.Event();release=threading.Event()
+        def copy_join(selected,out):
+            self.assertEqual(selected,paths);entered.set();release.wait(5);out.write_bytes(b'assembled');return out
+        try:
+            with patch.object(e,'copy_join',side_effect=copy_join):
+                result=self.post('action',token=review['approval'],approve=True)
+                self.assertTrue(result['assembly_started']);self.assertTrue(entered.wait(2))
+                self.assertIn(self.p.name,s.ACTIVE)
+                self.assertEqual(requests.get(self.base+'/studio-api/state',headers={'X-Dexy-Request':'1'},params={'project':self.p.name},timeout=2).status_code,200)
+                self.assertFalse(list((self.p/'Media').glob('joined*')))
+                release.set()
+                for _ in range(100):
+                    if self.p.name not in s.ACTIVE:break
+                    time.sleep(.02)
+                self.assertNotIn(self.p.name,s.ACTIVE)
+                self.assertEqual(e.read_chat(self.p)[-1]['assembly_sources'],[p.name for p in paths])
+                self.assertEqual(len(list((self.p/'Media').glob('joined*'))),1)
+                self.assertTrue(all(p.read_bytes()==b'local sample' for p in paths))
+        finally:release.set()
+        paths[79].unlink()
+        self.post('chat',text='Join all approved takes',files=[],mode='director')
+        self.assertIn('Clip 80: approved file is missing',e.read_chat(self.p)[-1]['text'])
+        self.assertNotIn('approval',e.read_chat(self.p)[-1])
+
     def test_bulk_stitch_changed_selection_blocks_execution(self):
         for name,n in [('a.mp4',1),('b.mp4',2)]:
             (self.p/'Media'/name).write_bytes(b'test')
@@ -264,4 +302,5 @@ class StitchTest(unittest.TestCase):
         self.assertEqual(r.status_code,400);join.assert_not_called()
 
 if __name__=='__main__':unittest.main()
+
 
