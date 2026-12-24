@@ -1616,6 +1616,23 @@ def save_physique_lock(p,b):
         af.atomic(p/'physique_locks.json',data)
         return data
 
+# Project-local, derived identity crop; original costume sheet remains in Media.
+_WILLIAMS_COSTUME_MASTER='reference_Mr._Williams_-_Standalone_Character_Reference_6bd033c1.png'
+_WILLIAMS_FACE_MASTER='reference_Williams_FACE_IDENTITY.png'
+
+def wardrobe_reference_roles(p,refs,prompt):
+    """Use the verified derived face crop in this movie only, not a costume sheet."""
+    if p.name!='Yhe uninvited husband' or _WILLIAMS_COSTUME_MASTER not in refs and _WILLIAMS_FACE_MASTER not in refs:
+        return refs,prompt
+    try:target(p,_WILLIAMS_FACE_MASTER)
+    except ValueError:return refs,prompt
+    refs=list(dict.fromkeys(_WILLIAMS_FACE_MASTER if n==_WILLIAMS_COSTUME_MASTER else n for n in refs))
+    images=[n for n in refs if Path(n).suffix.lower() in e.IMAGE]
+    if _WILLIAMS_FACE_MASTER in images:
+        index=images.index(_WILLIAMS_FACE_MASTER)+1
+        prompt+=f'\nCHIEF WILLIAMS — WARDROBE PRIORITY: @Image{index} is solely the face identity of Chief Williams (Mr. Williams); preserve facial features, age, beard and identity. It is not a costume, bead, cap, physique or colour reference. The current clip script is authoritative for his clothes and accessories. Never default to the red agbada, red cap or coral necklace from the old character sheet. If this scene specifies cream, white, dark, burgundy or any other clothing, reproduce that exact scripted clothing. Maintain the scripted same-scene wardrobe for extensions. Do not introduce him into a scene where he is not physically present. Keep all other characters, voices, dialogue and action unchanged.'
+    return refs,prompt
+
 def apply_physique_locks(p,text,refs,prompt):
     # Append only; preserve existing image token order. Explicit locked masters
     # are authoritative even when the planner selected a different cast sheet.
@@ -3221,6 +3238,8 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     prompt=str(plan.get('prompt') or command).strip()
     if auto_voice and action in ('video','extend') and (action=='extend' or plan.get('input_mode','reference')=='reference'):
         refs,prompt=apply_physique_locks(p,command+'\n'+prompt,refs,prompt)
+    if action=='extend' or action=='video' and plan.get('input_mode','reference')=='reference':
+        refs,prompt=wardrobe_reference_roles(p,refs,prompt)
     if action in ('video','extend','image') and len(prompt)>MAX_PRODUCTION_CHARS:
         return {'action':'chat','message':'Your full script is available in this conversation. The individual production prompt is too long. Tell me which scene or clip to prepare first (maximum 12,000 characters per video prompt). No media generation started.','references':[],'prompt':''}
     result={'action':action,'message':str(plan.get('message','Ready.'))[:12000 if action=='chat' else 3000],'references':refs,'prompt':prompt[:MAX_PRODUCTION_CHARS]}
@@ -3995,7 +4014,7 @@ def scene_reference_files(p,allowed,scene):
     return [n for n in allowed if n in required or n.lower().endswith('.wav')]
 
 def continuity_frame_direction(index,source):
-    return f'\nBOUNDARY STILL: @Image{index} is extracted from the ending of {source}. Use it only to match the opening pose, geography, placement, lighting and movement direction of this SAME scene. Original named images remain authoritative for face, physique and costume; do not copy any degraded texture or identity. Continue the next scripted action without repeating the preceding shot.'
+    return f'\nBOUNDARY STILL: @Image{index} is extracted from the ending of {source}. Use it only to match the opening pose, geography, placement, lighting and movement direction of this SAME scene. Original named character images remain authoritative for face and physique only unless explicitly designated costume references; match the wardrobe in the current script and same-scene continuity. Do not copy degraded texture or identity. Continue the next scripted action without repeating the preceding shot.'
 
 
 def director_extension_guard(modes,depth,limit,rows):
@@ -4669,7 +4688,7 @@ def production_prompt(job,i):
         if len(prompt)>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[row['model']]['prompt_max']):raise ValueError('Independent clip prompt exceeds the selected model limit.')
         return prompt
     extension=(row.get('render_mode')=='extend' if 'render_mode' in row else bool(job.get('source') or i>0))
-    guidance='MASTER REFERENCE PRIORITY: Use the attached original character stills for face, physique and defining details, and the attached voice samples for their assigned speakers. Preserve the supplied source video at its ending boundary, movement, setting and ambient sound, but do not inherit degraded facial detail, identity drift or voice drift from it. Follow the production wardrobe and appearance directions. Keep faces sharp and consistent with the masters throughout. No repeated source footage, no fade or cut to black.' if extension else 'Start a fresh shot in the location, time and setting described by this clip. Maintain character identity and story continuity with original stills and voice references only; no preceding video is supplied. No fade or cut to black.'
+    guidance='MASTER REFERENCE PRIORITY: Use the attached original character stills for face, physique and defining details only, and the attached voice samples for their assigned speakers. The explicit wardrobe and accessories in the current clip override any clothes visible in identity references. Preserve the supplied source video at its ending boundary, movement, setting and ambient sound, but do not inherit degraded facial detail, identity drift or voice drift from it. Follow the production wardrobe and appearance directions. Keep faces sharp and consistent with the masters throughout. No repeated source footage, no fade or cut to black.' if extension else 'Start a fresh shot in the location, time and setting described by this clip. Maintain character identity and story continuity with original stills and voice references only; no preceding video is supplied. No fade or cut to black.'
     if row.get('same_scene') and not extension:
         guidance='Fresh continuation of the SAME scene, not native extension. Match the preceding ending, exact next scripted action, set, time, wardrobe, props, position and voices. Original master stills are identity anchors. No repeated footage, no black frame.'
     if row.get('quality_reset'):
@@ -4855,6 +4874,7 @@ def production_worker(p,ident):
                         res=row.get('resolution',job['resolution']);sec=row.get('seconds',job['seconds']);context=job['context'];model=row.get('model',job['model']);ratio=row.get('ratio',job['ratio']);refs=director_voice_refs(p,job,row)
                         refs=list(dict.fromkeys(refs+[x['file'] for x in job.get('new_references',[]) if x.get('file') and x['name'] in row.get('new_references',[])]))
                         if job.get('director_auto'):refs,prompt=apply_physique_locks(p,row['prompt'],refs,prompt)
+                        refs,prompt=wardrobe_reference_roles(p,refs,prompt)
                         imgs=[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE]
                         voices=[target(p,n) for n in refs if n.lower().endswith('.wav')]
                         boundary=None
@@ -4871,6 +4891,7 @@ def production_worker(p,ident):
                             if boundary:labels[boundary['file']]='same-scene ending frame (continuity only)'
                             for alias,names in production_catalog(p).items():
                                 for n in names:labels.setdefault(n,alias)
+                            if p.name=='Yhe uninvited husband' and _WILLIAMS_FACE_MASTER in refs:labels[_WILLIAMS_FACE_MASTER]='Chief Williams (face identity only; scripted wardrobe)'
                             mapping=[f'@Image {k+1}: {labels.get(x.name,x.name)}' for k,x in enumerate(imgs)]+[f'@Audio {k+1}: {labels.get(x.name,x.name)} (voice reference)' for k,x in enumerate(voices)]
                             if mapping:prompt+='\nReference roles: '+'; '.join(mapping)
                             if job.get('auto_voice'):
