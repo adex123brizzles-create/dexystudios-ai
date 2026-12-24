@@ -467,6 +467,72 @@ def target(p,name):
     if not q.is_file() or q.is_symlink():raise ValueError('File not found.')
     return q
 
+# A single active, owner-issued link per exact video version. Store only a
+# cryptographic digest of the random capability, not the usable URL.
+def share_registry():
+    return ROOT.parent/(ROOT.name+'.secure-downloads.json')
+
+def read_shares():
+    path=share_registry()
+    if path.is_symlink():raise ValueError('Invalid share registry.')
+    if not path.exists():return {}
+    data=json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data,dict):raise ValueError('Invalid share registry.')
+    return data
+
+def write_shares(data):
+    path=share_registry();tmp=path.with_name('.'+path.name+'.'+secrets.token_hex(8))
+    try:
+        fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as f:json.dump(data,f)
+        tmp.replace(path)
+    finally:tmp.unlink(missing_ok=True)
+
+def video_fingerprint(st):
+    return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+
+def secure_share_action(p,b,action):
+    if b.get('project_id')!=project_identity(p):raise ValueError('Open the intended project again.')
+    name=b.get('file');asset=target(p,name)
+    if asset.suffix.lower() not in e.VIDEO:raise ValueError('Choose a saved video.')
+    now=time.time();identity=project_identity(p)
+    records={k:r for k,r in read_shares().items() if r['expires']>now}
+    matches=[(k,r) for k,r in records.items() if r['project_id']==identity and r['file']==name]
+    if action=='status':
+        row=next((r for k,r in matches if r['fingerprint']==video_fingerprint(asset.stat())),None)
+        return {'active':bool(row),'expires':row['expires'] if row else None}
+    if b.get('confirm') is not True:raise ValueError('Confirmation required.')
+    if action not in ('create','revoke'):raise ValueError('Unknown share action.')
+    for k,r in matches:records.pop(k)
+    if action=='revoke':
+        write_shares(records);return {'active':False}
+    hours=b.get('hours',24)
+    if type(hours) is not int or hours not in (1,6,24):raise ValueError('Choose 1, 6, or 24 hours.')
+    if len(records)>=100:raise ValueError('Revoke an existing link before creating another.')
+    token=secrets.token_hex(32);digest=hashlib.sha256(token.encode('ascii')).hexdigest()
+    expires=now+hours*3600
+    records[digest]={'project':p.name,'project_id':identity,'file':name,'fingerprint':video_fingerprint(asset.stat()),'expires':expires}
+    write_shares(records)
+    return {'active':True,'expires':expires,'path':'/secure-download/'+token}
+
+def open_secure_share(token):
+    # Only a valid, unexpired capability can open one exact file version.
+    # Open and verify the actual descriptor under LOCK before streaming.
+    with LOCK:
+        row=read_shares().get(hashlib.sha256(token.encode('ascii')).hexdigest())
+        if not row or row['expires']<=time.time():raise ValueError('Link unavailable.')
+        p=project(row['project'])
+        if project_identity(p)!=row['project_id']:raise ValueError('Link unavailable.')
+        asset=target(p,row['file'])
+        if asset.suffix.lower() not in e.VIDEO:raise ValueError('Link unavailable.')
+        fd=os.open(asset,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0))
+        file=os.fdopen(fd,'rb')
+        try:
+            if video_fingerprint(os.fstat(file.fileno()))!=row['fingerprint']:raise ValueError('Link unavailable.')
+            return file,asset.name
+        except Exception:
+            file.close();raise
+
 def retrieve_named_library_refs(p,command,chosen):
     """A name lookup is restricted to this project's own media and voices."""
     if not re.search(r'\b(?:library|saved (?:references?|media)|find (?:the |my )?)\b',command,re.I):return chosen
@@ -5251,6 +5317,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
         try:
+            if self.headers.get('X-Dexy-Share-Gateway')=='1':
+                match=re.fullmatch(r'/secure-download/([a-f0-9]{64})',u.path)
+                if not match or u.query:return self.reply({'error':'Link unavailable.'},404)
+                try:file,name=open_secure_share(match[1])
+                except Exception:return self.reply({'error':'Link unavailable or expired.'},404)
+                with file:return self.stream_media(file,name,True,secure=True)
+            if u.path.startswith('/secure-download/'):return self.reply({'error':'Link unavailable.'},404)
             if u.path=='/_stcore/health':return self.reply({'ok':True,'version':'5.6.23'} if UI.is_file() else {'error':'Studio UI missing'},200 if UI.is_file() else 503)
             if u.path=='/':
                 b=UI.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','private, no-store');self.end_headers();self.wfile.write(b);return
@@ -5339,7 +5412,9 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError):return
         except Exception as ex:self.reply({'error':error_text(ex)},400)
     def media(self,p,download,display_name=None):
-        n=p.stat().st_size;start=0;end=n-1;status=200
+        with p.open('rb') as f:return self.stream_media(f,p.name,download,display_name)
+    def stream_media(self,f,name,download,display_name=None,secure=False):
+        n=os.fstat(f.fileno()).st_size;start=0;end=n-1;status=200
         r=self.headers.get('Range','')
         if r:
             m=re.fullmatch(r'bytes=(\d*)-(\d*)',r)
@@ -5348,16 +5423,17 @@ class Handler(BaseHTTPRequestHandler):
             else:start=int(m[1]);end=min(n-1,int(m[2])) if m[2] else n-1
             if start>end or start>=n:self.send_response(416);self.send_header('Content-Range',f'bytes */{n}');self.end_headers();return
             status=206
-        self.send_response(status);self.send_header('Content-Type',mimetypes.guess_type(p.name)[0] or 'application/octet-stream');self.send_header('Accept-Ranges','bytes');self.send_header('Content-Length',str(max(0,end-start+1)));self.send_header('Cache-Control','private, no-store');self.send_header('X-Content-Type-Options','nosniff')
+        self.send_response(status);self.send_header('Content-Type',mimetypes.guess_type(name)[0] or 'application/octet-stream');self.send_header('Accept-Ranges','bytes');self.send_header('Content-Length',str(max(0,end-start+1)));self.send_header('Cache-Control','private, no-store');self.send_header('X-Content-Type-Options','nosniff')
         if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{n}')
-        if download:self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(display_name or p.name))
+        if download:self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(display_name or name))
+        if secure:
+            self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Robots-Tag','noindex, nofollow, noarchive')
         self.end_headers()
-        with p.open('rb') as f:
-            f.seek(start);remaining=end-start+1
-            while remaining>0:
-                b=f.read(min(remaining,256*1024))
-                if not b:break
-                self.wfile.write(b);remaining-=len(b)
+        f.seek(start);remaining=end-start+1
+        while remaining>0:
+            b=f.read(min(remaining,256*1024))
+            if not b:break
+            self.wfile.write(b);remaining-=len(b)
     def handle_chat(self,p,b):
         require_project_identity(p,b)
         command,names=validate_chat_message(b);mode=b.get('mode','local')
@@ -5708,6 +5784,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.streaming=False
         try:
+            if self.headers.get('X-Dexy-Share-Gateway')=='1':return self.reply({'error':'Not found'},404)
             self.guard();u=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(u.query).items()}
             if u.path=='/studio-api/upload':
                 with LOCK:
@@ -5769,6 +5846,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(move_library_media(b,restore=u.path.endswith('/restore')))
                 p=library_project(b.get('project')) if u.path=='/studio-api/delete' else project(b.get('project'))
                 require_project_identity(p,b)
+                if u.path.startswith('/studio-api/secure-share/'):
+                    return self.reply(secure_share_action(p,b,u.path.rsplit('/',1)[1]))
                 if u.path.startswith('/studio-api/movie-analysis/'):
                     action=u.path.rsplit('/',1)[1]
                     if action=='preview':return self.reply(MOVIE_INTELLIGENCE.preview(p,b.get('file')))
