@@ -7,6 +7,25 @@
     handle @health {
         reverse_proxy 127.0.0.1:8502
     }
+    # Only the exact bearer-token download route is public. All management,
+    # media, and project routes remain behind Basic authentication.
+    @secure_download {
+        method GET
+        path_regexp secure_download ^/secure-download/[a-f0-9]{64}$
+    }
+    handle @secure_download {
+        header {
+            X-Content-Type-Options nosniff
+            Referrer-Policy no-referrer
+            X-Frame-Options DENY
+            Cache-Control "private, no-store"
+            X-Robots-Tag "noindex, nofollow, noarchive"
+        }
+        reverse_proxy 127.0.0.1:8502 {
+            header_up -Authorization
+            header_up X-Dexy-Share-Gateway 1
+        }
+    }
     handle {
         route {
             basic_auth {
@@ -21,9 +40,11 @@
             @native path / /autopublisher /studio-api/*
             reverse_proxy @native 127.0.0.1:8502 {
                 header_up -Authorization
+                header_up -X-Dexy-Share-Gateway
             }
             reverse_proxy 127.0.0.1:8501 {
                 header_up -Authorization
+                header_up -X-Dexy-Share-Gateway
             }
         }
     }
