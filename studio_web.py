@@ -4121,6 +4121,44 @@ def director_missing_returning_voices(p,job,i):
         except ValueError:pass
     return [a for a in row.get('speakers',[]) if a.casefold() in sources and a.casefold() not in attached]
 
+def director_refresh_paused_voices(p,job,i):
+    """On explicit resume after a voice pause, reconcile the blocked speakers
+    with their current named project masters, never another project's files.
+    The original approval, completed rows and provider receipts stay intact.
+    """
+    if not job.get('director_auto') or not job.get('auto_voice') or i>=len(job['scenes']):return []
+    row=job['scenes'][i]
+    if row.get('task_id') or row.get('state')!='pending':return []
+    missing=director_missing_returning_voices(p,job,i)
+    catalog=production_catalog(p)
+    locks=job.setdefault('voice_locks',{})
+    for alias in missing:
+        # Exact character name only; reject ambiguous profile assignments.
+        candidates=list(dict.fromkeys(n for name,files in catalog.items()
+            if name.casefold()==alias.casefold() for n in files if n.lower().endswith('.wav')))
+        if len(candidates)!=1:continue
+        name=candidates[0]
+        owners=[a for a,items in catalog.items() if name in items]
+        if len({a.casefold() for a in owners})!=1:continue
+        try:
+            path=target(p,name)
+            e.validate_voice_refs(row.get('model',job['model']),[path],[],'reference')
+            if not af.AutoFilm.audible_wav(path):continue
+        except (ValueError,OSError,RuntimeError,EOFError,e.wave.Error):continue
+        old=set()
+        for key in list(locks):
+            if key.casefold()==alias.casefold():
+                old.add(locks.pop(key).get('file'))
+        old.discard(name)
+        # Remove superseded audio from future submissions, not saved history.
+        job['references']=[n for n in job.get('references',[]) if n not in old]
+        for pending in job['scenes'][i:]:
+            if pending.get('state')=='pending' and not pending.get('task_id') and isinstance(pending.get('references'),list):
+                pending['references']=[n for n in pending['references'] if n not in old]
+        if name not in job['references']:job['references'].append(name)
+        locks[alias]={'file':name,'source':'current saved character reference (resume)'}
+    return director_missing_returning_voices(p,job,i)
+
 def director_voice_extract(p,job,attempt):
     source=target(p,attempt['file'])
     segments,duration=identify_voice_segments(p,source,attempt['aliases'],[],KEYS['argo'],extra_context={'clip':attempt['number'],'prompt':attempt['prompt'],'director_voice_mapping':attempt.get('dialogue_map',{}),'all_scripted_speakers':attempt.get('source_dialogue_map',attempt.get('dialogue_map',{}))},strict=True)
@@ -4700,6 +4738,13 @@ def production_action(p,action,b):
     if action=='resume':
         if job['state'] not in ('paused','assembly_failed'):raise ValueError('Only a safely paused sequence can resume. Uncertain submissions require provider reconciliation.')
         if p.name in ACTIVE:raise ValueError('Previous worker is still stopping; refresh and try again.')
+        if p.name in CHAT_ACTIVE:raise ValueError('Wait for the current Director request to finish, then resume.')
+        if job.get('state')=='paused' and job.get('director_auto') and job.get('auto_voice') and 'voice verification is incomplete' in str(job.get('error','')):
+            i=next((i for i,r in enumerate(job['scenes']) if r['state']!='done'),len(job['scenes']))
+            missing=director_refresh_paused_voices(p,job,i)
+            if missing:
+                job['error']=f'Clip {job["scenes"][i]["number"]}: voice verification is incomplete for '+', '.join(missing)+'. Save one valid, audible WAV under the exact character name in this project, then Resume. No video submitted.'
+                production_write(p,job);return job
         job.update(state='queued',pause_requested=False,error=None);production_write(p,job);production_start_worker(p,job);return job
     if action=='retry':
         if job['state']!='failed' or p.name in ACTIVE:raise ValueError('Retry is available only after a confirmed provider failure.')

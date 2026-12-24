@@ -144,6 +144,61 @@ class DirectorAutoTests(unittest.TestCase):
         self.assertIn(f.name,s.director_voice_refs(self.p,job,job['scenes'][0]))
         self.assertNotIn(f.name,s.director_voice_refs(self.p,job,dict(job['scenes'][1],speakers=['Dexy'])))
 
+    def test_resume_reconciles_voice_corrected_after_approval(self):
+        import wave,struct
+        job=self.voice_job()
+        job['scenes'][0].update(state='done',file='Clip 6.mp4',task_id='saved-seven')
+        job['spent_estimate']=1.23
+        job.update(state='paused',error='Clip 8: voice verification is incomplete for Sandra. No video submitted.')
+        old=self.p/'Voices'/'old-sandra.wav'
+        old.write_bytes(b'old voice')
+        job['voice_locks']['Sandra']={'file':old.name}
+        job['references'].append(old.name)
+        s.production_write(self.p,job)
+        f=self.p/'Voices'/'corrected-sandra.wav'
+        with wave.open(str(f),'wb') as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(struct.pack('<h',800)*72000)
+        s.remember(self.p,'Sandra',[f.name])
+        with patch.object(s,'production_start_worker') as start:
+            result=s.production_action(self.p,'resume',{'id':job['id']})
+        self.assertEqual(result['state'],'queued')
+        start.assert_called_once()
+        self.assertEqual(result['scenes'][0],job['scenes'][0])
+        self.assertEqual(result['spent_estimate'],1.23)
+        self.assertEqual(result['estimated_cap'],job['estimated_cap'])
+        self.assertEqual(result['voice_locks']['Sandra']['file'],f.name)
+        self.assertIn(f.name,s.director_voice_refs(self.p,result,result['scenes'][1]))
+        self.assertNotIn(old.name,s.director_voice_refs(self.p,result,result['scenes'][1]))
+
+    def test_resume_imports_new_named_voice_not_in_original_reference_list(self):
+        import wave,struct
+        job=self.voice_job()
+        job['scenes'][0]['speakers']=['Sandra']
+        job.update(state='paused',error='Clip 7: voice verification is incomplete for Sandra. No video submitted.')
+        f=self.p/'Voices'/'new-sandra.wav'
+        with wave.open(str(f),'wb') as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(24000);w.writeframes(struct.pack('<h',800)*72000)
+        s.remember(self.p,'Sandra',[f.name]);s.production_write(self.p,job)
+        self.assertNotIn(f.name,job['references'])
+        with patch.object(s,'production_start_worker') as start:
+            result=s.production_action(self.p,'resume',{'id':job['id']})
+        self.assertEqual(result['state'],'queued')
+        self.assertIn(f.name,result['references'])
+        self.assertEqual(result['voice_locks']['Sandra']['file'],f.name)
+        start.assert_called_once()
+
+    def test_resume_does_not_submit_if_corrected_voice_is_invalid(self):
+        job=self.voice_job()
+        job.update(state='paused',error='Clip 7: voice verification is incomplete for Sandra. No video submitted.')
+        f=self.p/'Voices'/'bad.wav';f.write_bytes(b'not a wave')
+        s.remember(self.p,'Sandra',[f.name]);s.production_write(self.p,job)
+        with patch.object(s,'production_start_worker') as start:
+            result=s.production_action(self.p,'resume',{'id':job['id']})
+        self.assertEqual(result['state'],'paused')
+        self.assertIn('Sandra',result['error'])
+        self.assertIn('No video submitted',result['error'])
+        start.assert_not_called()
+
     def test_quality_guard_counts_the_actual_source_chain(self):
         for name in ('Clip 4.mp4','Clip 5.mp4','Original face master.png'):
             (self.p/'Media'/name).write_bytes(b'test')
