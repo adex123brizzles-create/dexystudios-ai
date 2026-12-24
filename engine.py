@@ -1,5 +1,5 @@
 """Local media tools and explicitly invoked cloud APIs for Dexy Studios."""
-import base64, io, json, math, re, subprocess, tempfile, uuid, shutil, wave
+import base64, io, json, math, re, subprocess, tempfile, uuid, shutil, wave, threading
 from pathlib import Path
 import requests
 import imageio_ffmpeg
@@ -225,28 +225,53 @@ def stream_signature(path):
     if any(a.get('codec_name') not in ('h264','hevc','av1','aac','mp3','alac') or not a.get('extradata_hash') for a in streams):raise ValueError('Codec configuration is not supported for verified stream-copy joining.')
     return [{k:a.get(k) for k in fields} for a in streams]
 
-def copy_join(paths,out):
+def copy_join(paths,out,progress=None):
     paths=list(map(Path,paths));out=Path(out)
-    sig=stream_signature(paths[0])
-    if any(stream_signature(p)!=sig for p in paths[1:]):raise ValueError('Clips have different stream settings. Download separately or enable high-quality re-encoding.')
-    expected=sum(info(p)['duration'] for p in paths)
+    def report(phase,done,total):
+        if progress:progress(phase,done,total)
+    def tracked_ff(args,phase,duration,folder,timeout):
+        if not progress:return ff(args,timeout=timeout)
+        log=folder/(phase+'.progress')
+        stop=threading.Event()
+        def monitor():
+            while not stop.wait(.5):
+                try:
+                    # FFmpeg reports output timestamps, not elapsed wall time.
+                    with log.open('rb') as f:
+                        f.seek(max(0,log.stat().st_size-8192));tail=f.read().decode(errors='replace')
+                    matches=re.findall(r'(?m)^out_time_us=(\d+)$',tail)
+                    if matches:report(phase,min(duration,int(matches[-1])/1_000_000),duration)
+                except OSError:pass
+        report(phase,0,duration)
+        thread=threading.Thread(target=monitor,daemon=True);thread.start()
+        try:ff(['-progress',log,'-nostats',*args],timeout=timeout)
+        finally:stop.set();thread.join()
+        report(phase,duration,duration)
+    sig=None;expected=0
+    report('Checking clips',0,len(paths))
+    for k,path in enumerate(paths):
+        signature=stream_signature(path)
+        if sig is None:sig=signature
+        elif signature!=sig:raise ValueError('Clips have different stream settings. Download separately or enable high-quality re-encoding.')
+        expected+=info(path)['duration']
+        report('Checking clips',k+1,len(paths))
     timeout=max(600,int(expected*8))
-    # Stage beside the output on the same filesystem so hardlinks work, and
-    # publish only after verifying the complete movie. No partial Library file.
     estimate=sum(p.stat().st_size for p in paths)
     if shutil.disk_usage(out.parent).free<estimate+max(8*1024*1024,int(estimate*.03)):
         raise ValueError('Not enough free project storage to stitch the selected movie. Original clips are unchanged.')
     with tempfile.TemporaryDirectory(prefix='.join-',dir=out.parent) as td:
         td=Path(td);parts=[];staged=td/'joined.mp4'
+        report('Preparing clips',0,len(paths))
         for k,path in enumerate(paths):
             part=td/f'part{k:03}{path.suffix.lower()}'
             try:part.hardlink_to(path.resolve())
             except OSError:shutil.copyfile(path,part)
             parts.append(part)
+            report('Preparing clips',k+1,len(paths))
         manifest=td/'list.txt';manifest.write_text('\n'.join("file '"+p.name+"'" for p in parts),encoding='utf-8')
-        ff(['-f','concat','-safe','1','-i',manifest,'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',staged],timeout=timeout)
+        tracked_ff(['-f','concat','-safe','1','-i',manifest,'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',staged],'Stitching footage',expected,td,timeout)
         if abs(info(staged)['duration']-expected)>max(.15,len(paths)*.08):raise ValueError('Joined duration does not match the source clips.')
-        ff(['-v','error','-xerror','-threads','2','-i',staged,'-map','0:v:0','-map','0:a:0?','-f','null','-'],timeout=timeout)
+        tracked_ff(['-v','error','-xerror','-threads','2','-i',staged,'-map','0:v:0','-map','0:a:0?','-f','null','-'],'Verifying movie',expected,td,timeout)
         staged.replace(out)
     return out
 
