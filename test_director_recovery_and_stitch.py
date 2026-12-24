@@ -110,6 +110,39 @@ class StitchTest(unittest.TestCase):
             time.sleep(.02)
         self.assertNotIn(self.p.name,s.ACTIVE)
         self.assertEqual(s.ASSEMBLY_PROGRESS[s.project_identity(self.p)]['state'],'done')
+    def test_secure_download_exact_file_expiry_revocation_and_gateway_isolation(self):
+        path=self.p/'Media'/'movie.mp4';path.write_bytes(b'0123456789')
+        (self.p/'Media'/'other.mp4').write_bytes(b'other secret')
+        body={'project_id':s.project_identity(self.p),'file':path.name}
+        gateway={'X-Dexy-Share-Gateway':'1'}
+        def download(url,headers=None):
+            return requests.get(self.base+url,headers=gateway if headers is None else headers,timeout=2)
+        link=self.post('secure-share/create',**body,hours=1,confirm=True)
+        self.assertTrue(link['active'])
+        self.assertEqual(download(link['path']).content,b'0123456789')
+        r=download(link['path'],dict(gateway,Range='bytes=2-5'))
+        self.assertEqual((r.status_code,r.content),(206,b'2345'))
+        self.assertEqual(download(link['path'],{}).status_code,404)
+        self.assertEqual(download(link['path']+'?file=other.mp4').status_code,404)
+        self.assertEqual(download('/studio-api/state').status_code,404)
+        self.assertEqual(download('/studio-api/media?project=Test%20film&file=other.mp4').status_code,404)
+        self.assertEqual(requests.post(self.base+'/studio-api/secure-share/create',headers=dict(gateway,**{'X-Dexy-Request':'1'}),json=body,timeout=2).status_code,404)
+        self.assertNotIn(link['path'].split('/')[-1],s.share_registry().read_text())
+        self.assertTrue(self.post('secure-share/status',**body)['active'])
+        rotated=self.post('secure-share/create',**body,hours=6,confirm=True)
+        self.assertEqual(download(link['path']).status_code,404)
+        self.assertEqual(download(rotated['path']).status_code,200)
+        self.post('secure-share/revoke',**body,confirm=True)
+        self.assertEqual(download(rotated['path']).status_code,404)
+        expiring=self.post('secure-share/create',**body,hours=1,confirm=True)
+        with patch.object(s.time,'time',return_value=expiring['expires']+1):
+            self.assertEqual(download(expiring['path']).status_code,404)
+        replaced=self.post('secure-share/create',**body,hours=1,confirm=True)
+        path.write_bytes(b'abcdefghij')
+        self.assertEqual(download(replaced['path']).status_code,404)
+        self.assertEqual(path.read_bytes(),b'abcdefghij')
+        self.assertEqual((self.p/'Media'/'other.mp4').read_bytes(),b'other secret')
+
     def test_director_http_stream_recovers_and_saves_reply(self):
         events=[error()]
         recovered=response(body={'choices':[{'message':{'content':REPLY}}]})
