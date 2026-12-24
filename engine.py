@@ -229,21 +229,25 @@ def copy_join(paths,out):
     paths=list(map(Path,paths));out=Path(out)
     sig=stream_signature(paths[0])
     if any(stream_signature(p)!=sig for p in paths[1:]):raise ValueError('Clips have different stream settings. Download separately or enable high-quality re-encoding.')
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            td=Path(td); parts=[]
-            for k,path in enumerate(paths):
-                part=td/f'part{k:03}{path.suffix.lower()}'
-                try:part.hardlink_to(path.resolve())
-                except OSError:shutil.copyfile(path,part)
-                parts.append(part)
-            manifest=td/'list.txt';manifest.write_text('\n'.join("file '"+p.name+"'" for p in parts),encoding='utf-8')
-            ff(['-f','concat','-safe','1','-i',manifest,'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',out])
-        expected=sum(info(p)['duration'] for p in paths)
-        if abs(info(out)['duration']-expected)>max(.15,len(paths)*.08):raise ValueError('Joined duration does not match the source clips.')
-        ff(['-v','error','-xerror','-i',out,'-map','0:v:0','-map','0:a:0?','-f','null','-'])
-    except Exception:
-        out.unlink(missing_ok=True);raise
+    expected=sum(info(p)['duration'] for p in paths)
+    timeout=max(600,int(expected*8))
+    # Stage beside the output on the same filesystem so hardlinks work, and
+    # publish only after verifying the complete movie. No partial Library file.
+    estimate=sum(p.stat().st_size for p in paths)
+    if shutil.disk_usage(out.parent).free<estimate+max(8*1024*1024,int(estimate*.03)):
+        raise ValueError('Not enough free project storage to stitch the selected movie. Original clips are unchanged.')
+    with tempfile.TemporaryDirectory(prefix='.join-',dir=out.parent) as td:
+        td=Path(td);parts=[];staged=td/'joined.mp4'
+        for k,path in enumerate(paths):
+            part=td/f'part{k:03}{path.suffix.lower()}'
+            try:part.hardlink_to(path.resolve())
+            except OSError:shutil.copyfile(path,part)
+            parts.append(part)
+        manifest=td/'list.txt';manifest.write_text('\n'.join("file '"+p.name+"'" for p in parts),encoding='utf-8')
+        ff(['-f','concat','-safe','1','-i',manifest,'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',staged],timeout=timeout)
+        if abs(info(staged)['duration']-expected)>max(.15,len(paths)*.08):raise ValueError('Joined duration does not match the source clips.')
+        ff(['-v','error','-xerror','-threads','2','-i',staged,'-map','0:v:0','-map','0:a:0?','-f','null','-'],timeout=timeout)
+        staged.replace(out)
     return out
 
 def join(paths,ratio,out):
@@ -707,3 +711,4 @@ def media_category(path):
         if n.startswith('generated_'):return 'Generated videos'
         return 'Imported / other videos'
     return 'Other'
+
