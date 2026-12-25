@@ -4,7 +4,7 @@ Isolate the chat handler from server startup, storage, and billable providers.
 import ast,re,types,json,tempfile
 from pathlib import Path
 src=ast.parse(Path("studio_web.py").read_text())
-names="frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
+names="role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
 for n in ast.walk(src):
     if isinstance(n,ast.FunctionDef) and n.name in names:exec(compile(ast.Module(body=[n],type_ignores=[]),'test','exec'))
 h=[dict(role='user',text='THE UNINVITED HUSBAND\nCLIP 2A — THE PROMOTION'),dict(role='assistant',approved_proposal={'prompt':'office'}),dict(role='assistant',task_id='a'),dict(role='assistant',voice_extension={'awaiting_selection':True})]
@@ -36,8 +36,8 @@ with tempfile.TemporaryDirectory() as d:
     assert new_scene_header('CLIP 2A\nGENERATION: NEW SCENE\nPreserve final frame for native extension')
     assert frame_sources(p,[],'clip 2B',True)[0].name=='b.mp4'
     files=lambda p:[dict(name=j['saved']) for j in jobs.values()]
-    role_video_candidates=role_thread=role_descriptions=character_labels=lambda *a:[]
-    numbered_voice_instruction=voice_role_declaration=prompt_clip_number=lambda *a:None
+    role_video_candidates=role_thread=lambda *a:[]
+    voice_role_declaration=voice_request=lambda *a:None
     _CLIP_NUMBER=r'\d+(?!\w)'
     assert role_selection(p,'CLIP 2B\nGENERATION: NATIVE EXTENSION OF CLIP 2A',[],h)['extension_source']=='a.mp4'
     jobs['dup']=dict(prompt='CLIP 2A',saved='dup.mp4')
@@ -48,3 +48,40 @@ with tempfile.TemporaryDirectory() as d:
     jobs['a']['review_status']='approved'
     assert lettered_source(p,'2A').name=='a.mp4'
     print('source, extension, ambiguity, approval, timing and mode passed')
+
+    script="""THE UNINVITED HUSBAND
+CLIP 4 — HOW MUCH DID HE HEAR?
+DURATION: 30 SECONDS
+FORMAT: 16:9 CINEMATIC
+GENERATION: NATIVE EXTENSION OF CLIP 3
+DEXY (curiously):
+"Richard, who are you begging like that?"
+RICHARD:
+"Ah! Guy, you scared me!"
+REFERENCE COUNT:
+2 image references — Dexy and Richard.
+2 voice references — Dexy and Richard.
+1 native extension video source — Clip 3.
+Use only approved references belonging to this project."""
+    jobs['three']=dict(clip_number=3,saved='three.mp4',production={'references':['richard.png','chief.wav']})
+    jobs['failed']=dict(clip_number=3,saved='failed.mp4',status='failed')
+    jobs['wrong']=dict(clip_number=3,saved='wrong.mp4',review_status='rejected')
+    memory=lambda p:{'Dexy':['dexy.png','dexy.wav'],'Richard':['richard.png','richard.wav']}
+    assert extension_declarations(script)=={'3'}
+    for line in ['GENERATION: NATIVE EXTENSION OF CLIP 3','1 native extension video source — Clip 3.']:
+        assert extension_declarations(line)=={'3'}
+    for q in (script,script.replace(' OF CLIP 3',' FROM CLIP 3'),script.split('1 native extension')[0],script.replace('GENERATION: NATIVE EXTENSION OF CLIP 3','')):
+        roles=role_selection(p,q,[],h,scene_text=q,voice_intent=q,source_hint='a.mp4')
+        assert roles['extension_source']=='three.mp4' and not roles['voice_sources']
+        assert set(roles['references'])=={'dexy.png','richard.png','dexy.wav','richard.wav'},roles
+    for q in (script.replace('Clip 3.', 'Clip 5.'),script.replace('3','9')):
+        try:role_selection(p,q,[],h)
+        except ValueError:pass
+        else:raise AssertionError('unsafe source fallback')
+    jobs['dup3']=dict(clip_number=3,saved='second.mp4')
+    try:role_selection(p,script,[],h)
+    except ValueError as ex:assert 'several' in str(ex)
+    else:raise AssertionError('ambiguous take')
+    jobs['three']['review_status']='approved'
+    assert role_selection(p,script,[],h)['extension_source']=='three.mp4'
+    print('Clip 4 native source, both portraits, both WAVs, conflicts and ambiguity passed')
