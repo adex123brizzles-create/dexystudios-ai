@@ -4,7 +4,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path.cwd()))
 import engine as e
 from PIL import Image
-names=set('scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
+names=set('contextual_review media_display_names scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
 for node in ast.walk(ast.parse(Path("studio_web.py").read_text())):
     if isinstance(node,ast.FunctionDef) and node.name in names:
         exec(compile(ast.Module(body=[node],type_ignores=[]),'offline','exec'))
@@ -45,12 +45,84 @@ with tempfile.TemporaryDirectory() as d:
             audio.setparams((1,2,16000,0,'NONE','NONE'))
             audio.writeframes(bytes(3*16000*2))
     (p/'director_memory.json').write_text(json.dumps(cast))
+    original=q
+    for q in ["foeget native extension lets generate Clips 4 using reference images","Forget native extension, let's generate Clip 4 using reference images"]:
+        assert standalone_correction(q)
+        test=replay(p)['proposal']
+        assert test['clip_number']==4 and test['action']=='video' and test['input_mode']=='reference'
+        assert not test.get('source') and set(test['references'])==set(cast['Richard']+cast['Dexy'])
+    history.extend([dict(role='user',text=q),dict(role='assistant',text='Message not completed')])
+    q='Clip 4'
+    retry=replay(p)['proposal']
+    assert retry['action']=='video' and retry['input_mode']=='reference' and not retry.get('source')
+    assert set(retry['references'])==set(cast['Richard']+cast['Dexy'])
+    del history[-2:]
+    q=original
     plan=replay(p)['proposal']
+    mixed=dict(plan,input_mode='first',model='seedance-2.5',resolution='720p',retake_of='saved')
+    assert clean_director(p,mixed,[],'Recreate clip 4',auto_voice=False)['input_mode']=='reference'
     assert plan['action']=='video' and 'source' not in plan and plan['clip_number']==4
     assert set(plan['references'])==set(cast['Richard']+cast['Dexy'])
     assert 'extension' not in plan['prompt'].lower() and 'Richard, who are you begging like that?' in plan['prompt']
+    # Use the real provider request builders, replacing all external IO.
+    assert '@Image 1' in plan['submitted_prompt'] and 'Director reference guide' in plan['submitted_prompt']
+    sheet='reference_boundary_scene_mock.jpg'
+    files=['Richard.png','Dexy.wav','Dexy.png',sheet,'Richard.wav']
+    script='RICHARD: "Wait."\nDEXY: "Why?"'
+    data=dict(action='video',model='seedance-2.6',references=files,prompt=script,voice_aliases=voice_aliases(p,files))
+    body=proposal_prompt(data,p)
+    assert body.startswith(script) and '@Image 1 — Richard' in body and '@Image 2 — Dexy' in body
+    assert '@Image 3 — Boundary sheet' in body and '@Audio 1 — voice of Dexy' in body
+    assert '@Audio 2 — voice of Richard' in body
+    assert proposal_prompt(dict(data,prompt=body),p).count('[Director reference guide]')==1
+    assert '@Image 1 — Dexy' in proposal_prompt(dict(data,references=files[1:]),p)
+    assert '@Image 4 — Planned visual reference for Jasmine' in proposal_prompt(dict(data,images=[{'name':'Jasmine'}]),p)
+    assert 'Unassigned visual' in proposal_prompt(dict(data,references=['unknown.png']),p)
+    assert 'Director reference guide' not in proposal_prompt(dict(data,model='wan-3'),p)
+    assert 'Director reference guide' not in proposal_prompt(dict(data,input_mode='first',references=['Dexy.png']),p)
+    (p/'physique_locks.json').write_text(json.dumps({'Dexy':dict(face='Dexy.png',body='shape.jpg')}))
+    roles=proposal_prompt(dict(data,references=['shape.jpg','Dexy.png']),p)
+    assert '@Image 1 — Dexy — body proportions only' in roles and '@Image 2 — Dexy — face identity only' in roles
+    (p/'physique_locks.json').unlink()
+    from unittest.mock import patch
+    image_paths=[p/'Media'/n for n in files if n.endswith(('.png','.jpg'))]
+    audio_paths=[p/'Voices'/n for n in files if n.endswith('.wav')]
+    source=p/'Media'/'previous.mp4'
+    source.write_bytes(b'mock')
+    upload=lambda path,*a:path.name
+    calls=[]
+    def capture(host,path,key,request):
+        calls.append(request)
+        return {'request_id':'test'}
+    with patch.multiple(e,argo_upload=upload,argo_audio_upload=upload,argo_video_upload=upload,
+                        api=capture,validate_voice_refs=lambda *a:None,info=lambda *a:dict(duration=10)):
+        e.submit('test',data['model'],body,10,'720p','16:9',image_paths,'reference',audio_paths)
+        extended=proposal_prompt(dict(data,action='extend',source=source.name),p)
+        e.submit_extension('test',source,extended.removeprefix('Extend forward: '),10,'720p',
+                           refs=image_paths,audio_refs=audio_paths,model=data['model'])
+    assert calls[0]['prompt']==body and calls[1]['prompt']==extended and '@Video 1 — extension source' in extended
+    for call in calls:
+        assert call['reference_images']==['Richard.png','Dexy.png',sheet]
+        assert call['reference_audios']==['Dexy.wav','Richard.wav']
+    print('Seedance reference roles and mocked new-scene and native-extension requests passed.')
     # Simulate the planner only. Verify context and server actions independently of model quality.
     state=scene_discussion(history)
+    before=set(PENDING)
+    ack=contextual_review(p,'ok',[],history,state,dict(action='chat',message='Clip 4 is awaiting review.'))
+    assert ack['text']=='Clip 4 is awaiting review.' and set(PENDING)==before
+    assert 'approval' not in contextual_review(p,'redo that one',[],history,state,dict(action='retake',clip=88))
+    assert contextual_review(p,'ok',[],history,state,dict(action='approve')) is None
+    changed=contextual_review(p,'abeg use their photos instead',[],history,state,
+                              dict(action='scene_edit',mode='standalone',clip=None))
+    assert changed['standalone_clip']==4 and not changed['proposal'].get('source')
+    assert set(changed['proposal']['references'])==set(plan['references'])
+    more=history+[changed]
+    revision=contextual_review(p,'Same lines, make Dexy angrier',[],more,scene_discussion(more),
+                               dict(action='revise',clip=None))
+    revised=revision['proposal']
+    assert 'make Dexy angrier' in revised['prompt'] and 'who are you begging' in revised['prompt']
+    assert revised['references']==changed['proposal']['references']
+    print('Contextual acknowledgement, correction, revision and out-of-scope retake checks passed.')
     assert state['clip']==4 and state['source']=='Clip 3 - Take 2.mp4'
     phrase="Keep what they say. I want to shoot that whole thing from scratch, abeg."
     request={'messages':[{'role':'system','content':'test'}]}
