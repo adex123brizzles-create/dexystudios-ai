@@ -3862,7 +3862,7 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
             if boundary and boundary['file'] not in refs:
                 refs.append(boundary['file']);result['references']=refs
                 direction=scene_direction(len(existing_images)+1) if boundary.get('scene_sheet') else continuity_frame_direction(len(existing_images)+1,previous)
-                mapped=proposal_prompt(dict(result,model=model,source=previous if action=='extend' else None,input_mode=input_mode))
+                mapped=proposal_prompt(dict(result,model=model,source=previous if action=='extend' else None,input_mode=input_mode),p)
                 if len(mapped)+len(direction)<=min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
                     result['prompt']+=direction;result['boundary_reference']=boundary
                     if boundary.get('scene_sheet'):result['message']+=' Added source views for wardrobe and location. Review the sheet for cast coverage.'
@@ -3912,6 +3912,10 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     if action in ('video','extend') and input_mode=='reference':
         required_scene_assets(p,command+'\n'+result['prompt'],refs)
     result.update(seconds=sec,resolution=res,ratio=ratio,model=model,input_mode=input_mode,estimate=round(cost+video_cost,4),voice_aliases=voice_aliases(p,refs))
+    if model.startswith('seedance-') and input_mode=='reference':
+        result['image_roles']={r['name']:r['purpose'] for r in reference_mapping(result,p) if r['kind']=='image'}
+        if len(proposal_prompt(result))>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
+            raise ValueError('The script and reference guide exceed the model limit. Shorten the prompt before generation.')
     number=plan.get('clip_number') or prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
     if type(number) is not int or not 1<=number<=9999:number=None
     if number:result['clip_number']=number
@@ -3956,7 +3960,7 @@ def manual_plan(p,b):
     return clean_director(p,plan,chosen,command,auto_voice=False)
 
 
-def reference_mapping(plan):
+def reference_mapping(plan,project=None):
     if plan.get('input_mode') in ('first','frames'):
         return [{'label':'First frame' if i==0 else 'Last frame','name':x,'kind':'image'} for i,x in enumerate(plan['references'])]
     refs=plan['references']; imgs=[x for x in refs if Path(x).suffix.lower() in e.IMAGE]; vids=[x for x in refs if Path(x).suffix.lower() in e.VIDEO]; audio=[x for x in refs if x.lower().endswith('.wav')]
@@ -3966,10 +3970,63 @@ def reference_mapping(plan):
         rows += [{'label':(f'<IMAGE_{len(imgs)+i}>' if plan.get('model')=='grok-imagine-video-1.5' else f'@image{len(imgs)+i+1}' if plan.get('model','').startswith('kling') else f'@Image {len(imgs)+i+1}'),'name':x['name'],'kind':'planned_image'} for i,x in enumerate(plan.get('images',[]))]
     rows += [{'label':f'@Video {i+1}','name':x,'kind':'video','source':x==plan.get('source')} for i,x in enumerate(vids)]
     rows += [{'label':f'@Audio {i+1}','name':x,'kind':'audio','character':plan.get('voice_aliases',{}).get(x,'')} for i,x in enumerate(audio)]
+    if plan['action'] in ('video','extend') and plan.get('model','').startswith('seedance-'):
+        # Bind by project file, never script order, upload position, or a guessed face.
+        roles=plan.get('image_roles',{}) if project is None else {}
+        if project is not None:
+            owners={}
+            for alias,group in memory(project).items():
+                if not isinstance(group,list):continue
+                for name in group:
+                    if isinstance(name,str):owners.setdefault(name,{})[alias.casefold()]=alias
+            locks={}
+            for alias,lock in physique_locks(project).items():
+                if not isinstance(lock,dict):continue
+                for kind in ('face','body'):
+                    name=lock.get(kind)
+                    if isinstance(name,str):
+                        owners.setdefault(name,{})[alias.casefold()]=alias
+                        locks.setdefault(name,set()).add(kind)
+            # Only use a loose file when its full label matches a known cast name
+            # or a standard named portrait. A group shot never becomes a face by position.
+            missing=[x['name'] for x in rows if x['kind']=='image' and x['name'] not in owners
+                     and not x['name'].startswith('reference_boundary_')]
+            if missing:
+                display=media_display_names(project)
+                cast=set(memory(project))|set(plan.get('voice_aliases',{}).values())
+                cast.update(scene_reference_names(plan.get('prompt',''),'(?:image|portrait|photo)'))
+                for name in missing:
+                    label=re.sub(r'[_-]+',' ',Path(display.get(name) or name).stem).strip()
+                    for alias in cast:
+                        if alias and re.fullmatch(r'(?:reference )?'+re.escape(alias)+r'(?: (?:cast reference |reference )?(?:portrait|headshot|face)(?: [0-9a-f]{8})?)?',label,re.I):
+                            owners.setdefault(name,{})[alias.casefold()]=alias
+            for name,aliases in owners.items():
+                if len(aliases)!=1:
+                    roles[name]='Shared reference for '+', '.join(aliases.values())+' — distinguish roles by scripted wardrobe and action. No exclusive face assignment.'
+                    continue
+                alias=' '.join(next(iter(aliases.values())).split())[:80]
+                kinds=locks.get(name,set())
+                if kinds=={'body'}:roles[name]=alias+' — body proportions only. Keep the assigned face.'
+                elif kinds=={'face'}:roles[name]=alias+' — face identity only. Use scripted wardrobe.'
+                elif kinds:roles[name]=alias+' — face and body proportions. Use scripted wardrobe.'
+                else:roles[name]=alias+' — preserve this subject’s appearance and facial features where applicable. Use scripted wardrobe.'
+        for row in rows:
+            name=row['name']
+            if row['kind']=='planned_image':
+                row['purpose']='Planned visual reference for '+name
+            elif row['kind']=='image':
+                if name.startswith('reference_boundary_scene_'):
+                    row['purpose']='Boundary sheet — match each character’s own wardrobe, hair, lighting and location only. No face assignment or split screen.'
+                elif name.startswith('reference_boundary_'):
+                    row['purpose']='Boundary frame — match wardrobe, pose, positions, lighting and location only. Never use as a face master.'
+                elif project is not None and project.name=='Yhe uninvited husband' and name==_WILLIAMS_FACE_MASTER:
+                    row['purpose']='Chief Williams — face only. Use scripted wardrobe.'
+                else:
+                    row['purpose']=roles.get(name,'Unassigned visual — '+name+'. Do not infer a character identity.')
     return rows
 
-def proposal_prompt(plan):
-    rows=reference_mapping(plan)
+def proposal_prompt(plan,project=None):
+    rows=reference_mapping(plan,project)
     def purpose(x):
         if x['kind']=='image' and x['name'].startswith('reference_boundary_scene_'):return ' (source scene wardrobe and setting only, no panels)'
         if x['kind']=='image' and x['name'].startswith('reference_boundary_'):return ' (preceding ending still; scene continuity only, not a master identity)'
@@ -3978,6 +4035,17 @@ def proposal_prompt(plan):
         if x['kind']=='audio':
             return ' (voice of '+x['character']+'; voice only)' if x.get('character') else ' (audio reference only)'
         return ''
+    if any(x.get('purpose') for x in rows):
+        lines=['[Director reference guide]']
+        for x in rows:
+            role=x.get('purpose') or purpose(x).strip(' ()') or 'visual reference only'
+            lines.append(x['label']+' — '+role)
+        lines.append('Keep each face, build, voice and dialogue with its assigned character. Never swap or duplicate people. Show only the scripted cast. Do not display these labels.')
+        lines.append('[/Director reference guide]')
+        # Retakes may reuse a previous automated submission. Replace only our own block.
+        script=re.sub(r'(?ms)^\[Director reference guide\]\n.*?^\[/Director reference guide\]\n?', '',plan['prompt'])
+        prompt=script+'\n'+'\n'.join(lines)
+        return ('Extend '+plan.get('direction','forward')+': '+prompt) if plan['action']=='extend' else prompt
     mapping='; '.join(x['label']+': '+x['name']+purpose(x) for x in rows)
     prompt=plan['prompt']+('\nReference mapping (use only as appropriate): '+mapping if mapping else '')
     return ('Extend '+plan.get('direction','forward')+': '+prompt) if plan['action']=='extend' else prompt
@@ -4019,7 +4087,9 @@ def proposal_item(p,plan):
     kinds=reference_mapping(plan)
     counts={k:sum(x['kind']==k for x in kinds) for k in ('image','video','audio')}
     message=plan['message']+f"\n\nEstimated media cost: ${plan['estimate']:.3f} · {counts['image']} image, {counts['video']} video, {counts['audio']} audio reference(s). Review and approve before generation. Estimate is not a settled charge."
-    return {'role':'assistant','text':message,'director':True,'approval':token,'proposal':dict(plan,mapping=reference_mapping(plan),submitted_prompt=proposal_prompt(plan))}
+    guide=[r['label']+' — '+r['purpose'] for r in kinds if r.get('purpose')]
+    if guide:message+='\n\nImage references for Seedance\n'+'\n'.join(guide)
+    return {'role':'assistant','text':message,'director':True,'approval':token,'proposal':dict(plan,mapping=kinds,submitted_prompt=proposal_prompt(plan))}
 
 def get_proposal(p,token):
     entry=PENDING.get(token)
@@ -5519,7 +5589,7 @@ def production_worker(p,ident):
                                 for n in names:labels.setdefault(n,alias)
                             if p.name=='Yhe uninvited husband' and _WILLIAMS_FACE_MASTER in refs:labels[_WILLIAMS_FACE_MASTER]='Chief Williams (face identity only; scripted wardrobe)'
                             mapping=[f'@Image {k+1}: {labels.get(x.name,x.name)}' for k,x in enumerate(imgs)]+[f'@Audio {k+1}: {labels.get(x.name,x.name)} (voice reference)' for k,x in enumerate(voices)]
-                            if mapping:prompt+='\nReference roles: '+'; '.join(mapping)
+                            if mapping and not (imgs and model.startswith('seedance-')):prompt+='\nReference roles: '+'; '.join(mapping)
                             if job.get('auto_voice'):
                                 locked=job.get('voice_locks',{})
                                 assignments=[f'@Audio{k+1} is exclusively {labels[x.name]}: preserve accent, pitch, timbre and cadence; never assign this voice to another speaker.' for k,x in enumerate(voices) if x.name in labels]
@@ -5529,6 +5599,15 @@ def production_worker(p,ident):
                                 if anchor:prompt+='\nVoice anchor for '+', '.join(anchor)+': where the existing dialogue allows, give each a clean solo 2–3 second spoken line with no overlapping voices or loud music. Preserve the exact script.'
 
                             if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Reference-mapped prompt exceeds the maximum length; no video submitted.')
+                        if imgs and model.startswith('seedance-'):
+                            # Render the same ordered guide after all automatic additions, including boundary sheets.
+                            submitted=[v.name for v in imgs+voices]
+                            mapped=proposal_prompt(dict(action='extend' if source else 'video',source=source,
+                                references=submitted,voice_aliases=voice_aliases(p,submitted),
+                                model=model,prompt=prompt),p)
+                            if len(mapped)>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
+                                raise ValueError('The script and reference guide exceed the model limit. No generation submitted.')
+                            prompt=mapped.removeprefix('Extend forward: ') if source else mapped
                         e.validate_video_settings(model,sec,res,ratio,imgs,voices,[source] if source else []);e.validate_voice_refs(model,voices,imgs,'reference')
                         key=KEYS['argo']
                         if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
@@ -6611,6 +6690,8 @@ class Handler(BaseHTTPRequestHandler):
                         if p.name in ACTIVE:raise ValueError('A director workflow is already running.')
                         if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
                         approved=edited_proposal(p,get_proposal(p,t),b)
+                        if item[1].get('image_roles') and approved.get('image_roles')!=item[1]['image_roles']:
+                            raise ValueError('Image assignments changed since review. Refresh the proposal to verify the new guide. No render started.')
                         check_current_sources(p,[approved.get('source')]+approved.get('references',[])+approved.get('visual_sources',[]))
                         PENDING.pop(t);record_typed_approval(p,approval);append(p,{'role':'assistant','text':'Approved production prompt and references.','approved_proposal':dict(approved,mapping=reference_mapping(approved),submitted_prompt=proposal_prompt(approved))});start_director(p,approved);return self.reply({'ok':True})
                     if item[1].get('bulk_takes'):
