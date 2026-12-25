@@ -4,7 +4,7 @@ Isolate the chat handler from server startup, storage, and billable providers.
 import math,ast,re,types,json,tempfile
 from pathlib import Path
 src=ast.parse(Path("studio_web.py").read_text())
-names="last_chat_video role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
+names="standalone_correction last_chat_video role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
 for n in ast.walk(src):
     if isinstance(n,ast.FunctionDef) and n.name in names:exec(compile(ast.Module(body=[n],type_ignores=[]),'test','exec'))
 h=[dict(role='user',text='THE UNINVITED HUSBAND\nCLIP 2A — THE PROMOTION'),dict(role='assistant',approved_proposal={'prompt':'office'}),dict(role='assistant',task_id='a'),dict(role='assistant',voice_extension={'awaiting_selection':True})]
