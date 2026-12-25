@@ -2354,6 +2354,25 @@ def numbered_voice_instruction(*texts):
         if parsed and parsed['aliases']:return clip_int(m[2]),parsed['aliases']
     return None
 
+def extension_declarations(text):
+    """Read only source directives. A CLIP 4 heading names the output."""
+    pattern=(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)?'
+             r'(?:(?:generation(?: mode)?[ \t]*:[ \t]*)?(?:native[ \t]+)?extension[ \t]+(?:of|from)'
+             r'|(?:\d+[ \t]+)?(?:native[ \t]+)?extension[ \t]+(?:video[ \t]+)?source[ \t]*(?:[:=—–-]))'
+             r'[ \t]*(?:(?:the|approved|original|saved|successful)[ \t]+)*clip[ \t]*#?[ \t]*(\d{1,4}[a-z]?)\b')
+    return {s.upper() for s in re.findall(pattern,text or '')}
+
+
+def scene_reference_names(text,kind):
+    """A count of saved portraits or voices does not identify a source video."""
+    pattern=r'(?im)^[ \t]*(\d+)[ \t]+'+kind+r'[ \t]+references?[ \t]*[:—–-][ \t]*([^\r\n]+)'
+    m=re.search(pattern,text or '')
+    if not m:return []
+    names=[s.strip(' .') for s in re.split(r'(?i)\s*(?:,|&|\band\b)\s*',m[2])]
+    if len(names)!=int(m[1]) or not all(re.fullmatch(r"[^\W\d_][\w .’'-]{0,60}",n) for n in names):return []
+    return names
+
+
 def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',voice_intent='',locked_voice_names=None,source_hint=None):
     """Resolve saved media from exact names, clip numbers, measured durations,
     user-selected references and explicit context. Never analyse unrelated video."""
@@ -2395,7 +2414,8 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     # Exact current filename declarations, then numbered takes, duration, and context.
     before_audio=re.split(r'(?:[.;\n]|,)?\s*(?:the\s+)?(?:other|remaining|second|another)\s+(?:video|clip)\s+(?:is|for|as)',q,maxsplit=1)[0]
     matches=[]
-    if latest_chat_extension(command):
+    declarations=extension_declarations(command+'\n'+scene_text)
+    if not declarations and latest_chat_extension(command):
         source,previous_plan=last_chat_video(p,h,[v.name for v in (locked or [])])
         matches=[source]
         # Carry over original reference plates and existing WAVs, not an
@@ -2416,7 +2436,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     # A bracketed EXTEND CLIP 5 heading describes the output, not Clip 5 as
     # the source. Look for an explicit source in the scene body instead.
     source_text=re.sub(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*)?\[EXTEND[ \t]+CLIP\b[^\n]*','',command+'\n'+scene_text)
-    number=re.search(r'\b(?:extend|continue|(?:native\s+)?extension)\s+(?:(?:only|directly|seamlessly)\s+)*(?:from\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
+    number=re.search(r'\b(?:extend|continue|(?:native\s+)?extension)\s+(?:(?:only|directly|seamlessly)\s+)*(?:(?:of|from)\s+)?(?:the\s+)?(?:approved\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
     if not number:number=re.search(r'\b(?:continuation\s+(?:of|from)|(?:final|last|end)\s+frame\s+of)\s+(?:the\s+)?clip\s*#?('+_CLIP_NUMBER+r')',source_text,re.I)
     duration=re.search(r'\b(?:extend|continue)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(\d{1,3})(?:[- ]second|\s*s(?:ec(?:ond)?s?)?\b)',q,re.I)
     descriptions=role_descriptions(command)+role_descriptions(scene_text)
@@ -2427,6 +2447,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         if jobs is None:jobs=clip_jobs(p)
         found=[];approved=[]
         for tid,row in jobs.items():
+            if row.get('deleted_output') or str(row.get('status','')).lower() in ('failed','error','cancelled','canceled','rejected'):continue
             if clip_job_number(row)!=n or row.get('review_status') in ('rejected','superseded'):continue
             name=saved_clip(p,tid,row)
             if not name:continue
@@ -2445,7 +2466,18 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         source=target(p,explicit.get('extension_source'))
         return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
     part=re.search(r'\b(?:extend|continue|(?:native\s+)?extension|continuation)\s+(?:(?:of|from|the|original|successful|approved|directly|seamlessly)\s+)*clip\s*#?(\d{1,4}[a-z])\b',source_text,re.I)
-    if part and not latest_chat_extension(command):
+    if len(declarations)>1:
+        raise ValueError('Conflicting extension sources: '+', '.join('Clip '+x for x in sorted(declarations))+'.')
+    if declarations:
+        label=next(iter(declarations))
+        if label.isdigit():
+            matches=numbered(int(label),local)
+            if not matches:raise ValueError(f'Clip {label} has no eligible saved video in this project.')
+            if len(matches)>1:raise ValueError(f'Clip {label} has several saved takes. Select the intended take or approve one.')
+        else:
+            matches=[lettered_source(p,label,bool(part and re.search(r'\boriginal\b',part[0],re.I)))]
+            if matches[0] not in local:raise ValueError('The requested source is unavailable or reserved for voice only.')
+    elif part and not latest_chat_extension(command):
         matches=[lettered_source(p,part[1],bool(re.search(r'\boriginal\b',part[0],re.I)))]
         if matches[0] not in local:raise ValueError('The requested source is unavailable or reserved for voice only.')
     if number and not matches:
@@ -2540,11 +2572,34 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         try:target(p,name)
         except ValueError:continue
         if name not in refs:refs.append(name)
+    if declarations:
+        # Prefer current scene masters over inputs from a previous scene with a different cast.
+        # Keep explicit selections and never infer identity from the position of a file.
+        for kind,suffixes in (('image',e.IMAGE),('(?:voice|audio)',{'.wav'})):
+            labels=scene_reference_names(scene_text or command,kind)
+            if not labels:continue
+            if suffixes=={'.wav'} and (requested_voice or locked or re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q,re.I)):continue
+            saved=memory(p)
+            wanted=[]
+            for label in labels:
+                group=next((v for a,v in saved.items() if a.casefold()==label.casefold() and isinstance(v,list)),[])
+                valid=[]
+                for name in group:
+                    if not isinstance(name,str) or Path(name).suffix.lower() not in suffixes:continue
+                    try:target(p,name)
+                    except ValueError:continue
+                    if name not in valid:valid.append(name)
+                if len(valid)==1:wanted.append(valid[0])
+            explicit_files=[x.name for x in chosen if x.suffix.lower() in suffixes]
+            if len(wanted)==len(labels) and len(explicit_files)<len(labels) and set(explicit_files)<=set(wanted):
+                refs[:]=[n for n in refs if Path(n).suffix.lower() not in suffixes]+list(dict.fromkeys(explicit_files+wanted))
     if requested_voice:return make(source,[])
     if locked is not None:return make(source,locked)
     # Audio-only roles persist across a short follow-up instruction like
     # "Extend the 15 sec clip". Do not treat other saved files as audio by default.
     separate_voice=bool(re.search(r'\b(?:other|second|another|remaining|first|third|fourth|fifth|selected|attached)\s+(?:video|clip)|\b(?:video|clip)\s*#?\d+|\.mp4\b|\bvoice[- ]only\b|\baudio[- ]only\b',voice_text,re.I))
+    if declarations and scene_reference_names(scene_text or command,'(?:voice|audio)') and not re.search(r'\b(?:voice|audio)[- ]only\b|\.mp4\b|\b(?:other|second|another|remaining|attached|selected)\s+(?:video|clip)\b|\b(?:voice|audio) references?\s+from\b',voice_text,re.I):
+        separate_voice=False
     if separate_voice and (extension_voice_roles(voice_text) or voice_role_declaration(voice_text)) and not re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q):
         others=[v for v in (selected or vids) if v!=source]
         if not others:others=[v for v in local if v!=source]
@@ -2724,7 +2779,7 @@ def prepare_voice_extension(p,roles,command,h,emit=None,refine=True):
         verified={**known,**{x['alias'].casefold():x for x in samples}}
         plan['required_voice_files']={a:verified[a.casefold()]['name'] for a in required_aliases}
         plan['message']='Extension selected. Verified voice references from Clip '+str(roles['voice_clip_number'])+' attached: '+', '.join(required_aliases)+'. Review before approval; no generation started.'
-    scene_speakers=character_labels(command,[])
+    scene_speakers=scene_reference_names(command,'(?:voice|audio)') or character_labels(command,[])
     if scene_speakers:plan['speakers']=scene_speakers
     checked=clean_director(p,plan,[],command,auto_voice=bool(scene_speakers and not extraction_sources))
     if checked['action']!='extend':return {'role':'assistant','text':checked['message'],'voice_extension':dict(roles,scene_prompt=command)}
@@ -5612,7 +5667,7 @@ class Handler(BaseHTTPRequestHandler):
             pending=pending_voice_roles(h)
             scene=is_extension_scene(command) and brief_number is None
             numbered_continuation=bool(prompt_clip_number(command) and re.search(r'\bcontinuation\s+(?:of|from)\s+(?:the\s+)?clip\s*#?'+_CLIP_NUMBER,command,re.I))
-            part_header=bool(re.search(r'(?im)^[ \t]*generation(?: mode)?\s*:\s*native extension (?:of|from) clip\s*#?\d+[a-z]\b',command))
+            part_header=bool(extension_declarations(command))
             direct=part_header or direct_extension_instruction(command) or latest_chat_extension(command) or numbered_continuation
             selected_videos=[x for x in chosen if x.suffix.lower() in e.VIDEO]
             older=role_previous_request(h);previous_source=role_previous_source_request(h)
@@ -5628,7 +5683,7 @@ class Handler(BaseHTTPRequestHandler):
                        or pending and (scene or direct or pending.get('awaiting_aliases') or resume_pending_scene(command))
                        or older and scene and not voice_request(command))
             if role_flow and not fresh and cfg.get('action') not in ('image','video') and not (not cfg and full_screenplay_message(command)):
-                original_command=command;roles=None;prior=dict(pending or {})
+                original_command=command;roles=None;prior={} if part_header else dict(pending or {})
                 # A source correction or voice-only assignment must not replace
                 # a saved screenplay or reinterpret an audio clip as footage.
                 retry=bool(resume_pending_scene(command))
@@ -5647,7 +5702,7 @@ class Handler(BaseHTTPRequestHandler):
                     # An earlier explicit chat-source selection takes priority
                     # over a numbered template pasted as scene directions.
                     intent=prior_source_request
-                prior_voice=command if extension_voice_roles(command) or voice_only else prior.get('voice_request_text') or older or ''
+                prior_voice=command if part_header or extension_voice_roles(command) or voice_only else prior.get('voice_request_text') or older or ''
                 locked=prior.get('voice_sources') if 'voice_sources' in prior else ([prior['voice_source']] if prior.get('voice_source') else None)
                 if voice_only and explicit is None:
                     try:
