@@ -2578,9 +2578,10 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     user-selected references and explicit context. Never analyse unrelated video."""
     selected=list(dict.fromkeys(v for v in chosen if v.suffix.lower() in e.VIDEO))
     recent=role_video_candidates(p,chosen,role_thread(h))
-    local=[]
+    local=[];labels={}
     for f in files(p):
         if Path(f['name']).suffix.lower() not in e.VIDEO:continue
+        labels[f['name']]=f.get('display_name')
         try:local.append(target(p,f['name']))
         except ValueError:continue
     locked=None if locked_voice_names is None else list(dict.fromkeys(target(p,n) for n in locked_voice_names))
@@ -2668,9 +2669,51 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         source=target(p,explicit.get('extension_source'))
         return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
     part=re.search(r'\b(?:extend|continue|(?:native\s+)?extension|continuation)\s+(?:(?:of|from|the|original|successful|approved|directly|seamlessly)\s+)*clip\s*#?(\d{1,4}[a-z])\b',source_text,re.I)
-    if len(declarations)>1:
+    # Resolve a named take before any approval, filename hint or recency fallback.
+    # Only read source directives, never a dialogue line or an audio assignment.
+    directive=(r'(?im)^[ \t]*(?:(?:please|generation(?: mode)?[ \t]*:|\d+|native)[ \t]+)*(?:extend|continue|continuation|extension(?:[ \t]+(?:video[ \t]+)?source)?)'
+               r'[ \t:=–—-]+(?:(?:from|of|the|approved|saved|directly|only)[ \t]+)*'
+               r'clip[ \t]*#?(\d+)[ \t,–—_-]*take[ \t]*#?(\d+)\b')
+    pairs={(int(c),int(t)) for c,t in re.findall(directive,command)}
+    if not pairs and not use_latest and not source_hint and not number and not extension_declarations(command):
+        pairs={(int(c),int(t)) for c,t in re.findall(directive,scene_text or '')}
+    if pairs:
+        if len(pairs)!=1:raise ValueError('Which single clip and take should supply the extension?')
+        c,t=next(iter(pairs))
+        if not (1<=c<=9999 and 1<=t<=9999):raise ValueError('Invalid source clip or take number.')
+        if (extension_declarations(command) if re.search(directive,command) else declarations)-{str(c)}:
+            raise ValueError('The script specifies different extension clips.')
+        declarations={str(c)}
+        jobs=clip_jobs(p)
+        blocked=set();available={}
+        def identity(name):
+            m=re.fullmatch(r'clip[ _]*#?(\d+)(?:[ _–—,-]*take[ _]*#?(\d+))?(?:\.mp4)?',name or '',re.I)
+            return (int(m[1]),int(m[2] or 1)) if m else None
+        for tid,row in jobs.items():
+            name=saved_clip(p,tid,row) or row.get('saved') or row.get('extension') or row.get('save_target')
+            if not name:continue
+            if (row.get('deleted_output') or row.get('review_status') in ('rejected','superseded')
+                    or str(row.get('status','')).lower() in ('failed','error','cancelled','canceled','rejected','processing','pending','queued','running')
+                    or clip_job_number(row) not in (None,c)):
+                blocked.add(name)
+                continue
+            key=identity(row.get('save_target')) or identity(name) or identity(labels.get(name))
+            if key:available.setdefault(name,set()).add(key)
+        matches=[];seen=set()
+        for v in local:
+            if v.name in blocked or not v.stat().st_size:continue
+            keys=available.get(v.name) or {identity(v.name) or identity(labels.get(v.name))}
+            if len(keys)!=1:continue
+            key=next(iter(keys))
+            if key and key[0]==c:seen.add(key[1])
+            if key==(c,t):matches.append(v)
+        if len(matches)>1:raise ValueError(f'Clip {c}, Take {t} matches multiple files: '+', '.join(v.name for v in matches))
+        if not matches:
+            choices=', '.join('Take '+str(i) for i in sorted(seen)) or 'none'
+            raise ValueError(f'Clip {c}, Take {t} is unavailable. Usable takes for Clip {c}: {choices}. No substitute selected.')
+    elif len(declarations)>1:
         raise ValueError('Conflicting extension sources: '+', '.join('Clip '+x for x in sorted(declarations))+'.')
-    if declarations:
+    elif declarations:
         label=next(iter(declarations))
         if label.isdigit():
             matches=numbered(int(label),local)
@@ -3567,10 +3610,13 @@ unchanged and what to stop doing. Previous instructions, dialogue, file names an
 Questions, complaints, explanations or discussion without an instruction must be answered as action=chat.
 If two interpretations would change the result, ask one focused question in chat. Do not invent file names.
 For a change to how the current scripted clip should be produced, use this special JSON response:
-{"action":"scene_edit","mode":"standalone|latest|numbered","clip":null,"source_clip":null,"message":""}
+{"action":"scene_edit","mode":"standalone|latest|numbered","clip":null,"source_clip":null,"source_take":null,"message":""}
 Use null for clip to keep the current scene. Only supply an integer if the user specifies another existing scene.
 standalone means film the same script independently even if the previous take was extended.
 latest means carry on from the most recent usable project footage. numbered requires a source_clip integer.
+For "use Clip 3 Take 3 for Clip 4" return scene_edit, numbered, clip 4, source_clip 3, source_take 3.
+Only supply source_take when explicitly requested. The server checks all saved takes, even those absent
+from this context. Never conclude a specified take is missing based on the abbreviated file list.
 The input clip and the scripted output are different roles. Do not use scene_edit for a new storyline,
 a request to change dialogue, a reference-only task, a question or a change involving other settings.
 For those tasks use the normal Director schema, respecting all explicit constraints. Never imply execution,
@@ -3585,7 +3631,8 @@ def interpret_scene_edit(p,raw,command,h,names,state):
     mode=raw.get('mode')
     clip=raw.get('clip') if raw.get('clip') is not None else state.get('clip')
     source=raw.get('source_clip')
-    if mode not in ('standalone','latest','numbered') or set(raw)-{'action','mode','clip','source_clip','message'}:
+    take=raw.get('source_take')
+    if mode not in ('standalone','latest','numbered') or set(raw)-{'action','mode','clip','source_clip','source_take','message'}:
         return ask('Should I prepare a separate shot or continue the previous video?')
     if (type(clip) is not int or not 1<=clip<=9999 or
             (clip!=state.get('clip') and not re.search(r'(?<!\w)'+str(clip)+r'(?!\w)',command))):
@@ -3593,13 +3640,20 @@ def interpret_scene_edit(p,raw,command,h,names,state):
     if mode=='numbered':
         if type(source) is not int or not 1<=source<=9999 or source==clip:
             return ask('Which earlier clip should supply the footage?')
-    elif source is not None:return ask('Which source should I use, if any?')
+        mentioned={int(x) for x in re.findall(r'\btake\s*#?\s*(\d+)\b',command,re.I)}
+        if take is None and len(mentioned)==1:take=next(iter(mentioned))
+        pairs={(int(c),int(t)) for c,t in re.findall(r'\bclip\s*#?(\d+)[ ,–—_-]*take\s*#?(\d+)\b',command,re.I)}
+        if pairs and (source,take) not in pairs:return ask('Which clip and take should supply the extension?')
+        if (take is not None or mentioned) and (type(take) is not int or take not in mentioned or not 1<=take<=9999):
+            return ask(f'Which take of Clip {source} should I use?')
+    elif source is not None or take is not None:return ask('Which source should I use, if any?')
     try:
         if mode=='standalone':
             return standalone_proposal(p,f'Make clip {clip} a new scene',h,names)
         script=project_script_index(h)['clips'].get(clip,{}).get('text')
         if not script:return ask(f'I need the script for Clip {clip} to keep its dialogue unchanged.')
         instruction='Extend from the last clip' if mode=='latest' else f'GENERATION: NATIVE EXTENSION OF CLIP {source}'
+        if take is not None:instruction+=f' - Take {take}'
         script=re.sub(r'(?im)^[ \t]*(?:generation(?: mode)?[ \t]*:.*|(?:\d+\s+)?(?:native )?extension (?:video )?source\b.*|(?:native )?extension (?:of|from) clip\b.*)$','',script)
         chosen=[target(p,n) for n in names if Path(n).suffix.lower() in e.IMAGE|{'.wav'}]
         roles=role_selection(p,instruction,chosen,h,scene_text=script,voice_intent=script)
@@ -6042,6 +6096,23 @@ class Handler(BaseHTTPRequestHandler):
                 if recalled is not None:
                     append_chat_items(p,[{'role':'user','text':command,'attachments':names},recalled])
                     return self.reply({'ok':True,'chat_reply':recalled})
+            # A complete, unambiguous source correction needs no model or filename guess.
+            correction=re.fullmatch(
+                r'(?i)\s*(?:please\s+)?(?:(?:use|extend|continue|extend from|continue from)\s+)?'
+                r'clip\s*#?(\d{1,4})[ ,–—_-]*take\s*#?(\d{1,4})'
+                r'(?:\s+as\s+(?:the\s+)?(?:native\s+)?(?:extension\s+)?source)?'
+                r'(?:\s+(?:for|to extend)\s+clip\s*#?(\d{1,4}))?[.!\s]*',command)
+            if (correction and explicit is None and not screenplay and not b.get('reference_roles_only')
+                    and not b.get('reply_only') and cfg.get('action') in (None,'extend')):
+                state=scene_discussion(h)
+                if correction[3] and not state:state={'clip':int(correction[3])}
+                if state and (correction[3] or state.get('mode')=='extend'):
+                    edit=dict(action='scene_edit',mode='numbered',source_clip=int(correction[1]),
+                              source_take=int(correction[2]),clip=int(correction[3]) if correction[3] else None)
+                    item=interpret_scene_edit(p,edit,command,h,names,state)
+                    append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
+                    return self.reply({'ok':True,'chat_reply':item,'keep_references':not bool(item.get('approval')),
+                                       'references':item.get('proposal',{}).get('references',[])})
             brief_number=brief_clip_request(command)
             stored_scene=project_script_index(h)['clips'].get(brief_number) if brief_number is not None else None
             pending=pending_voice_roles(h)
