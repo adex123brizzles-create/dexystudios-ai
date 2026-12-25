@@ -45,7 +45,16 @@ with tempfile.TemporaryDirectory() as d:
             audio.setparams((1,2,16000,0,'NONE','NONE'))
             audio.writeframes(bytes(3*16000*2))
     (p/'director_memory.json').write_text(json.dumps(cast))
+    original=q
+    for q in ["foeget native extension lets generate Clips 4 using reference images","Forget native extension, let's generate Clip 4 using reference images"]:
+        assert standalone_correction(q)
+        test=replay(p)['proposal']
+        assert test['clip_number']==4 and test['action']=='video' and test['input_mode']=='reference'
+        assert not test.get('source') and set(test['references'])==set(cast['Richard']+cast['Dexy'])
+    q=original
     plan=replay(p)['proposal']
+    mixed=dict(plan,input_mode='first',model='seedance-2.5',resolution='720p',retake_of='saved')
+    assert clean_director(p,mixed,[],'Recreate clip 4',auto_voice=False)['input_mode']=='reference'
     assert plan['action']=='video' and 'source' not in plan and plan['clip_number']==4
     assert set(plan['references'])==set(cast['Richard']+cast['Dexy'])
     assert 'extension' not in plan['prompt'].lower() and 'Richard, who are you begging like that?' in plan['prompt']
