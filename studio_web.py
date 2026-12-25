@@ -2444,7 +2444,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         # An explicitly attached replacement of a particular type takes priority.
         previous_refs=previous_plan.get('references',[])
         for name in previous_refs if isinstance(previous_refs,list) else []:
-            if not isinstance(name,str) or (requested_voice and name.startswith('reference_boundary_')):continue
+            if not isinstance(name,str) or name.startswith('reference_boundary_'):continue
             suffix=Path(name).suffix.lower()
             if suffix not in e.IMAGE|{'.wav'}:continue
             if suffix=='.wav' and re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q,re.I):continue
@@ -2582,7 +2582,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         previous_plan=recovered_take_plans(p).get(previous['task_id'],{})
     speakers={x.casefold() for x in character_labels(scene_text or command,h)}
     for name in previous_plan.get('references',[]) or []:
-        if not isinstance(name,str) or (requested_voice and name.startswith('reference_boundary_')):continue
+        if not isinstance(name,str) or name.startswith('reference_boundary_'):continue
         suffix=Path(name).suffix.lower()
         if suffix not in e.IMAGE|{'.wav'}:continue
         if suffix=='.wav' and re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q,re.I):continue
@@ -2802,6 +2802,7 @@ def prepare_voice_extension(p,roles,command,h,emit=None,refine=True):
         plan['message']='Extension selected. Verified voice references from Clip '+str(roles['voice_clip_number'])+' attached: '+', '.join(required_aliases)+'. Review before approval; no generation started.'
     scene_speakers=scene_reference_names(command,'(?:voice|audio)') or character_labels(command,[])
     if scene_speakers:plan['speakers']=scene_speakers
+    plan['director_continuity']=True
     checked=clean_director(p,plan,[],command,auto_voice=bool(scene_speakers and not extraction_sources))
     if checked['action']!='extend':return {'role':'assistant','text':checked['message'],'voice_extension':dict(roles,scene_prompt=command)}
     if refine:checked=direct_extension_acting(p,checked,checked['prompt'],h,emit)
@@ -3582,7 +3583,7 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
         result['prompt']=re.sub(r'(?im)^([ \t]*(?:\*{1,2})?(?:aspect ratio|format)[ \t]*[:=][ \t]*)\d{1,4}:\d{1,4}\b',lambda m:m[1]+ratio,result['prompt'])
     if action=='extend' and res not in e.EXTENSION_RATES[model]:raise ValueError('Choose a supported extension resolution.')
     input_mode='reference' if action=='extend' else plan.get('input_mode','reference')
-    if auto_voice and isinstance(model,str) and model.startswith('seedance-') and input_mode=='reference' and (action=='extend' and plan.get('direction','forward')=='forward' or action=='video' and plan.get('same_scene_continuation') is True):
+    if (auto_voice or plan.get('director_continuity')) and isinstance(model,str) and model.startswith('seedance-') and input_mode=='reference' and (action=='extend' and plan.get('direction','forward')=='forward' or action=='video' and plan.get('same_scene_continuation') is True):
         previous=source.name if action=='extend' else plan.get('continuity_source')
         # Never attach the previous scene when explicitly starting a new one.
         marked_new=bool(re.search(r'(?im)^\s*(?:CLIP[^\n]*\[\s*NEW(?: SCENE)?\s*\]|(?:TRANSITION|OPENING MODE)\s*:\s*NEW SCENE)',command))
@@ -3592,20 +3593,24 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
                 n=prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
                 if not last or previous!=last['file'] or (n is not None and n!=last['clip_number']+1) or marked_new:previous=None
             except ValueError:previous=None
-        if previous:
+        if previous and not marked_new and not new_scene_header(command):
             existing_images=[target(p,x) for x in refs if Path(x).suffix.lower() in e.IMAGE]
             # Reserve slots for planned images and video inputs. If capacity
             # is full, keep the user's original refs; never silently drop one.
             reserved=existing_images+result['images']
             existing_voices=[target(p,x) for x in refs if x.lower().endswith('.wav')]
             extra_videos=sum(Path(x).suffix.lower() in e.VIDEO and x!=previous for x in refs)+int(action=='extend')
-            boundary=boundary_reference(p,previous,model,sec,res,ratio,reserved,existing_voices,extra_videos)
+            boundary=boundary_reference(p,previous,model,sec,res,ratio,reserved,existing_voices,extra_videos,native=action=='extend')
             if boundary and boundary['file'] not in refs:
                 refs.append(boundary['file']);result['references']=refs
-                direction=continuity_frame_direction(len(existing_images)+1,previous)
-                if len(result['prompt'])+len(direction)<=min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
+                direction=scene_direction(len(existing_images)+1) if boundary.get('scene_sheet') else continuity_frame_direction(len(existing_images)+1,previous)
+                mapped=proposal_prompt(dict(result,model=model,source=previous if action=='extend' else None,input_mode=input_mode))
+                if len(mapped)+len(direction)<=min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
                     result['prompt']+=direction;result['boundary_reference']=boundary
-                else:refs.remove(boundary['file'])
+                    if boundary.get('scene_sheet'):result['message']+=' Added source views for wardrobe and location. Review the sheet for cast coverage.'
+                else:
+                    refs.remove(boundary['file'])
+                    result['message']+=' No room for additional continuity guidance.'
             elif not boundary:
                 result['message']+=' Ending frame unavailable or model reference capacity full; using available project references.'
     if action!='extend':
@@ -3706,6 +3711,7 @@ def reference_mapping(plan):
 def proposal_prompt(plan):
     rows=reference_mapping(plan)
     def purpose(x):
+        if x['kind']=='image' and x['name'].startswith('reference_boundary_scene_'):return ' (source scene wardrobe and setting only, no panels)'
         if x['kind']=='image' and x['name'].startswith('reference_boundary_'):return ' (preceding ending still; scene continuity only, not a master identity)'
         if plan['action']=='extend' and x['kind']=='video':
             return ' (extension source; '+('new footage ends at its opening' if plan.get('direction')=='backward' else 'continue from its ending')+')' if x.get('source') else ' (visual reference only; do not extend this video)'
@@ -4256,7 +4262,69 @@ def director_extension_lineage(p,source):
     return None,root
 
 
-def boundary_reference(p,source,model,seconds,res,ratio,imgs,voices,video_count=0):
+def scene_sheet(path,output):
+    """Sample locally, keeping the whole shot. Face counts are not identity labels."""
+    import cv2
+    from PIL import Image,ImageOps
+    cv2.setNumThreads(1)
+    detector=cv2.CascadeClassifier(cv2.data.haarcascades+'haarcascade_frontalface_default.xml')
+    duration=e.info(path)['duration']
+    count=max(4,min(24,round(duration*2)))
+    with tempfile.TemporaryDirectory() as folder:
+        root=Path(folder)
+        # One bounded decode. Keep thumbnails on disk, not a decoded movie in RAM.
+        e.ff(['-threads','1','-i',path,'-map','0:v:0','-an','-filter_threads','1',
+              '-vf',f'fps={count/duration:.8f},scale=960:960:force_original_aspect_ratio=decrease',
+              '-frames:v',count,'-threads','1','-q:v','2',root/'view%03d.jpg'],90)
+        candidates=[]
+        for i,file in enumerate(sorted(root.glob('view*.jpg'))):
+            frame=cv2.imread(str(file))
+            if frame is None:continue
+            gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+            gray=cv2.resize(gray,None,fx=.5,fy=.5,interpolation=cv2.INTER_AREA)
+            if gray.std()<6 or gray.mean()<10:continue
+            faces=detector.detectMultiScale(cv2.equalizeHist(gray),1.1,5,minSize=(22,22))
+            detail=cv2.Laplacian(gray,cv2.CV_32F).var()
+            if detail<2:continue
+            sharp=min(1.,math.log1p(detail)/7)
+            signature=cv2.resize(frame,(24,16),interpolation=cv2.INTER_AREA)
+            candidates.append((file,signature,min(3,len(faces)),sharp,i))
+        if not candidates:raise ValueError('No usable source views.')
+        # Prefer a group shot, then different camera angles and costumes.
+        def difference(a,b):
+            return float(cv2.absdiff(a[1],b[1]).mean())
+        chosen=[max(candidates,key=lambda x:(x[2],x[3],x[4]))]
+        while len(chosen)<4:
+            options=[]
+            for view in candidates:
+                delta=min(difference(view,other) for other in chosen)
+                if delta<12:continue
+                score=min(1.,delta/60)+.35*view[3]+.25*min(view[2],1)+.12*view[2]
+                options.append((score,view))
+            if not options:break
+            chosen.append(max(options,key=lambda item:item[0])[1])
+        chosen.sort(key=lambda x:x[4])
+        with Image.open(chosen[0][0]) as first:w,h=first.size
+        cols=1 if len(chosen)==1 or (len(chosen)==2 and w>=h) else 2
+        if len(chosen)==3:cols=3 if h>w else 1
+        rows=math.ceil(len(chosen)/cols)
+        sheet=Image.new('RGB',(cols*w,rows*h),(20,20,20))
+        for index,view in enumerate(chosen):
+            with Image.open(view[0]) as img:
+                x,y=index%cols*w,index//cols*h
+                sheet.paste(ImageOps.pad(img.convert('RGB'),(w,h),color=(20,20,20)),(x,y))
+        sheet.save(output,format='JPEG',quality=94)
+        return [round((view[4]+.5)*duration/count,2) for view in chosen]
+
+
+def scene_direction(index):
+    return (f'\n@Image{index} shows views of the preceding scene for wardrobe and location only. '
+            'Match each returning character’s own clothing, accessories and hair, and preserve the set, props and lighting. '
+            'Follow the script for entrances, exits and deliberate changes. Keep approved identities and voices. '
+            'Continue the source video in one full frame. Never reproduce panels, duplicate people or replay earlier action.')
+
+
+def boundary_reference(p,source,model,seconds,res,ratio,imgs,voices,video_count=0,native=False):
     """Prepare a cached project-local boundary frame before a paid submission.
     Never displace a master image/voice or exceed the selected model's capacity.
     The preceding source is verified by the caller's scene routing.
@@ -4268,20 +4336,26 @@ def boundary_reference(p,source,model,seconds,res,ratio,imgs,voices,video_count=
         if path.suffix.lower() not in e.VIDEO:return None
         stats=path.stat()
         tag=hashlib.sha256(f'{path.name}:{stats.st_size}:{stats.st_mtime_ns}'.encode()).hexdigest()[:20]
-        name='reference_boundary_'+tag+'.png'
+        name=('reference_boundary_scene_'+tag+'.jpg' if native else 'reference_boundary_'+tag+'.png')
+        if native and (len(imgs)>=30 or len(imgs)+len(voices)+video_count>=50):return None
         out=p/'Media'/name
         # Reserve one slot for native source or separate visual video references.
         e.validate_video_settings(model,seconds,res,ratio,[*imgs,out],voices,[None]*video_count)
         if out.is_symlink():return None
-        if not out.exists():
-            tmp=out.with_name('.'+out.stem+'-'+secrets.token_hex(4)+'.png')
+        if not out.exists() or not out.stat().st_size:
+            tmp=out.with_name('.'+out.stem+'-'+secrets.token_hex(4)+out.suffix)
             try:
-                stamp=e.last_usable_frame(path,tmp)
+                if native:
+                    try:stamp=scene_sheet(path,tmp)
+                    except Exception:
+                        # Keep the existing single-shot fallback when local analysis fails.
+                        return boundary_reference(p,source,model,seconds,res,ratio,imgs,voices,video_count)
+                else:stamp=e.last_usable_frame(path,tmp)
                 if not tmp.is_file() or not tmp.stat().st_size:return None
                 tmp.replace(out)
             finally:tmp.unlink(missing_ok=True)
-        else:stamp='cached ending frame'
-        return {'file':name,'source_file':source,'position':stamp}
+        else:stamp='cached scene views' if native else 'cached ending frame'
+        return {'file':name,'source_file':source,'position':stamp,'scene_sheet':native}
     except (ValueError,RuntimeError,OSError):return None
 
 def scene_reference_files(p,allowed,scene):
@@ -5161,17 +5235,22 @@ def production_worker(p,ident):
                         imgs=[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE]
                         voices=[target(p,n) for n in refs if n.lower().endswith('.wav')]
                         boundary=None
-                        if job.get('director_auto') and (source or row.get('same_scene') or row.get('quality_reset')):
+                        if (source or (job.get('director_auto') and (row.get('same_scene') or row.get('quality_reset')))) and not new_scene_header(row.get('prompt','')):
                             prev=source or (job.get('boundary_source') if i==0 else job['scenes'][i-1].get('file'))
-                            boundary=boundary_reference(p,prev,model,sec,res,ratio,imgs,voices,int(bool(source)))
+                            boundary=boundary_reference(p,prev,model,sec,res,ratio,imgs,voices,int(bool(source)),native=bool(source))
                             if boundary:
-                                imgs.append(target(p,boundary['file']));refs.append(boundary['file'])
-                                prompt+=continuity_frame_direction(len(imgs),prev)
+                                note=scene_direction(len(imgs)+1) if boundary.get('scene_sheet') else continuity_frame_direction(len(imgs)+1,prev)
+                                if len(prompt)+len(note)+512<=min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
+                                    imgs.append(target(p,boundary['file']));refs.append(boundary['file'])
+                                    prompt+=note
+                                else:
+                                    boundary=None
+                                    row['continuity_warning']='Continuity sheet skipped to preserve the full script.'
                             elif prev:
                                 row['continuity_warning']='Ending frame not usable or reference capacity full; using available master assets and preserving the original clip.'
                         if job.get('director_auto'):
                             labels={x['file']:x['name'] for x in job.get('new_references',[]) if x.get('file')}
-                            if boundary:labels[boundary['file']]='same-scene ending frame (continuity only)'
+                            if boundary:labels[boundary['file']]='same-scene wardrobe and location views' if boundary.get('scene_sheet') else 'same-scene ending frame (continuity only)'
                             for alias,names in production_catalog(p).items():
                                 for n in names:labels.setdefault(n,alias)
                             if p.name=='Yhe uninvited husband' and _WILLIAMS_FACE_MASTER in refs:labels[_WILLIAMS_FACE_MASTER]='Chief Williams (face identity only; scripted wardrobe)'
@@ -5754,7 +5833,7 @@ class Handler(BaseHTTPRequestHandler):
                         for n in ([] if explicit is not None else prior.get('references',[])):
                             try:target(p,n)
                             except ValueError:continue
-                            if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and n not in roles['references'] and not (roles.get('required_voice_aliases') and n.startswith('reference_boundary_')):roles['references'].append(n)
+                            if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and n not in roles['references'] and not n.startswith('reference_boundary_'):roles['references'].append(n)
                     except ValueError as ex:
                         item=role_picker(p,chosen,h,original_command,str(ex),prior,cfg)
                         if actual_scene:item['voice_extension']['scene_prompt']=actual_scene
