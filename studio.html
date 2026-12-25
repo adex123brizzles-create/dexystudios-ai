@@ -316,6 +316,21 @@ aside{background:linear-gradient(180deg,#1c1c23 0%,#15161a 45%);border-right:1px
 .proposal-history-summary .caption{margin:0;line-height:1.3;font-size:11px;overflow-wrap:anywhere}
 .proposal-history-summary button{min-height:36px;padding:6px 11px;border:1px solid var(--edge);border-radius:8px;white-space:nowrap;color:var(--highlight)}
 #modalBody>.proposal{margin:0;box-shadow:none;padding:10px}
+</style><style>
+.modal .project-ref-picker{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.project-ref-picker .picker-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;overflow:auto;max-height:min(46dvh,410px);overscroll-behavior:contain;padding:2px;align-content:start}
+.project-ref-picker .picker-card{min-width:0;position:relative;background:#191a22;border:2px solid #ffffff20;border-radius:12px;overflow:hidden}
+.project-ref-picker .picker-card:has(:checked){border-color:#d6bdff;background:#403453}
+.project-ref-picker .picker-card:focus-within{outline:2px solid white}
+.modal .picker-card label{margin:0;display:block;cursor:pointer;color:#f4f1fb}
+.modal .picker-card input[type=checkbox]{position:absolute;right:7px;top:7px;z-index:1;width:20px;height:20px;margin:0;padding:0;accent-color:#caaaff;box-shadow:0 0 0 2px #15121c99;border-radius:4px}
+.picker-card .picker-frame{display:grid;place-items:center;aspect-ratio:4/3;background:#111119;overflow:hidden;position:relative}
+.picker-frame :is(img,video){position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+.picker-card .picker-title{display:block;padding:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+.picker-frame .picker-kind{position:absolute;left:5px;bottom:5px;background:#111b;color:white;padding:3px 6px;border-radius:6px;font-size:11px}
+.picker-grid .picker-audio,.picker-grid .caption{grid-column:1/-1}
+.picker-audio .picker-title{padding-right:36px}
+.picker-audio audio{display:block;width:100%;height:42px}
 </style></head>
 <body><div class="menu-overlay" id="overlay"></div><aside><div class="brand"><div class="mark">D</div><div class="brand-name">dexy studios<small>AI WORKSPACE</small></div></div><nav class="nav" id="nav"><button class="active" data-page="home"><i data-icon="home"></i>Home</button><button data-page="library"><i data-icon="library"></i>Library</button><button data-page="autofilm"><i data-icon="video"></i>AutoFilm / AutoAds</button><button data-page="chat"><i data-icon="chat"></i>AI Director</button><button id="searchNav"><i data-icon="search"></i>Search</button><div class="group">Manual tools</div><button data-page="video"><i data-icon="video"></i>Video</button><button data-page="extend"><i data-icon="extend"></i>Extend video</button><button data-page="image"><i data-icon="image"></i>Image</button><button data-page="voice"><i data-icon="audio"></i>Voice samples</button><button data-page="edit"><i data-icon="scissors"></i>Edit video</button></nav><div class="aside-bottom"><nav class="nav"><button data-page="settings"><i data-icon="settings"></i>Settings</button></nav><div class="account"><div class="avatar">D</div><div>Dexy Studios<small>Private workspace</small></div></div></div></aside><main class="workspace"><header class="top"><div class="top-left"><button aria-label="Open menu" class="icon-button mobile-menu" id="menu"><i data-icon="menu"></i></button><span class="crumb" id="crumb">Home</span></div><div class="top-right"><span class="preview-badge">PRIVATE STUDIO · 5.2</span><button type="button" class="wallet-button" id="walletButton" aria-label="ArgoLink wallet balance" title="ArgoLink wallet · click to refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="15" rx="3"/><path d="M3 9V6l13-3M21 11h-5a2 2 0 0 0 0 4h5"/></svg><span id="walletValue">Balance —</span></button><button aria-label="Settings" class="icon-button" id="topSettings"><i data-icon="settings"></i></button></div></header>
 <style>.batch-prompt{width:100%;min-height:180px;resize:vertical;line-height:1.55}.batch-settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.batch-settings-grid>div{min-width:0}.batch-settings-grid select{width:100%}.batch-advanced{border:1px solid var(--line);border-radius:13px;padding:12px}.batch-advanced>summary,.batch-clip-override>summary{cursor:pointer;font-weight:650}.batch-advanced[open]>summary{margin-bottom:10px}.batch-clip-override{border-top:1px solid var(--line);padding:10px 0}.batch-clip-override[open]>summary{margin-bottom:8px}.batch-advanced-list{gap:6px;max-width:100%}@media(max-width:350px){.batch-settings-grid{grid-template-columns:1fr}}</style><style>
@@ -500,8 +515,65 @@ function snapshotMedia(name,p=state.project,downloadVideo=false){
 function setBusy(b,msg=''){busy=b;$$('.send,.attach,.reference,.model-select,.mic,.proposal button,.proposal .render-settings select,.ref-remove,.generation-tabs button,#extensionControls select,#extensionControls button,#manualReview,#libraryUpload,#refreshLibrary,#newSpace,#manualForm button,#manualForm select,#manualForm textarea,#manualForm input,#manualToChat,#manualRefresh,#manualLibrary').forEach(x=>x.disabled=b);if(!b)$$('.proposal').forEach(p=>{const check=p.querySelector('.approval-label input'),approve=p.querySelector('.proposal-actions .solid');if(check&&approve)approve.disabled=check.disabled||!check.checked;const panel=p.querySelector('.render-settings');if(panel&&panel.syncSettings)panel.syncSettings()});$('#chatStatus').textContent=b?msg:'';if(b)notice(msg)}
 function stopPolls(){intervals.forEach(clearInterval);intervals=[];epoch++}
 function go(page){if(busy)return;if(page==='chat'&&!state.project){if(stateLoadError){notice('Project connection unavailable. Refresh Home or open a saved project first.');return}newSpace();return;}if(page==='home'){setMode('director');clearWorkflow();}document.body.classList.remove('drawer');current=page;$$('.page').forEach(x=>x.classList.toggle('active',x.id===page));$$('[data-page]').forEach(x=>x.classList.toggle('active',x.dataset.page===page));$('#crumb').textContent={home:'Home',chat:'AI Director',autofilm:'AutoFilm / AutoAds',library:'Library',settings:'Settings',manual:'Manual studio',tools:'Manual tools'}[page]||page;stopPolls();if(page!=='home'){stopShowcase();syncWorkflowMotion()}if(page==='settings')refreshShowcase(true);if(page==='home'){renderSpaces();refreshShowcase(true);if(showcaseAllowed()&&!showcaseTimer)playShowcase();load().catch(e=>notice(e.message))}if(page==='library'){filter='All';galleryProject='';gallerySelecting=false;gallerySelected.clear();$('#libraryDropdown').open=false;$('#libraryFilterLabel').textContent='Filters';refreshLibrary().catch(e=>notice(e.message))}if(page==='chat')renderThread({forceLatest:true});if(page==='autofilm')showAutoFilmProjects();if(page!=='chat')window.scrollTo(0,0)}
-function showModal(title,content){$('#modalTitle').textContent=title;const b=$('#modalBody');b.replaceChildren();if(typeof content==='string')b.append(el('p','notice',content));else b.append(content);$('#modal').classList.add('open');hydrate(b)}
-function closeModal(){$('#modal').classList.remove('open');$('#modalBody').querySelectorAll('.proposal-audio-modal audio').forEach(player=>player.pause());$('#modalBody').replaceChildren()}
+function openProjectReferencePicker(plan,isImage,addNames){
+ const panel=el('div','project-ref-picker'),filter=el('input'),list=el('div','picker-grid'),selected=new Set();
+ filter.type='search';filter.placeholder=isImage?'Find a picture':'Find a picture, voice or video';
+ filter.setAttribute('aria-label',filter.placeholder);
+ const project=state.project;
+ const candidates=state.files.filter(f=>!plan.references.includes(f.name)&&f.name!==plan.source&&
+  (isImage?/\.(png|jpe?g|webp)$/i.test(f.name):/\.(png|jpe?g|webp|wav|mp4|mov|mkv|webm|avi|m4v)$/i.test(f.name)));
+ const add=btn('Add selected references',safe(async()=>{
+  if(!selected.size)return notice('Select at least one file.');
+  if(await addNames([...selected]))closeModal();
+ }),'solid');
+ // Only fetch video frames for visible cards. Release decoders when scrolling or closing.
+ const observer=new IntersectionObserver(entries=>{
+  for(const {target:v,isIntersecting} of entries){
+   if(!list.contains(v))continue;
+   if(isIntersecting)v.src=v.dataset.preview;
+   else if(v.hasAttribute('src')){v.removeAttribute('src');v.load()}
+  }
+ },{root:list});
+ function clear(){
+  observer.disconnect();
+  list.querySelectorAll('audio,video').forEach(v=>{v.pause();v.removeAttribute('src');v.load()});
+  list.replaceChildren();
+ }
+ panel.disposePicker=clear;
+ function draw(){
+  clear();
+  const q=filter.value.trim().toLowerCase();
+  for(const f of candidates){
+   const title=mediaLabel(f)||f.name;
+   if(!(title+' '+f.name).toLowerCase().includes(q))continue;
+   const audio=/\.wav$/i.test(f.name),picture=/\.(png|jpe?g|webp)$/i.test(f.name);
+   const card=el('div','picker-card'+(audio?' picker-audio':'')),label=el('label'),check=el('input');
+   label.title=title;check.type='checkbox';check.checked=selected.has(f.name);
+   check.setAttribute('aria-label',title);
+   check.onchange=()=>{
+    if(check.checked)selected.add(f.name);else selected.delete(f.name);
+    add.textContent='Add selected references'+(selected.size?' ('+selected.size+')':'');
+    add.setAttribute('aria-label',add.textContent);
+   };
+   label.append(check);card.append(label);
+   if(audio){
+    const player=media(f.name,project);player.setAttribute('aria-label',title);card.append(player);
+   }else{
+    const frame=el('span','picker-frame'),preview=el(picture?'img':'video');
+    preview.setAttribute('aria-hidden','true');
+    preview.onerror=()=>{if(preview.hasAttribute('src'))preview.replaceWith(el('span','','Preview unavailable'))};
+    if(picture){preview.alt='';preview.loading='lazy';preview.src=mediaUrl(f.name,project)}
+    else{preview.muted=true;preview.playsInline=true;preview.preload='metadata';preview.dataset.preview=mediaUrl(f.name,project)+'#t=0.1';observer.observe(preview)}
+    frame.append(preview,el('span','picker-kind',picture?'Image':'▶ Video'));label.append(frame);
+   }
+   label.append(el('span','picker-title',title));list.append(card);
+  }
+  if(!list.children.length)list.append(el('p','caption','No matching project files. Use Upload references.'));
+ }
+ filter.oninput=draw;panel.append(filter,list,add);showModal('Add project references',panel);draw();
+}
+function showModal(title,content){$('#modalBody .project-ref-picker')?.disposePicker();$('#modalTitle').textContent=title;const b=$('#modalBody');b.replaceChildren();if(typeof content==='string')b.append(el('p','notice',content));else b.append(content);$('#modal').classList.add('open');hydrate(b)}
+function closeModal(){$('#modalBody .project-ref-picker')?.disposePicker();$('#modal').classList.remove('open');$('#modalBody').querySelectorAll('.proposal-audio-modal audio').forEach(player=>player.pause());$('#modalBody').replaceChildren()}
 function sync(){const c=(state.connected.argo?'ArgoLink connected':'ArgoLink not connected')+' · '+(state.connected.argo?'Director ready':'Local tools available');$('#keyStatus').textContent=c;$('#geminiStatus').textContent=state.connected.gemini?'Google Gemini key configured · native media review available (API access not yet verified)':'Google Gemini not connected · sampled visual review only';$('#connection').textContent=c;$('#projectTitle').textContent=state.project||'No project selected';renderAttachments();refreshMode();refreshWallet()} 
 let walletData=null,walletLoading=false,walletLast=0,walletConnected=false,walletVersion=0;
 const usd=x=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(x);
@@ -1034,7 +1106,7 @@ if(active&&!['first','frames'].includes(plan.input_mode)){
  const controls=el('div','proposal-actions proposal-reference-actions'),upload=el('input');upload.type='file';upload.multiple=true;upload.hidden=true;upload.accept=isImage?'.png,.jpg,.jpeg,.webp':'.png,.jpg,.jpeg,.webp,.wav,.mp4,.mov,.mkv,.webm,.avi,.m4v';
  const addNames=names=>run('add-proposal-references',{...payload(),files:names},'Adding references…');
  upload.onchange=safe(async()=>{const files=Array.from(upload.files);upload.value='';if(files.length)await uploadForProposal(files,async names=>{const ok=await addNames(names);if(ok)closeModal();return ok})});
- controls.append(el('div','upload-info'),btn('+ Add from project',()=>{if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');const panel=el('div','production-panel'),filter=el('input'),list=el('div','production-refs'),selected=new Set();filter.placeholder='Find a picture, voice or video';const candidates=state.files.filter(f=>!plan.references.includes(f.name)&&f.name!==plan.source&&(isImage?/\.(png|jpe?g|webp)$/i.test(f.name):/\.(png|jpe?g|webp|wav|mp4|mov|mkv|webm|avi|m4v)$/i.test(f.name)));const draw=()=>{list.replaceChildren();for(const f of candidates.filter(f=>f.name.toLowerCase().includes(filter.value.toLowerCase()))){const label=el('label','approval-label'),check=el('input');check.type='checkbox';check.checked=selected.has(f.name);check.onchange=()=>{if(check.checked)selected.add(f.name);else selected.delete(f.name)};label.append(check,el('span','',projectMediaLabel(f.name)));list.append(label)}if(!list.children.length)list.append(el('p','caption','No matching project files. Use Upload references.'))};filter.oninput=draw;draw();panel.append(filter,list,btn('Add selected references',safe(async()=>{if(!selected.size)return notice('Select at least one file.');if(await addNames([...selected]))closeModal()}),'solid'));showModal('Add project references',panel)},'chip'),btn('Upload references',()=>{if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');upload.click()},'chip'),upload);const add=btn('Add reference',()=>{if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');showModal('Add references',controls)},'proposal-ref-add');add.replaceChildren(el('span','proposal-ref-add-icon','+'),el('span','','Add reference'));grid.prepend(add);if(ext)card.append(el('p','caption','Added videos are visual references, not extension sources.'));
+ controls.append(el('div','upload-info'),btn('+ Add from project',()=>{if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');openProjectReferencePicker(plan,isImage,addNames)},'chip'),btn('Upload references',()=>{if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');upload.click()},'chip'),upload);const add=btn('Add reference',()=>{if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');showModal('Add references',controls)},'proposal-ref-add');add.replaceChildren(el('span','proposal-ref-add-icon','+'),el('span','','Add reference'));grid.prepend(add);if(ext)card.append(el('p','caption','Added videos are visual references, not extension sources.'));
 }
 if(grid.children.length)card.append(grid);
 let approveCheck=null;const resetApproval=()=>{if(approveCheck){approveCheck.checked=false;approveButton.disabled=true}};let approveButton=null;const prompt=el('textarea');prompt.setAttribute('aria-label','Production prompt');prompt.value=draft.prompt;prompt.readOnly=!active;prompt.maxLength=12000;const mapping=refs.map(x=>x.label+': '+x.name+(ext&&x.kind==='video'?(x.source?' (extension source; '+(plan.direction==='backward'?'new footage ends at its opening':'continue from its ending')+')':' (visual reference only; do not extend this video)'):x.kind==='audio'?(x.character?' (voice of '+x.character+'; voice only)':' (audio reference only)'):'')).join('; ');const exact=el('p','exact-prompt');const updateExact=()=>{exact.textContent=(ext?'Extend '+(plan.direction||'forward')+': ':'')+draft.prompt+(mapping?'\nReference mapping (use only as appropriate): '+mapping:'')};
