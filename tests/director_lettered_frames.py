@@ -1,10 +1,10 @@
 """Run from repository root with python tests/director_lettered_frames.py.
 Isolate the chat handler from server startup, storage, and billable providers.
 """
-import ast,re,types,json,tempfile
+import math,ast,re,types,json,tempfile
 from pathlib import Path
 src=ast.parse(Path("studio_web.py").read_text())
-names="role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
+names="last_chat_video role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
 for n in ast.walk(src):
     if isinstance(n,ast.FunctionDef) and n.name in names:exec(compile(ast.Module(body=[n],type_ignores=[]),'test','exec'))
 h=[dict(role='user',text='THE UNINVITED HUSBAND\nCLIP 2A — THE PROMOTION'),dict(role='assistant',approved_proposal={'prompt':'office'}),dict(role='assistant',task_id='a'),dict(role='assistant',voice_extension={'awaiting_selection':True})]
@@ -85,3 +85,35 @@ Use only approved references belonging to this project."""
     jobs['three']['review_status']='approved'
     assert role_selection(p,script,[],h)['extension_source']=='three.mp4'
     print('Clip 4 native source, both portraits, both WAVs, conflicts and ambiguity passed')
+    for q in ['Extend from the last clip','Please extend my latest saved video.',
+              'Continue from the previous clip','GENERATION: NATIVE EXTENSION OF THE LAST CLIP']:
+        assert latest_chat_extension(q),q
+    assert not latest_chat_extension('DEXY: "Extend from the last clip."')
+    assert not latest_chat_extension('Extend from Clip 3')
+    jobs.clear()
+    jobs.update(old=dict(saved='old.mp4',submitted_at=10),
+                good=dict(saved='good.mp4',submitted_at=20,production={'references':['chief.wav']}),
+                failed=dict(saved='failed.mp4',submitted_at=30,status='failed'),
+                rejected=dict(saved='rejected.mp4',submitted_at=40,review_status='rejected'),
+                deleted=dict(saved='trash.mp4',submitted_at=50,deleted_output=True),
+                empty=dict(saved='empty.mp4',submitted_at=60),
+                pending=dict(saved='pending.mp4',submitted_at=70,status='processing'))
+    for job in jobs.values():
+        (p/'Media'/job['saved']).write_bytes(b'' if job['saved']=='empty.mp4' else b'mock')
+    history=[dict(role='assistant',task_id=t) for t in jobs]+[dict(role='assistant',outputs=['preview.mp4'])]
+    q='Extend from the last clip'
+    roles=role_selection(p,q,[],history,scene_text=script,source_hint='old.mp4')
+    assert roles['extension_source']=='good.mp4' and roles['voice_sources']==[]
+    assert set(roles['references'])=={'dexy.png','richard.png','dexy.wav','richard.wav'}
+    assert last_chat_video(p,[])[0].name=='good.mp4'
+    assert last_chat_video(p,history,['good.mp4'])[0].name=='old.mp4'
+    jobs['old']['submitted_at']=20
+    try:last_chat_video(p,[])
+    except ValueError:pass
+    else:raise AssertionError('tied timestamps with no ordering')
+    assert last_chat_video(p,history)[0].name=='good.mp4'
+    jobs.clear()
+    try:last_chat_video(p,history)
+    except ValueError:pass
+    else:raise AssertionError('preview substituted for saved take')
+    print('Latest clip override, saved cast, failed jobs, missing history and ambiguity passed')
