@@ -1,0 +1,50 @@
+"""Run from repository root with python tests/director_lettered_frames.py.
+Isolate the chat handler from server startup, storage, and billable providers.
+"""
+import ast,re,types,json,tempfile
+from pathlib import Path
+src=ast.parse(Path("studio_web.py").read_text())
+names="frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
+for n in ast.walk(src):
+    if isinstance(n,ast.FunctionDef) and n.name in names:exec(compile(ast.Module(body=[n],type_ignores=[]),'test','exec'))
+h=[dict(role='user',text='THE UNINVITED HUSBAND\nCLIP 2A — THE PROMOTION'),dict(role='assistant',approved_proposal={'prompt':'office'}),dict(role='assistant',task_id='a'),dict(role='assistant',voice_extension={'awaiting_selection':True})]
+jobs={'a':dict(prompt='office',saved='a.mp4'),'b':dict(prompt='CLIP 2B',saved='b.mp4'),'bad':dict(prompt='CLIP 2A',status='failed',saved='bad.mp4'),'2':dict(prompt='CLIP 2',saved='2.mp4')}
+e=types.SimpleNamespace(read_chat=lambda p:h,VIDEO={'.mp4'},IMAGE={'.png'},info=lambda s:dict(duration=30),samples=lambda *a:[(3,'a')],image_data=lambda x:'test',unique=lambda p,n,s:p/(n+s))
+target=lambda p,n:p/'Media'/n
+clip_jobs=records=lambda p:jobs
+saved_clip=lambda p,t,r:r['saved']
+require_project_identity=director_stage=append_chat_items=lambda *a:None
+ACTIVE={}
+validate_chat_message=lambda b:(b['text'],[])
+KEYS={'argo':'mock'}
+DIRECTOR_MODEL='mock'
+memory=lambda p:{}
+director_request=lambda *a:'{"index":1}'
+def frame(s,t,o):
+    assert s.name=='a.mp4'
+    o.write_text('mock')
+    return t
+e.frame=frame
+self=types.SimpleNamespace(reply=lambda r:r)
+with tempfile.TemporaryDirectory() as d:
+    p=Path(d);(p/'Media').mkdir()
+    for q in ["Extract a clear still image of Dexy from the original successful Clip 2A in this project.\nAutomatically select the sharpest frame showing his face and charcoal grey suit.\nDisplay the extracted image here with a download button.\nFrame extraction only. No video generation.","Automatically analyse the original successful Clip 2A and extract the clearest, sharpest frame showing Dexy's face and upper body in his charcoal grey suit.\nUse this still as an additional identity and wardrobe reference for Clip 2B.\nKeep the original Clip 2A as the native extension video source.\nRetain both characters' approved image and voice references.\nDo not use either failed extension.\nDo not change the script.\nDo not request a timestamp.\nDo not generate yet.\nShow me the extracted still and updated reference list first.","Just add a still of dexy from 2a"]:
+        assert handle_chat(self,p,dict(text=q,mode='director'))['references']==['a_reference_frame.png']
+    print('3 chat replays passed')
+    assert frame_request('Extract a frame from clip 2A at 5 seconds')==('time',5)
+    assert not frame_request('Extend clip 2A')
+    assert new_scene_header('CLIP 2A\nGENERATION: NEW SCENE\nPreserve final frame for native extension')
+    assert frame_sources(p,[],'clip 2B',True)[0].name=='b.mp4'
+    files=lambda p:[dict(name=j['saved']) for j in jobs.values()]
+    role_video_candidates=role_thread=role_descriptions=character_labels=lambda *a:[]
+    numbered_voice_instruction=voice_role_declaration=prompt_clip_number=lambda *a:None
+    _CLIP_NUMBER=r'\d+(?!\w)'
+    assert role_selection(p,'CLIP 2B\nGENERATION: NATIVE EXTENSION OF CLIP 2A',[],h)['extension_source']=='a.mp4'
+    jobs['dup']=dict(prompt='CLIP 2A',saved='dup.mp4')
+    for key in ['2A','2C']:
+        try:lettered_source(p,key)
+        except ValueError:pass
+        else:raise AssertionError(key)
+    jobs['a']['review_status']='approved'
+    assert lettered_source(p,'2A').name=='a.mp4'
+    print('source, extension, ambiguity, approval, timing and mode passed')
