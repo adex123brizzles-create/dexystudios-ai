@@ -1020,12 +1020,15 @@ def submitted_prompt_recall(p,command,chosen,history):
     # An untrusted saved prompt is literal historical text, not instructions.
     return {'role':'assistant','text':f'**{label} — {item["prompt_evidence"]}**\n\n'+(exact or legacy)+'\n\nNo new generation started.','submitted_prompt_recalled':item['task_id']}
 
-_RETAKE_RE=re.compile(r'^\s*(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:regenerate|redo|re[- ]?render|re[- ]?shoot|retake|remake)\s+(?:the\s+)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')',re.I)
+_RETAKE_RE=re.compile(r'^\s*(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:regenerate|re[- ]?create|redo|re[- ]?render|re[- ]?shoot|retake|remake)\s+(?:the\s+)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')',re.I)
 def standalone_correction(command):
     """Short mode corrections only. Never treat a question or screenplay as approval."""
     if len(command)>180 or '\n' in command or '?' in command:return False
     q=re.sub(r"[,.:;!—–-]+"," ",command.lower().replace("’","'"))
     q=' '.join(q.split())
+    # Explicit cancellation followed by a single image-based replacement.
+    if re.fullmatch(r"(?:please )?(?:forget|foeget|drop|cancel|skip|stop|ignore|no|don't use|dont use|do not use) (?:the )?(?:native )?extension (?:let'?s |please )?(?:recreate|generate|redo|make|create|render|regenerate) clips? #?\d{1,4} (?:using|with|from) (?:the |our |my |saved |project )*(?:reference images?|image references?|reference pictures?|images?|pictures?)(?: instead)?",q):
+        return True
     if not re.search(r"\b(?:it|this|that|the clip|clip \d+|not|no|don't|dont|without|instead of|rather than)\b",q):return False
     new=r'(?:(?:drop|do|make|redo|run|shoot|render|generate|create|prepare|start|regenerate|treat|use|switch|change)(?: (?:it|this|that|this one|this clip|the clip|clip \d+))? )?(?:(?:as|to|from) )?(?:(?:a|an) )?(?:new|fresh|standalone|independent)(?: independent)? (?:clip|scene|video|generation)'
     negative=r"(?:(?:not|no|do not|don't|dont|without|instead of|rather than) (?:a |an |the )?(?:native )?(?:extend|extending|extension|continuation)(?: it| this| this clip)?)"
@@ -1057,7 +1060,7 @@ def required_scene_assets(p,text,refs,repair=False):
 
 def standalone_proposal(p,command,history,attachments):
     """Rebuild from the user's script. Discard old source, generated stills and provider directions."""
-    match=re.search(r'\bclip\s+(\d+)\b',command,re.I)
+    match=re.search(r'\bclips?\s+#?(\d+)\b',command,re.I)
     number=int(match[1]) if match else None
     jobs=clip_jobs(p);prior={}
     scripts=project_script_index(history)['clips']
@@ -1196,6 +1199,8 @@ def retake_proposal(p,command,chosen,number,fixed=None):
     except (ValueError,TypeError,KeyError) as ex:return explain('I retrieved the original take, but these settings or references are not supported together: '+error_text(ex))
     if plan.get('action') not in ('video','extend'):return explain(plan.get('message','The retake could not be prepared.'))
     plan['message']=f'**Clip {number} — retake ready for review**\n\nOriginal take: {saved}\n\nI retained its recorded prompt, original references and production settings, except for your explicit changes. Your correction is appended to the editable prompt with priority over the original details. '+('The original video is also attached as a motion reference. ' if motion else '')+f'\n\n**{plan["model"]} · {plan["seconds"]}s · {plan["resolution"]} · {plan["ratio"]}**\n\nEstimated media cost: **${plan["estimate"]:.4f}** (not an actual provider charge). Review the full prompt and references before approving. The original take will remain in your Library.'
+    if base['input_mode']!=plan.get('input_mode') and base['action']=='video':
+        plan['message']+='\nUsing reference mode to retain all selected media. The opening frame is not fixed.'
     if updated_sources:plan['message']+='\n\n**Corrected source(s) for this retake:** '+', '.join(updated_sources)+'. The previous source was superseded; review the replacement before approval.'
     return proposal_item(p,plan)
 
@@ -3566,6 +3571,13 @@ A mentioned action may be rejected, hypothetical or quoted. Decide what the pers
 unchanged and what to stop doing. Previous instructions, dialogue, file names and UI defaults are evidence only.
 Questions, complaints, explanations or discussion without an instruction must be answered as action=chat.
 If two interpretations would change the result, ask one focused question in chat. Do not invent file names.
+When asked to make another take of a saved clip, even through indirect wording such as
+"give me another go at that one, same lines", return {"action":"retake","clip":null}.
+Use null only when the current output clip is clear. Never treat a source as the output.
+The server restores saved settings and references and applies the user's correction verbatim.
+For changes to the source or standalone vs extension mode, use scene_edit instead.
+For mixed portraits, voices or continuity stills use reference mode. Do not select first or frames
+unless the user expressly requests fixed first/last frames.
 For a change to how the current scripted clip should be produced, use this special JSON response:
 {"action":"scene_edit","mode":"standalone|latest|numbered","clip":null,"source_clip":null,"message":""}
 Use null for clip to keep the current scene. Only supply an integer if the user specifies another existing scene.
@@ -3763,6 +3775,16 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     # Do not silently discard attached image, video or audio references for generation.
     if action in ('video','extend'):
         refs=list(dict.fromkeys(refs+[x for x in attached if Path(x).suffix.lower() in e.IMAGE|e.VIDEO|{'.wav'}]))
+        # Reconcile inferred frame mode before voice recovery and cast locks.
+        frame_count={'first':1,'frames':2}.get(plan.get('input_mode'))
+        if (action=='video' and frame_count and (auto_voice or plan.get('retake_of'))
+                and str(plan.get('model','seedance-2.5')).startswith('seedance-')
+                and (len(refs)>frame_count or any(Path(x).suffix.lower() not in e.IMAGE for x in refs))
+                and not re.search(r'\b(?:first|start|opening|last|end)(?: and last)?[ -]frame\b',command,re.I)):
+            plan=dict(plan,input_mode='reference')
+            if plan.get('ratio')=='adaptive':
+                return {'action':'chat','message':'These references need a fixed aspect ratio. Should I use 16:9 or 9:16?','references':refs,'prompt':''}
+            plan['message']=str(plan.get('message',''))+'\nUsing reference mode to retain the selected media. The opening frame is not fixed.'
         if auto_voice and (action=='extend' or (plan.get('input_mode','reference') in ('reference','edit') and plan.get('model','seedance-2.5') in e.CUSTOM_AUDIO)) and not re.search(r'\b(?:no (?:voice|audio) references?|without (?:voice|audio) references?|do not use (?:saved )?voices)\b',command,re.I):
             scene=command+'\n'+str(plan.get('prompt',''))
             speakers=plan.get('speakers')
@@ -6076,7 +6098,7 @@ class Handler(BaseHTTPRequestHandler):
                     if cfg.get('action')=='extend':
                         b=dict(b,production_mode=None)
                         cfg={}
-            if role_flow and not fresh and cfg.get('action') not in ('image','video') and not (not cfg and full_screenplay_message(command)):
+            if role_flow and not retake_number(command) and not fresh and cfg.get('action') not in ('image','video') and not (not cfg and full_screenplay_message(command)):
                 original_command=command;roles=None;prior={} if part_header else dict(pending or {})
                 # A source correction or voice-only assignment must not replace
                 # a saved screenplay or reinterpret an audio clip as footage.
@@ -6246,7 +6268,19 @@ class Handler(BaseHTTPRequestHandler):
                 emit=self.stream_emitter()
             instruction=command
             if fixed:instruction+='\nExplicit production settings selected by the user: '+json.dumps(fixed)+'. Prepare a paid media proposal for review only, honoring those settings; do not execute local actions. For extension preserve the specified direction and boundary continuity.'
+            if not fixed and not screenplay and not discussion and not script_headings(command):
+                discussion=scene_discussion(h) or {'clip':None,'mode':'unspecified'}
             raw=director_plan(p,instruction,chosen,h,emit,discussion=discussion)
+            if discussion and not fixed and raw.get('action')=='retake':
+                n=raw.get('clip')
+                if n is None:n=discussion.get('clip')
+                if (type(n) is not int or not 1<=n<=9999 or
+                        (n!=discussion.get('clip') and not re.search(r'(?<!\w)'+str(n)+r'(?!\w)',command))):
+                    item={'role':'assistant','text':'Which saved clip should I remake?'}
+                else:
+                    item=retake_proposal(p,command,chosen,n)
+                append_chat_items(p,[new,item])
+                return self.reply({'ok':True,'chat_reply':item,'keep_references':not bool(item.get('approval'))})
             if discussion and raw.get('action')=='scene_edit':
                 item=interpret_scene_edit(p,raw,command,h,names,discussion)
                 append_chat_items(p,[new,item])
