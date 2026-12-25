@@ -2189,38 +2189,57 @@ def direct_extension_instruction(command):
     return bool(re.match(r'^\s*(?:\[\s*)?(?:(?:please|can you|could you|i want you to)\s+)*(?:extend|continue\s+(?:from|the|only))\b',command,re.I))
 
 def latest_chat_extension(command):
-    # Source-selection language, not incidental mentions inside a scene.
-    return bool(re.search(r'(?im)^\s*(?:\[\s*)?(?:(?:please|can you|could you|i want you to)\s+)*(?:extend|continue(?:\s+seamlessly)?(?:\s+directly)?)\s+(?:only\s+)?(?:from\s+)?(?:the\s+)?(?:last|latest|most recent|previous)\s+(?:(?:rendered|generated|completed|saved)\s+)?(?:video|clip|take)\b',str(command or '')))
+    # Match a source command or a generation header, not dialogue about a clip.
+    return bool(re.search(
+        r'(?im)^[ \t]*(?:\[[ \t]*)?(?:generation(?: mode)?[ \t]*:[ \t]*)?'
+        r'(?:(?:please|just|can you|could you|i want you to)[ \t]+)*'
+        r'(?:native[ \t]+)?(?:extend|extension|continue)(?:[ \t]+seamlessly)?(?:[ \t]+directly)?'
+        r'[ \t]+(?:only[ \t]+)?(?:(?:from|of)[ \t]+)?(?:(?:the|my)[ \t]+)?'
+        r'(?:last|latest|most recent|previous)[ \t]+(?:(?:rendered|generated|completed|successful|saved)[ \t]+)*'
+        r'(?:video|clip|take)\b(?![ \t]*#?\d)',str(command or '')))
+
 
 def last_chat_video(p,history,excluded=()):
-    # Chat order is authoritative. Never choose by filename, upload time, or
-    # another project's Library. Only assistant-displayed video output qualifies.
-    jobs=records(p)
+    """Use saved project takes, never a library preview or a recently uploaded file."""
+    jobs=clip_jobs(p)
     excluded=set(excluded)
-    for msg in reversed(history):
-        if not isinstance(msg,dict) or msg.get('role')!='assistant':continue
-        tid=msg.get('task_id')
-        row=jobs.get(tid,{}) if isinstance(tid,str) else {}
-        names=[]
-        if row:
-            name=saved_clip(p,tid,row)
-            if name:names.append(name)
-        for name in msg.get('outputs',[]) or []:
-            if isinstance(name,str) and Path(name).suffix.lower() in e.VIDEO and name not in names:names.append(name)
-        paths=[]
-        for name in names:
-            if name in excluded:continue
-            try:path=target(p,name)
-            except ValueError:continue
-            if path.suffix.lower() in e.VIDEO and path.stat().st_size:paths.append(path)
-        if len(paths)>1:raise ValueError('The latest chat response contains multiple saved videos. Select the one to extend.')
-        if paths:
-            source=paths[0]
-            if not row:
-                matched=[r for t,r in jobs.items() if saved_clip(p,t,r)==source.name]
-                if len(matched)==1:row=matched[0]
-            return source,row.get('production') or {}
-    raise ValueError('No completed saved video was found in this project chat yet. Wait for the latest render to finish saving or select the intended video.')
+    candidates={}
+    for tid,row in jobs.items():
+        state=str(row.get('status','')).strip().casefold()
+        if (row.get('deleted_output') or row.get('review_status') in ('rejected','superseded')
+                or state in ('error','failed','rejected','cancelled','canceled','pending','queued','processing','running')):
+            continue
+        name=saved_clip(p,tid,row)
+        if not name or name in excluded:continue
+        try:
+            path=target(p,name)
+            if path.suffix.lower() not in e.VIDEO or not path.stat().st_size:continue
+        except (ValueError,OSError):continue
+        candidates[tid]=(path,row.get('production') or {})
+    if not candidates:
+        raise ValueError('No eligible saved clip in this project. Wait for a completed take or choose a source.')
+    # A task-linked chat entry handles older saves without timestamps. The
+    # project journal also covers automatic takes outside the loaded chat.
+    positions={m.get('task_id'):i for i,m in enumerate(history)
+               if isinstance(m,dict) and m.get('role')=='assistant' and m.get('task_id') in candidates}
+    stamps={}
+    for tid in candidates:
+        stamp=jobs[tid].get('submitted_at')
+        if type(stamp) in (float,int) and math.isfinite(stamp):stamps[tid]=stamp
+    if len(candidates)==1:return next(iter(candidates.values()))
+    if len(stamps)==len(candidates):
+        newest=max(stamps.values())
+        leaders=[t for t,v in stamps.items() if v==newest]
+        if len(leaders)==1:return candidates[leaders[0]]
+        if all(t in positions for t in leaders):return candidates[max(leaders,key=positions.get)]
+    elif positions:
+        recent=max(positions,key=positions.get)
+        if recent in stamps and stamps[recent]<max(stamps.values()):
+            leaders=[t for t,v in stamps.items() if v==max(stamps.values())]
+            if len(leaders)==1:return candidates[leaders[0]]
+        else:return candidates[recent]
+    raise ValueError('Several saved takes have no clear order. Select the intended source.')
+
 
 def role_video_candidates(p,chosen,history):
     """Use explicit selections first, then recover previously selected saved media.
@@ -2404,7 +2423,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
             candidates=numbered(voice_number,local+list(locked or []))
             if len(candidates)!=1:raise ValueError(f'Clip {voice_number} does not have a uniquely identifiable saved voice take.')
             required={'voice_extraction_sources':[candidates[0].name],'required_voice_aliases':aliases,'voice_clip_number':voice_number}
-        if number and not next_number:
+        if number and not next_number and not use_latest:
             source_number=clip_int(number[1])
             if source_number<9999 and source in numbered(source_number,local):required['clip_number']=source_number+1
         return {**required,'extension_source':source.name,'voice_sources':[v.name for v in voices],
@@ -2414,8 +2433,10 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     # Exact current filename declarations, then numbered takes, duration, and context.
     before_audio=re.split(r'(?:[.;\n]|,)?\s*(?:the\s+)?(?:other|remaining|second|another)\s+(?:video|clip)\s+(?:is|for|as)',q,maxsplit=1)[0]
     matches=[]
-    declarations=extension_declarations(command+'\n'+scene_text)
-    if not declarations and latest_chat_extension(command):
+    # A fresh source correction supersedes source lines in the pending script.
+    use_latest=explicit is None and latest_chat_extension(command) and not extension_declarations(command)
+    declarations=set() if use_latest else extension_declarations(command+'\n'+scene_text)
+    if use_latest:
         source,previous_plan=last_chat_video(p,h,[v.name for v in (locked or [])])
         matches=[source]
         # Carry over original reference plates and existing WAVs, not an
@@ -2572,7 +2593,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         try:target(p,name)
         except ValueError:continue
         if name not in refs:refs.append(name)
-    if declarations:
+    if declarations or use_latest:
         # Prefer current scene masters over inputs from a previous scene with a different cast.
         # Keep explicit selections and never infer identity from the position of a file.
         for kind,suffixes in (('image',e.IMAGE),('(?:voice|audio)',{'.wav'})):
@@ -2598,7 +2619,7 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     # Audio-only roles persist across a short follow-up instruction like
     # "Extend the 15 sec clip". Do not treat other saved files as audio by default.
     separate_voice=bool(re.search(r'\b(?:other|second|another|remaining|first|third|fourth|fifth|selected|attached)\s+(?:video|clip)|\b(?:video|clip)\s*#?\d+|\.mp4\b|\bvoice[- ]only\b|\baudio[- ]only\b',voice_text,re.I))
-    if declarations and scene_reference_names(scene_text or command,'(?:voice|audio)') and not re.search(r'\b(?:voice|audio)[- ]only\b|\.mp4\b|\b(?:other|second|another|remaining|attached|selected)\s+(?:video|clip)\b|\b(?:voice|audio) references?\s+from\b',voice_text,re.I):
+    if (declarations or use_latest) and scene_reference_names(scene_text or command,'(?:voice|audio)') and not re.search(r'\b(?:voice|audio)[- ]only\b|\.mp4\b|\b(?:other|second|another|remaining|attached|selected)\s+(?:video|clip)\b|\b(?:voice|audio) references?\s+from\b',voice_text,re.I):
         separate_voice=False
     if separate_voice and (extension_voice_roles(voice_text) or voice_role_declaration(voice_text)) and not re.search(r'\b(?:no|without|do not use)\s+(?:audio|voice)\s+references?\b',q):
         others=[v for v in (selected or vids) if v!=source]
@@ -5667,7 +5688,7 @@ class Handler(BaseHTTPRequestHandler):
             pending=pending_voice_roles(h)
             scene=is_extension_scene(command) and brief_number is None
             numbered_continuation=bool(prompt_clip_number(command) and re.search(r'\bcontinuation\s+(?:of|from)\s+(?:the\s+)?clip\s*#?'+_CLIP_NUMBER,command,re.I))
-            part_header=bool(extension_declarations(command))
+            part_header=bool(extension_declarations(command) or latest_chat_extension(command))
             direct=part_header or direct_extension_instruction(command) or latest_chat_extension(command) or numbered_continuation
             selected_videos=[x for x in chosen if x.suffix.lower() in e.VIDEO]
             older=role_previous_request(h);previous_source=role_previous_source_request(h)
@@ -5689,6 +5710,8 @@ class Handler(BaseHTTPRequestHandler):
                 retry=bool(resume_pending_scene(command))
                 alias_reply=bool(pending and pending.get('awaiting_aliases') and not scene and not direct and not voice_only)
                 actual_scene=command if scene or (cfg.get('action')=='extend' and explicit is not None and not direct and not voice_only and not retry and not alias_reply) else role_previous_scene(h,pending) if pending or older or previous_source else None
+                if latest_chat_extension(command) and not scene:
+                    actual_scene=(pending or {}).get('scene_prompt') or None
                 if brief_number is not None:actual_scene=stored_scene['text'] if stored_scene is not None else None
                 if numbered_continuation and not scene:
                     n=prompt_clip_number(command)
