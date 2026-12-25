@@ -1812,10 +1812,58 @@ def voice_aliases(p,refs):
     return {n:a for a,names in memory(p).items() if isinstance(names,list) for n in names if isinstance(n,str) and n.lower().endswith('.wav') and n in refs}
 
 
+def new_scene_header(command):
+    return bool(re.search(r'(?im)^[ \t]*generation(?: mode)?[ \t]*:[ \t]*new (?:independent )?scene\b',command))
+
+def lettered_source(p,label,original=False):
+    """Match exact part labels only, including older prompts rewritten after approval."""
+    jobs=clip_jobs(p)
+    heading=r'(?im)^[ \t#*>🎬-]*(?:\[(?:NEW(?: SCENE)?|EXTEND)\]\s*)?clip\s*#?(\d{1,4}[a-z])\b'
+    def labels(s):
+        return {v.upper() for v in re.findall(heading,str(s or ''))}
+    linked={};pending=set();approved=None
+    for m in e.read_chat(p):
+        if m.get('role')=='user':
+            pending=labels(m.get('text'));approved=None
+        plan=m.get('approved_proposal')
+        if isinstance(plan,dict):
+            approved=plan.get('prompt')
+            pending=labels(approved) or pending
+        tid=m.get('task_id')
+        if tid in jobs:
+            if approved and approved==jobs[tid].get('prompt'):linked[tid]=pending
+            pending=set();approved=None
+    found=set();preferred=set()
+    for tid,row in jobs.items():
+        state=str(row.get('status','')).lower()
+        if state in ('error','failed','cancelled','canceled','rejected') or row.get('review_status') in ('rejected','superseded'):continue
+        if original and (row.get('kind')=='extension' or row.get('source') or row.get('extension')):continue
+        name=saved_clip(p,tid,row)
+        if not name:continue
+        plan=row.get('production') or {}
+        ids=labels(row.get('prompt')) | linked.get(tid,set())
+        if isinstance(plan,dict):ids.update(labels(plan.get('prompt')))
+        for field in ('clip_number','clip_label','title'):
+            v=str(row.get(field,''))
+            ids.update(labels(v if not re.fullmatch(r'\d+[a-z]',v,re.I) else 'clip '+v))
+        if not ids:ids=labels(re.sub(r'[_-]+',' ',Path(name).stem))
+        if ids!={label.upper()}:continue
+        path=target(p,name);found.add(path)
+        if row.get('review_status')=='approved':preferred.add(path)
+    choices=preferred or found
+    if len(choices)!=1:
+        raise ValueError(f'Clip {label.upper()} has {len(choices)} matching saved takes in this project. Attach the intended video and ask to extract a still from the attached video, or select the source manually.')
+    return next(iter(choices))
+
+
 def frame_request(command):
     # Match explicit extraction instructions, not screenplay text or capability questions.
     q=re.sub(r'\s+',' ',command.strip()).strip(' .!?')
-    if '?' in q or len(q)>600:return None
+    if '?' in q or len(q)>1400 or new_scene_header(command):return None
+    q=re.sub(r"(?i)\b(?:do not|don't|don’t|never)\s+(?:generate|regenerate|animate|extend|reshoot|render)\b",'',q)
+    q=re.sub(r'(?i)^(?:please\s+)?(?:automatically\s+)?analy[sz]e\b.{0,180}?\band\s+(?:then\s+)?extract\b','extract',q)
+    q=re.sub(r'(?i)^(?:just|automatically)\s+','',q)
+    if re.match(r'(?i)^add\s+(?:a\s+)?(?:still|frame)\b.*\bfrom\s+',q):q='extract clear '+q
     if not re.match(r'^(?:(?:please|can you|could you|would you)\s+)*(?:extract|take|capture|save|get|find|pick|select|use|grab)\b',q,re.I):return None
     if not re.search(r'\b(?:frames?|still|picture|screenshot|image)\b',q,re.I):return None
     if re.search(r'\b(?:generate|regenerate|animate|extend|reshoot)\b',q,re.I):return None
@@ -1826,11 +1874,15 @@ def frame_request(command):
     if edge:return ('edge',edge[1].lower())
     if at:return ('time',float(at[1]))
     if many:return ('many',int(many[1]))
+    if re.search(r'\b(?:extract|capture|grab|take)\b.*\b(?:still|frame|screenshot)\b.*\bfrom\b',q,re.I):visual=True
     if visual and re.search(r'\b(?:frames?|still|picture|screenshot|image)\b',q,re.I):return ('visual',None)
     return None
 
 
 def frame_sources(p,chosen,command,visual):
+    part=re.search(r'\bfrom\s+(?:(?:the|original|successful|approved|saved|video)\s+)*(?:clip\s*)?#?(\d{1,4}[a-z])\b',command,re.I)
+    if not part:part=re.search(r'\bclip\s*#?(\d{1,4}[a-z])\b',command,re.I)
+    if part:return [lettered_source(p,part[1],bool(re.search(r'\boriginal\b',command,re.I)))]
     vids=[x for x in chosen if x.suffix.lower() in e.VIDEO]
     if vids:
         if len(vids)>(3 if visual else 1):raise ValueError('Attach one video for timestamp extraction, or up to three videos for visual frame selection.')
@@ -2392,6 +2444,10 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         if not isinstance(visual_names,list) or len(visual_names)>9 or any(not isinstance(n,str) for n in visual_names):raise ValueError('Choose up to nine visual reference videos.')
         source=target(p,explicit.get('extension_source'))
         return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
+    part=re.search(r'\b(?:extend|continue|(?:native\s+)?extension|continuation)\s+(?:(?:of|from|the|original|successful|approved|directly|seamlessly)\s+)*clip\s*#?(\d{1,4}[a-z])\b',source_text,re.I)
+    if part and not latest_chat_extension(command):
+        matches=[lettered_source(p,part[1],bool(re.search(r'\boriginal\b',part[0],re.I)))]
+        if matches[0] not in local:raise ValueError('The requested source is unavailable or reserved for voice only.')
     if number and not matches:
         matches=numbered(clip_int(number[1]),local)
         if not matches:raise ValueError('I could not find a saved take for that clip number.')
@@ -5462,6 +5518,15 @@ class Handler(BaseHTTPRequestHandler):
                 item={'role':'assistant','text':single_take_approval_message(result),'take_review_list':True}
                 append_chat_items(p,[{'role':'user','text':command,'attachments':[]},item])
             return self.reply({'ok':True,'chat_reply':item})
+        # Extraction is independent of any unresolved video roles in chat history.
+        if mode=='director' and not any(b.get(k) for k in ('reply_only','attachments_only','production_mode','creative_workflow')) and not script_message(command):
+            request=frame_request(command)
+            if request:
+                chosen=[target(p,n) for n in names]
+                emit=self.stream_emitter() if b.get('stream') is True else None
+                item,refs=extract_director_frames(p,command,chosen,request,emit)
+                append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
+                return self.reply({'ok':True,'references':refs,'chat_reply':item})
         # Treat voice recovery as an explicit audio operation before any
         # auto-continue, extension, take-management, or text-planning branch.
         # This also works in local/manual chat for named extraction requests.
@@ -5547,13 +5612,14 @@ class Handler(BaseHTTPRequestHandler):
             pending=pending_voice_roles(h)
             scene=is_extension_scene(command) and brief_number is None
             numbered_continuation=bool(prompt_clip_number(command) and re.search(r'\bcontinuation\s+(?:of|from)\s+(?:the\s+)?clip\s*#?'+_CLIP_NUMBER,command,re.I))
-            direct=direct_extension_instruction(command) or latest_chat_extension(command) or numbered_continuation
+            part_header=bool(re.search(r'(?im)^[ \t]*generation(?: mode)?\s*:\s*native extension (?:of|from) clip\s*#?\d+[a-z]\b',command))
+            direct=part_header or direct_extension_instruction(command) or latest_chat_extension(command) or numbered_continuation
             selected_videos=[x for x in chosen if x.suffix.lower() in e.VIDEO]
             older=role_previous_request(h);previous_source=role_previous_source_request(h)
             voice_only=voice_role_declaration(command) and not direct and not scene
             # Keep approved-take commands on their existing dedicated route.
             approved=bool(re.match(r'^\s*(?:please\s+)?(?:extend|continue)\s+(?:from\s+)?(?:the\s+)?approved\b',command,re.I))
-            fresh=bool(re.match(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*|🎬[ \t]*)?\[NEW(?: SCENE)?(?:\]|[ \t]+CLIP\b)',command)) or bool(re.search(r'\b(?:new generation|new video|start over|cancel (?:the )?extension|do not extend)\b',command,re.I) and not extension_intent(command.replace('do not extend','').replace('cancel the extension','').replace('cancel extension','')))
+            fresh=new_scene_header(command) or bool(re.match(r'(?im)^[ \t]*(?:[#*>-]+[ \t]*|🎬[ \t]*)?\[NEW(?: SCENE)?(?:\]|[ \t]+CLIP\b)',command)) or bool(re.search(r'\b(?:new generation|new video|start over|cancel (?:the )?extension|do not extend)\b',command,re.I) and not extension_intent(command.replace('do not extend','').replace('cancel the extension','').replace('cancel extension','')))
             role_flow=(explicit is not None or cfg.get('action')=='extend'
                        or extension_voice_roles(command)
                        or direct and not approved
@@ -5577,7 +5643,7 @@ class Handler(BaseHTTPRequestHandler):
                 if b.get('reference_roles_only') is True:actual_scene=None
                 intent=command if direct or extension_voice_roles(command) and not voice_only else prior.get('role_request') or previous_source or older or command
                 prior_source_request=prior.get('role_request') or previous_source or ''
-                if scene and explicit is None and not latest_chat_extension(command) and latest_chat_extension(prior_source_request):
+                if scene and not part_header and explicit is None and not latest_chat_extension(command) and latest_chat_extension(prior_source_request):
                     # An earlier explicit chat-source selection takes priority
                     # over a numbered template pasted as scene directions.
                     intent=prior_source_request
@@ -5731,6 +5797,9 @@ class Handler(BaseHTTPRequestHandler):
             if fixed:instruction+='\nExplicit production settings selected by the user: '+json.dumps(fixed)+'. Prepare a paid media proposal for review only, honoring those settings; do not execute local actions. For extension preserve the specified direction and boundary continuity.'
             raw=director_plan(p,instruction,chosen,h,emit)
             director_stage(emit,'validation','Checking response','Validating requested action, settings and references')
+            if not fixed and new_scene_header(command) and raw.get('action')=='extend':
+                raw['action']='video'
+                for key in ('source','context','direction'):raw.pop(key,None)
             if fixed and raw.get('action')!='chat':
                 if raw.get('action') not in ('video','extend','image'):raise ValueError('Director did not prepare a production proposal. No generation started.')
                 if fixed['action']=='image' and raw.get('action')!='image':raise ValueError('Director did not prepare an image proposal. No generation started.')
