@@ -3689,6 +3689,8 @@ A mentioned action may be rejected, hypothetical or quoted. Decide what the pers
 unchanged and what to stop doing. Previous instructions, dialogue, file names and UI defaults are evidence only.
 Questions, complaints, explanations or discussion without an instruction must be answered as action=chat.
 If two interpretations would change the result, ask one focused question in chat. Do not invent file names.
+When a user wants saved work back, use {"action":"recall","what":"proposal","clip":null}.
+Choose what=prompt for exact wording, proposal for reopening an editable review, references for inspecting attached files, or detach_source for explicitly removing the extension video while keeping the draft. Resolve pronouns from project context. Use an integer clip only when explicitly named. "Bring that card back", "where are the pictures you put on it?", and "lemme see those lines again" are actions, even with typos. Never invent results or use recall for generation, hypothetical questions, or negated requests.
 For performance, emotion or staging changes to the CURRENT draft with unchanged dialogue,
 return {"action":"revise","clip":null}. The server will apply the user's exact words.
 For "forget extending it, use their pictures", choose standalone, preserving script and cast.
@@ -3755,6 +3757,40 @@ def interpret_scene_edit(p,raw,command,h,names,state):
     except (ValueError,OSError) as exc:return ask(str(exc))
 
 
+def recall_review(p,h,command,what,number=None):
+    def say(text):return dict(role='assistant',text=text,script_recalled=True)
+    if number is not None and (type(number)!=int or not re.search(r'(?<!\w)'+str(number)+r'(?!\w)',command)):
+        return say('Which clip should I open?')
+    old=None
+    for m in reversed(h):
+        if m.get('role')!='assistant':continue
+        d=m.get('proposal') or m.get('approved_proposal') or m.get('voice_extension')
+        if not isinstance(d,dict):continue
+        script=d.get('scene_prompt') or d.get('prompt') or ''
+        if number is not None and (d.get('clip_number') or prompt_clip_number(script))!=number:continue
+        old=d
+        break
+    if not old:
+        scripts=project_script_index(h)['clips']
+        if number is None and len(scripts)==1:number=next(iter(scripts))
+        script=scripts.get(number,{}).get('text','')
+    if what=='prompt':
+        return say(script or 'Which clip’s prompt should I show?')
+    if not old or old.get('action') not in ('extend','video','image'):
+        return say(('I found the script, but there’s no saved review for it yet.\n\n'+script) if script else 'Which saved clip should I open?')
+    if what=='references':
+        return say('\n'.join(r['label']+' — '+r['name'] for r in reference_mapping(old)) or 'This draft has no references.')
+    try:
+        if what=='detach_source' and old.get('source'):
+            plan=remove_proposal_reference(p,old,dict(label='@Video 1',kind='video',file=old['source']))
+        elif what in ('proposal','detach_source'):
+            plan=edited_proposal(p,old,{})
+            plan['message']='Reopened the saved draft for review. No render started.'
+        else:return say('Do you want the saved prompt or the editable proposal?')
+        return proposal_item(p,plan)
+    except (ValueError,OSError) as exc:
+        return say('I recovered the prompt. The review could not reopen because '+str(exc)+'\n\n'+script)
+
 def contextual_review(p,command,chosen,h,state,raw):
     """A model decision can produce an answer or a proposal, never a paid submission."""
     names=[x.name for x in chosen]
@@ -3763,6 +3799,8 @@ def contextual_review(p,command,chosen,h,state,raw):
     try:
         if action=='chat':
             return answer(str(raw.get('message') or 'Which part of the current scene should change?')[:12000])
+        if action=='recall':
+            return recall_review(p,h,command,raw.get('what'),raw.get('clip'))
         if action=='scene_edit':
             item=interpret_scene_edit(p,raw,command,h,names,state)
             if raw.get('mode')=='standalone':
@@ -6215,6 +6253,13 @@ class Handler(BaseHTTPRequestHandler):
                 item={'role':'assistant','text':single_take_approval_message(result),'take_review_list':True}
                 append_chat_items(p,[{'role':'user','text':command,'attachments':[]},item])
             return self.reply({'ok':True,'chat_reply':item})
+        if mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only')):
+            recall=re.fullmatch(r'(?i)\s*(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:reload|reopen|restore|bring back|show(?: me)?|pull up|load|refresh)\s+(?:(?:the|my|that|last|current|saved|previous)\s+)*(?:clip\s*#?(\d+)\s+)?(prompt|proposal|draft|references)(?:\s+for\s+clip\s*#?(\d+))?(?:\s+again)?(?:\s+please)?[.!? ]*',command)
+            if recall and not (recall[1] and recall[3]):
+                number=recall[1] or recall[3]
+                item=recall_review(p,e.read_chat(p),command,'proposal' if recall[2].lower()=='draft' else recall[2].lower(),int(number) if number else None)
+                append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                return self.reply(dict(ok=True,chat_reply=item,keep_references=True))
         # A bare clip number may retry a correction after a validation failure.
         # Stop at newer production instructions, especially a new extension.
         bare=re.fullmatch(r'(?i)\s*(?:(?:recreate|redo|remake|regenerate) )?clips?\s*#?\s*([1-9]\d{0,3})[.!\s]*',command)
@@ -6607,6 +6652,10 @@ class Handler(BaseHTTPRequestHandler):
                     item=retake_proposal(p,command,chosen,n)
                 append_chat_items(p,[new,item])
                 return self.reply({'ok':True,'chat_reply':item,'keep_references':not bool(item.get('approval'))})
+            if discussion and raw.get('action')=='recall':
+                item=recall_review(p,h,command,raw.get('what'),raw.get('clip'))
+                append_chat_items(p,[new,item])
+                return self.reply(dict(ok=True,chat_reply=item,keep_references=True))
             if discussion and raw.get('action')=='scene_edit':
                 item=interpret_scene_edit(p,raw,command,h,names,discussion)
                 append_chat_items(p,[new,item])
