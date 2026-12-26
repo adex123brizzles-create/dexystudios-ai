@@ -66,5 +66,21 @@ with tempfile.TemporaryDirectory() as root:
         new=dict(approval='review',proposal=dict(action='video',clip_number=9))
         s.approve_on_advance(p,[dict(role='user',text='Clip 9'),new])
         assert s.take_reviews(p)['approved']['8']=='t8_1'
+        add(15,1)
+        continuation="""THE UNINVITED HUSBAND — CLIP 16
+30 seconds | Seedance 2.5 | 480p | 16:9
+GENERATION: FRAME EXTENSION FROM CLIP 15.
+Automatically retrieve the latest successful take of Clip 15. Use its final frame and environment images for visual continuity. No native video extension.
+Automatically retrieve the established character portraits and voices of Dexy and Bayo.
+WARDROBE:
+Preserve the exact clothing colours from Clip 15.
+BAYO:
+"You're laughing, but I've not seen any alert." """
+        assert s.frame_script_review(p,continuation,[])
+        for version in (1,2):
+            s.Handler.handle_chat(handler,p,dict(mode='director',director_version=version,text=continuation))
+            plan=handler.reply.call_args.args[0]['chat_reply']['proposal']
+            assert plan['frame_source']=='Clip 15 - Take 1.mp4'
+            assert len(plan['references'])==4 and plan['references'][-1].startswith('reference_boundary_scene_')
         submit.assert_not_called()
     print('Both Director modes passed')
