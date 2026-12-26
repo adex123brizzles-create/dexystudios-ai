@@ -1112,7 +1112,7 @@ def verified_face(p,alias,lock):
     if len(matches)==1:return matches[0]
     raise ValueError(f'The saved face for {alias} is unavailable. Found {len(matches)} possible replacements in this project.')
 
-def required_scene_assets(p,text,refs,repair=False):
+def required_scene_assets(p,text,refs,repair=False,slots=None):
     """Resolve each named role independently. Never count a scene still as a portrait."""
     result=list(dict.fromkeys(refs))
     missing=[];recovered=None
@@ -1137,6 +1137,7 @@ def required_scene_assets(p,text,refs,repair=False):
                     try:path=target(p,n)
                     except (ValueError,OSError):continue
                     if path.stat().st_size:valid.append(n)
+            if kind=='portrait' and any(n in result and purpose.partition(' — ')[0].casefold()==key and purpose.partition(' — ')[2].startswith(('face identity only','face only','face and body proportions','preserve this subject')) for n,purpose in (slots or {}).items()):continue
             if any(n in result for n in valid):continue
             if repair and len(valid)==1:result.append(valid[0])
             else:missing.append(character+' '+kind+(' (choose a saved version)' if len(valid)>1 else ''))
@@ -3990,7 +3991,7 @@ def creative_plan(p, command, chosen, options, emit=None):
     msg=obj.get('message','')
     return {'type':key,'title':title,'ratio':ratio,'duration':duration,'message':str(msg)[:2000],'shots':shots}
 
-def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings=True):
+def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings=True,manual_slots=None):
     action=plan.get('action','chat')
     if action not in {'chat','local','video','extend','image','remember'}:raise ValueError('Unknown director action.')
     def ref_list(value):
@@ -4028,7 +4029,7 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     if auto_voice and action in ('video','extend') and (action=='extend' or plan.get('input_mode','reference')=='reference'):
         refs,prompt=apply_physique_locks(p,command+'\n'+prompt,refs,prompt)
     if action=='extend' or action=='video' and plan.get('input_mode','reference')=='reference':
-        refs,prompt=wardrobe_reference_roles(p,refs,prompt)
+        if manual_slots is None:refs,prompt=wardrobe_reference_roles(p,refs,prompt)
     if action in ('video','extend','image') and len(prompt)>MAX_PRODUCTION_CHARS:
         return {'action':'chat','message':'Your full script is available in this conversation. The individual production prompt is too long. Tell me which scene or clip to prepare first (maximum 12,000 characters per video prompt). No media generation started.','references':[],'prompt':''}
     result={'action':action,'message':str(plan.get('message','Ready.'))[:12000 if action=='chat' else 3000],'references':refs,'prompt':prompt[:MAX_PRODUCTION_CHARS]}
@@ -4157,7 +4158,9 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
             raise ValueError('A mandatory character voice reference is missing. Restore the verified voice samples before generating.')
         result['required_voice_files']=dict(required)
     if action in ('video','extend') and input_mode=='reference':
-        required_scene_assets(p,command+'\n'+result['prompt'],refs)
+        if manual_slots:
+            result['manual_slots']={n:role for n,role in manual_slots.items() if n in refs and Path(n).suffix.lower() in e.IMAGE}
+        required_scene_assets(p,command+'\n'+result['prompt'],refs,slots=result.get('manual_slots'))
     result.update(seconds=sec,resolution=res,ratio=ratio,model=model,input_mode=input_mode,estimate=round(cost+video_cost,4),voice_aliases=voice_aliases(p,refs))
     if model.startswith('seedance-') and input_mode=='reference':
         result['image_roles']={r['name']:r['purpose'] for r in reference_mapping(result,p) if r['kind']=='image'}
@@ -4261,7 +4264,7 @@ def reference_mapping(plan,project=None):
                 elif project is not None and project.name=='Yhe uninvited husband' and name==_WILLIAMS_FACE_MASTER:
                     row['purpose']='Chief Williams — face only. Use scripted wardrobe.'
                 else:
-                    row['purpose']=roles.get(name,'Unassigned visual — '+name+'. Do not infer a character identity.')
+                    row['purpose']=plan.get('manual_slots',{}).get(name) or roles.get(name,'Unassigned visual — '+name+'. Do not infer a character identity.')
     return rows
 
 def proposal_prompt(plan,project=None):
@@ -4359,7 +4362,7 @@ def edited_proposal(p,plan,body,render_settings=None):
             raise ValueError('Choose a native extension model and retain the original aspect ratio.')
         draft.update(render_settings)
         locked=True
-    result=clean_director(p,draft,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not locked)
+    result=clean_director(p,draft,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not locked,manual_slots=draft.get('manual_slots',{}))
     if locked:result['render_settings_locked']=True
     if result['action']!=plan['action']:raise ValueError('The edited prompt is not a valid production prompt.')
     return result
@@ -4443,7 +4446,7 @@ def add_proposal_references(p,plan,b):
         draft['images']=[dict(x,references=list(dict.fromkeys(x.get('references',[])+added))) for x in draft.get('images',[])]
     if plan['action']=='extend':
         draft['visual_sources']=list(dict.fromkeys(draft.get('visual_sources',[])+[n for n in added if Path(n).suffix.lower() in e.VIDEO]))
-    result=edited_proposal(p,draft,{})
+    result=edited_proposal(p,draft,{},b.get('settings'))
     # Adding a still shifts the numbering of planned generated images, but
     # never change which existing image, video or voice a prompt token denotes.
     rows=reference_mapping(result)
@@ -4451,7 +4454,7 @@ def add_proposal_references(p,plan,b):
     for old in old_rows:
         matches=[new for new in rows if (new['name'],new['kind'])==(old['name'],old['kind'])]
         if len(matches)!=1:raise ValueError('The reference mapping changed unexpectedly. Existing proposal retained.')
-        pairs.append((old['label'],matches[0]['label']))
+        if old['label']!=matches[0]['label']:pairs.append((old['label'],matches[0]['label']))
     result['prompt']=remap_reference_tokens(result['prompt'],pairs)
     if result['action']!='image' and len(proposal_prompt(result))>e.VIDEO_CAPABILITIES[result['model']]['prompt_max']:raise ValueError('The additional reference mapping exceeds the model prompt limit.')
     result['message']='Added '+str(len(added))+' reference(s) to this proposal only. Review their roles, prompt and estimate before approving. No media submitted.'
@@ -4486,9 +4489,21 @@ def replace_proposal_reference(p,plan,b):
     if replacement.suffix.lower() not in e.IMAGE:raise ValueError('Choose a project image.')
     if replacement.name in plan['references']:raise ValueError('That image is already attached.')
     draft=proposal_draft(plan,b)
+    slots=dict(plan.get('manual_slots',{}))
+    slots.pop(row['name'],None)
+    purpose=row.get('purpose','')
+    if purpose and not purpose.startswith(('Unassigned','Shared reference','Boundary')):
+        if replacement.name.lower().startswith('reference_boundary_'):
+            raise ValueError('Choose a portrait for this character. Add scene frames separately.')
+        owner=purpose.partition(' — ')[0]
+        owners=project_portrait_owners(p,[owner]).get(replacement.name,{})
+        if owners and set(owners)!={owner.casefold()}:
+            raise ValueError('That picture belongs to another character. Choose a picture of '+owner+'.')
+        slots[replacement.name]=purpose
+    draft['manual_slots']=slots
     draft['references']=[replacement.name if n==row['name'] else n for n in draft['references']]
     draft['images']=[dict(x,references=[replacement.name if n==row['name'] else n for n in x.get('references',[])]) for x in draft.get('images',[])]
-    result=edited_proposal(p,draft,{})
+    result=edited_proposal(p,draft,{},b.get('settings'))
     result['message']='Image reference replaced in the same slot. Review the new image and prompt before approval. No media submitted.'
     return result
 
@@ -4541,7 +4556,7 @@ def director_worker(p,plan,run,key):
     try:
         refs=list(plan['references']);new=[]
         if plan.get('action') in ('video','extend'):
-            required_scene_assets(p,plan['prompt'],refs)
+            required_scene_assets(p,plan['prompt'],refs,slots=plan.get('manual_slots'))
         for i,item in enumerate(plan.get('images',[])):
             journal('image_'+str(i)+'_attempt');director_note(p,'Creating reference: '+item['name']);name=director_image(p,item,key);new.append(name);refs.append(name);director_note(p,'Reference created and saved.',outputs=[name]);journal('image_'+str(i)+'_saved')
         if plan['action']=='image':director_note(p,'Your images are ready in the library.');journal('done');return
