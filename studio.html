@@ -1000,7 +1000,7 @@ for(const ref of refs){
  const tile=el('div','proposal-ref'+(ref.kind==='audio'?' proposal-ref-audio':'')),head=el('div','proposal-ref-head');
  head.append(el('strong','',ref.label));
  if(active){
-  if(ref.source||['first','frames'].includes(plan.input_mode)){const lock=el('span','caption','Required');lock.title='Required source or frame for this render';head.append(lock)}
+  if(['first','frames'].includes(plan.input_mode)){const lock=el('span','caption','Required');lock.title='Required source or frame for this render';head.append(lock)}
   else head.append(btn('Remove '+ref.label+' from this render',safe(()=>run('remove-proposal-reference',{...payload(),label:ref.label,file:ref.name,kind:ref.kind},'Removing reference…')),'proposal-ref-remove','close'));
  }
  tile.append(head);
@@ -1014,6 +1014,19 @@ for(const ref of refs){
  }else tile.append(el('span','caption missing','File unavailable'));
  const desc=el('span','caption proposal-ref-name',projectMediaLabel(ref.name)+(ref.character?' · Voice of '+ref.character:'')+(ref.source?' · source '+(plan.direction==='backward'?'start':'end')+' '+Number(plan.context).toFixed(1)+'s':''));
  desc.title=desc.textContent;if(ref.kind==='audio'&&ref.character)desc.textContent='Voice of '+ref.character;tile.append(desc);
+ if(active&&ref.source&&ref.kind==='video'){
+  tile.append(btn('Replace video',()=>{
+   const panel=el('div','proposal-replace-panel'),sel=el('select');
+   sel.setAttribute('aria-label','Replacement source video');
+   sel.append(new Option('Choose a project video…',''));
+   for(const f of state.files)if(/\.(mp4|mov|webm|mkv|m4v)$/i.test(f.name)&&f.name!==ref.name&&!plan.references.includes(f.name))sel.append(new Option(projectMediaLabel(f.name),f.name));
+   const apply=btn('Use selected video',safe(async()=>{
+    if(sel.value&&await run('replace-proposal-reference',{...payload(),label:ref.label,file:ref.name,replacement:sel.value},'Replacing source…'))closeModal()
+   }),'solid');
+   apply.disabled=true;sel.onchange=()=>apply.disabled=!sel.value;
+   panel.append(sel,apply);showModal('Replace extension source',panel)
+  },'proposal-ref-replace'),el('span','caption','× switches to a new scene.'))
+ }
  if(active&&ref.kind==='image'&&!ref.source){
   tile.append(btn('Replace image',()=>{
    if(busy||working||settingsDirty)return notice('Apply settings or wait for the current request first.');
