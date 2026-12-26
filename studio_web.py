@@ -1939,6 +1939,56 @@ def latest_saved_take(p,number,take=None,filename=None):
     which=f' Take {take}' if take is not None else ''
     raise ValueError(f'No playable saved video for Clip {number}{which} in this project. Check Takes for a completed version.')
 
+def continuity_take(p,number,take=None,filename=None,command=''):
+    """Recover still sources without registering library uploads as generated takes."""
+    try:return latest_saved_take(p,number,take,filename)
+    except ValueError as exc:
+        if number is None or filename:raise
+        failure=exc
+    jobs=clip_jobs(p)
+    labels=media_display_names(p)
+    claimed={};matches=[]
+    for tid,row in jobs.items():
+        for key in ('saved','extension','save_target','deleted_output'):
+            if row.get(key):claimed.setdefault(row[key],[]).append((tid,row))
+    for path in (p/'Media').iterdir():
+        if path.suffix.lower() not in e.VIDEO or path.is_symlink() or not path.is_file():continue
+        name=path.name
+        ids=set()
+        for value in (name,labels.get(name,'')):
+            m=re.fullmatch(r'(?:.*?[—–-]\s+)?clip[ _-]*#?(\d{1,4})(?:[ _–—,-]+take[ _-]*#?(\d+))?',Path(value).stem,re.I)
+            if m:ids.add((int(m[1]),int(m[2] or 1)))
+        if len(ids)!=1:continue
+        n,v=ids.pop()
+        if n!=number or (take is not None and v!=take):continue
+        owners=claimed.get(name,[])
+        if any(clip_job_number(r) not in (None,n) or r.get('deleted_output') or
+               r.get('review_status') in ('rejected','superseded') or
+               review_status(p,t,r) in ('rejected','superseded') or
+               str(r.get('status','')).lower() in ('failed','cancelled','canceled','error','expired','rejected','pending','queued','processing','running')
+               or saved_clip(p,t,r)!=name for t,r in owners):continue
+        try:
+            if e.info(target(p,name))['duration']>0:matches.append((v,name,owners))
+        except (ValueError,OSError,RuntimeError):continue
+    if matches:
+        version=max(v for v,_,_ in matches)
+        top=[x for x in matches if x[0]==version]
+        if len(top)!=1:raise ValueError(f'Multiple playable files match Clip {number} Take {version}. Select one source.')
+        _,name,owners=top[0]
+        tid,row=owners[0] if len(owners)==1 else (None,{})
+        return dict(file=name,task_id=tid,clip_number=number),row
+    if take is None and command and not any(clip_job_number(r)==number for r in jobs.values()):
+        try:last,prior=latest_saved_take(p,None)
+        except ValueError:raise failure
+        # A legacy, unnumbered render must match the speakers in this scene.
+        speakers=set(re.findall(r'(?m)^([A-Z][A-Z ]{1,40}):[ \t]*\n[ \t]*["“]',command))
+        row=jobs[last['task_id']]
+        prompt=str(row.get('prompt') or (row.get('production') or {}).get('prompt') or '')
+        if (not last['clip_number'] and len(speakers)>=2 and not labels.get(last['file'])
+                and all(re.search(r'(?im)^\s*'+re.escape(person)+r'\s*:',prompt) for person in speakers)):
+            return last,prior
+    raise failure
+
 def ending_seconds(command):
     q=command.lower().strip()
     if not re.match(r"^(?:(?:can|could|would) (?:you|we) |please |let's |i (?:want|need) (?:you to )?|just )*(?:re-?generate|redo|recreate|replace|remake|reshoot|retake|fix|change|re-render|rerender)\b",q):return
@@ -2148,7 +2198,7 @@ def frame_script_review(p,command,names,saved_task=None):
         waiting=waiting_frame_source(p,source)
         if waiting:
             return dict(role='assistant',waiting_frame_task=waiting,text=f'Clip {source} is still rendering or saving. I kept Clip {number} and will prepare its review when Clip {source} saves. No need to resend.')
-    last,row=latest_saved_take(p,source,int(specified) if specified else None,filename=filename)
+    last,row=continuity_take(p,source,specified,filename,command)
     prior=row.get('production') or row
     refs=list(dict.fromkeys(n for n in [*names,*prior.get('references',[])]
         if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
@@ -4661,7 +4711,7 @@ def proposal_item(p,plan):
     if plan.get('action')=='video' and not plan.get('frame_source') and not plan.get('source'):
         header=FRAME_HEADER.search(plan.get('prompt',''))
         if header and not new_scene_header(plan['prompt']):
-            last,_=latest_saved_take(p,int(header[1]),int(header[2]) if header[2] else None)
+            last,_=continuity_take(p,int(header[1]),int(header[2]) if header[2] else None,command=plan['prompt'])
             return frame_views_review(p,plan,last['file'])
     # Replace earlier, unapproved production proposals; never start a paid job here.
     with LOCK:
@@ -7461,7 +7511,7 @@ class Handler(BaseHTTPRequestHandler):
                         and re.fullmatch(r'(?is)\s*(?:no|missing|please add|add|include)\s+(?:the )?(?:last|final|ending) frame(?: of (?:the )?(?:previous|last) (?:video|clip))?(?: was added)?(?: or| and|,)?\s*(?:the )?(?:environment|setting|location)(?: reference)?[.! ]*',correction)):
                         number=draft.get('clip_number') or prompt_clip_number(draft['prompt'])
                         if not number or number<2:raise ValueError('Which clip should supply the ending still?')
-                        last,_=latest_saved_take(p,number-1)
+                        last,_=continuity_take(p,number-1,command=draft["prompt"])
                         item=frame_views_review(p,draft,last['file'])
                         append_chat_items(p,[{'role':'user','text':'Correction: '+correction.strip()},item])
                         return self.reply({'ok':True})
