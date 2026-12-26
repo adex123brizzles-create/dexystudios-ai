@@ -411,8 +411,8 @@ function btn(label,fn,cls='icon-button',ico){const b=el('button',cls);b.type='bu
 let state={project:null,projects:[],spaces:[],files:[],history:[],jobs:{},connected:{},models:{},extensionRates:{}},current='home',mode='director',selectedModel='seedance-2.5',selectedImage='gpt-image-2',attached=[],extensionSource='',extensionKinds={},busy=false,uploadTarget='chat',filter='All',toastTimer,intervals=[],epoch=0;
 const categories=['All','Generated videos','Extensions','Edited clips','Imported / other videos','Images & stills','Voice samples'];
 const labels={'seedance-2.6':'Seedance 2.6','seedance-2.5':'Seedance 2.5','seedance-2.0':'Seedance 2.0','seedance-2.0-fast':'Seedance 2.0 Fast'};
-let directorBeta=false;
-try{directorBeta=sessionStorage.getItem('dexyDirectorBeta')==='2'}catch{}
+let directorBeta=true;
+try{directorBeta=sessionStorage.getItem('dexyDirectorBeta')!=='1'}catch{}
 const modeLabels={director2:'Director 2.0 · Beta',director:'Director · AI',create:'Create video',image:'Create image',extend:'Extend video',local:'Local · Free',ai:'Paid AI'};
 function notice(text){$('#toast').textContent=text;$('#toast').classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('on'),7000)}
 function safe(fn){return async(...args)=>{try{return await fn(...args)}catch(e){notice(e.message||'Something went wrong.')}}}
@@ -1204,6 +1204,17 @@ function directorActivity(){
 }
 function replyTools(m,previous,isLatest){
   const actions=el('div','reply-tools');const copy=btn('Copy',safe(async()=>{if(!navigator.clipboard)throw Error('Clipboard unavailable in this browser. Select the text to copy.');await navigator.clipboard.writeText(m.text||'');notice('Response copied.');}),'reply-action');actions.append(copy);
+  if(m.reference_review&&m.outputs?.length){
+    const who=m.reference_review.character,project=state.project,id=state.project_id;
+    actions.append(btn('Use for '+who,safe(async()=>{
+      if(busy||id!==state.project_id||project!==state.project)return;
+      if(!confirm('Save these references for '+who+' and attach them? A new voice replaces the active voice for this character.'))return;
+      const result=await api('accept-character-review',{project,project_id:id,character:who,files:m.outputs,confirm:true});
+      if(id!==state.project_id||project!==state.project)return;
+      for(const file of result.references)attach(file);
+      notice('Saved and attached references for '+who+'.');
+    }),'reply-action'));
+  }
   const plain=!m.proposal&&!m.approved_proposal&&!m.approval&&!m.task_id&&!m.outputs?.length&&!m.creative_plan&&!m.voice_sample&&!m.voice_samples?.length&&!m.join_review&&!m.calculator&&!m.director;
   if(isLatest&&plain&&previous?.role==='user'&&previous.text&&state.connected.argo){
     const redo=btn('Regenerate reply',safe(async()=>{if(busy)return;if(!confirm('Generate another text answer? This may incur a text-model charge. No media will be generated.'))return;
