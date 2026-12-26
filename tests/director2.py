@@ -177,4 +177,46 @@ RICHARD: "What?"
         s.Handler.handle_chat(handler,p,dict(mode='director',director_version=2,text=query))
         assert frame.call_args.args[2]==[p/'Media'/src] and audio.call_args.args[1:3]==(p/'Media'/src,['Kobra'])
         assert handler.reply.call_args.args[0]['references']==['face.png','voice.wav']
+    # Replay the follow-up without an attachment. Generate real local test media;
+    # only the model decisions and speaker evidence are simulated.
+    reset()
+    movie='Clip 14.mp4'
+    s.e.ff(['-f','lavfi','-i','testsrc2=s=320x180:r=8:d=4','-f','lavfi','-i','sine=frequency=400:duration=4','-threads','1',p/'Media'/movie],30)
+    prompt='Chief Williams with the gang\nKOBRA:\n"No, Chief."\nCHIEF WILLIAMS:\n"Do we have a problem?"'
+    (p/'jobs.jsonl').write_text(json.dumps(dict(task_id='meeting14',saved=movie,clip_number=14,status='done',production=dict(prompt=prompt)))+'\n')
+    s.e.save_chat(p,[dict(role='user',text='Recover Kobra’s face and voice for Clip 17. He is the man in black.'),
+                     dict(role='assistant',text='Which scene has Kobra?')])
+    original=s.memory(p)
+    evidence=[dict(alias='Kobra',start=0.1,end=2.7,confirmed=True,matched_dialogue='No, Chief.',heard_words='No Chief')]
+    with patch.object(s,'identify_voice_segments',return_value=(evidence,4)),patch.object(s.e,'submit',side_effect=AssertionError):
+        review=send('He is in thr clip where chief Williams was with the gang',
+            dict(action='inspect',query='Kobra'),dict(action='inspect',query='Chief Williams with gang'),
+            dict(action='inspect_source',source_clip=14),
+            dict(action='recover_character',source_clip=14,character='Kobra',portrait=True,voice=True,cue='man in black'),
+            dict(index=2,reason='test selection'))
+    assert review['reference_review']['source']==movie and len(review['outputs'])==2,review
+    Image.open(s.target(p,review['outputs'][0])).verify()
+    assert 2.5<s.e.voice_duration(s.target(p,review['outputs'][1]))<2.8
+    assert s.memory(p)==original and not review.get('approval')
+    confirm=dict(project_id=s.project_identity(p),character='Kobra',files=review['outputs'],confirm=True)
+    for invalid in [dict(confirm,character='Dexy'),dict(confirm,project_id='other'),dict(confirm,confirm=False)]:
+        try:s.accept_character_review(p,invalid)
+        except ValueError:pass
+        else:raise AssertionError('Accepted unrelated references')
+    assert s.accept_character_review(p,confirm)['references']==review['outputs']
+    assert s.memory(p)['Kobra']==review['outputs']
+    loop=dict(action='inspect',query='Chief Williams')
+    assert 'repeated' in send('Find that meeting',loop,loop)['text']
+    assert 'unavailable' in send('Look into the conversation',dict(action='submit'))['text']
+    reset()
+    repaired=send('Make my draft a fresh scene after checking which clip the meeting was in',
+        dict(action='inspect_source',source_clip=99),dict(action='inspect_source',source_clip=14),
+        dict(action='prepare',clip=4,mode='new'))
+    assert repaired['proposal']['action']=='video' and 'source' not in repaired['proposal']
+    reset()
+    failed=send('Use the same script and keep Nicole in it too',
+        dict(action='prepare',clip=4,mode='new',seconds=999),
+        dict(action='inspect',clip=4),
+        dict(action='prepare',clip=4,mode='new',seconds=5))
+    assert not failed.get('approval') and failed.get('director2_retry'),failed
     print(count,'Director 2 chat turns passed')
