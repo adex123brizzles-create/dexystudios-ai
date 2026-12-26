@@ -1034,6 +1034,10 @@ def standalone_correction(command):
     negative=r"(?:(?:not|no|do not|don't|dont|without|instead of|rather than) (?:a |an |the )?(?:native )?(?:extend|extending|extension|continuation)(?: it| this| this clip)?)"
     return bool(re.fullmatch(r'(?:please )?(?:'+new+r'(?: '+negative+r')?|'+negative+r' '+new+r')(?: please)?',q))
 
+def portrait_label_matches(label,alias):
+    label=re.sub(r'[_-]+',' ',Path(label).stem).strip()
+    return bool(alias and re.fullmatch(r'(?:reference )?'+re.escape(alias)+r'(?: (?:cast reference |reference )?(?:portrait|headshot|face))?(?: [0-9a-f]{8})?',label,re.I))
+
 def required_scene_assets(p,text,refs,repair=False):
     """Resolve each named role independently. Never count a scene still as a portrait."""
     result=list(dict.fromkeys(refs))
@@ -1052,13 +1056,24 @@ def required_scene_assets(p,text,refs,repair=False):
                 try:path=target(p,n)
                 except (ValueError,OSError):continue
                 if path.stat().st_size and path.name not in valid:valid.append(path.name)
+            if kind=='portrait' and not valid and not face:
+                # Match unlinked project portraits by exact cast label only.
+                root=p/'Media'
+                labels=media_display_names(p)
+                claimed={v for a,items in aliases.items() if isinstance(items,list) for v in items if isinstance(v,str)}
+                claimed.update(lock.get(k) for lock in locks.values() if isinstance(lock,dict) for k in ('face','body'))
+                for path in root.iterdir() if root.is_dir() and not root.is_symlink() else ():
+                    n=path.name
+                    if n in claimed or n.lower().startswith('reference_boundary_') or path.suffix.lower() not in types:continue
+                    if not portrait_label_matches(labels.get(n) or n,character):continue
+                    if not path.is_symlink() and path.is_file() and path.stat().st_size:valid.append(n)
             if any(n in result for n in valid):continue
             if repair and len(valid)==1:result.append(valid[0])
             else:missing.append(character+' '+kind+(' (choose a saved version)' if len(valid)>1 else ''))
     if missing:raise ValueError('Please link or select the project references for '+', '.join(missing)+'. No render started.')
     return result
 
-def standalone_proposal(p,command,history,attachments):
+def standalone_proposal(p,command,history,attachments,*,instruction=None):
     """Rebuild from the user's script. Discard old source, generated stills and provider directions."""
     match=re.search(r'\bclips?\s+#?(\d+)\b',command,re.I)
     number=int(match[1]) if match else None
@@ -1091,13 +1106,19 @@ def standalone_proposal(p,command,history,attachments):
         try:target(p,n)
         except (ValueError,OSError):continue
         if n not in refs:refs.append(n)
+    pictures_only=bool(re.search(r'(?i)\b(?:just (?:the )?(?:reference )?(?:images|pictures|photos)|(?:images|pictures|photos) only|no (?:audio|voice) references?)\b',instruction or command))
+    if pictures_only:
+        refs=[n for n in refs if Path(n).suffix.lower() in e.IMAGE]
+        script=re.sub(r'(?im)^[ \t]*\d+[ \t]+(?:voice|audio)[ \t]+references?[ \t]*[:—–-].*$', '',script)
     refs=required_scene_assets(p,script,refs,repair=True)
+    if pictures_only and not refs:raise ValueError('Which project pictures should I use for this scene?')
     if not refs and prior.get('references'):raise ValueError('No saved portrait or voice could be recovered. Select the project references before review.')
     base={k:prior[k] for k in ('model','resolution','ratio','seconds') if k in prior}
     base.update(action='video',input_mode='reference',references=refs,prompt=script,clip_number=number,images=[],
                 message=f'Clip {number} is now a standalone video proposal. No source video attached. Review the script and cast before approval.')
     speakers=scene_reference_names(script,'(?:voice|audio)')
-    if speakers:base['speakers']=speakers
+    if pictures_only:base['speakers']=[]
+    elif speakers:base['speakers']=speakers
     plan=clean_director(p,base,[],script,auto_voice=True)
     if plan.get('action')!='video':raise ValueError(plan.get('message') or 'Could not prepare the new scene.')
     return proposal_item(p,plan)
@@ -3667,7 +3688,7 @@ def interpret_scene_edit(p,raw,command,h,names,state):
     elif source is not None or take is not None:return ask('Which source should I use, if any?')
     try:
         if mode=='standalone':
-            return standalone_proposal(p,f'Make clip {clip} a new scene',h,names)
+            return standalone_proposal(p,f'Make clip {clip} a new scene',h,names,instruction=command)
         script=project_script_index(h)['clips'].get(clip,{}).get('text')
         if not script:return ask(f'I need the script for Clip {clip} to keep its dialogue unchanged.')
         instruction='Extend from the last clip' if mode=='latest' else f'GENERATION: NATIVE EXTENSION OF CLIP {source}'
@@ -4112,9 +4133,8 @@ def reference_mapping(plan,project=None):
                 cast=set(memory(project))|set(plan.get('voice_aliases',{}).values())
                 cast.update(scene_reference_names(plan.get('prompt',''),'(?:image|portrait|photo)'))
                 for name in missing:
-                    label=re.sub(r'[_-]+',' ',Path(display.get(name) or name).stem).strip()
                     for alias in cast:
-                        if alias and re.fullmatch(r'(?:reference )?'+re.escape(alias)+r'(?: (?:cast reference |reference )?(?:portrait|headshot|face)(?: [0-9a-f]{8})?)?',label,re.I):
+                        if portrait_label_matches(display.get(name) or name,alias):
                             owners.setdefault(name,{})[alias.casefold()]=alias
             for name,aliases in owners.items():
                 if len(aliases)!=1:
