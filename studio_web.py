@@ -4257,7 +4257,9 @@ def reference_mapping(plan,project=None):
             if row['kind']=='planned_image':
                 row['purpose']='Planned visual reference for '+name
             elif row['kind']=='image':
-                if name.startswith('reference_boundary_scene_'):
+                if name in plan.get('guide_edits',{}):
+                    row['purpose']=plan['guide_edits'][name]
+                elif name.startswith('reference_boundary_scene_'):
                     row['purpose']='Boundary sheet — match each character’s own wardrobe, hair, lighting and location only. No face assignment or split screen.'
                 elif name.startswith('reference_boundary_'):
                     row['purpose']='Boundary frame — match wardrobe, pose, positions, lighting and location only. Never use as a face master.'
@@ -4270,6 +4272,7 @@ def reference_mapping(plan,project=None):
 def proposal_prompt(plan,project=None):
     rows=reference_mapping(plan,project)
     def purpose(x):
+        if x['kind']=='image' and x['name'] in plan.get('guide_edits',{}):return ''
         if x['kind']=='image' and x['name'].startswith('reference_boundary_scene_'):return ' (source scene wardrobe and setting only, no panels)'
         if x['kind']=='image' and x['name'].startswith('reference_boundary_'):return ' (preceding ending still; scene continuity only, not a master identity)'
         if plan['action']=='extend' and x['kind']=='video':
@@ -4330,7 +4333,7 @@ def proposal_item(p,plan):
     counts={k:sum(x['kind']==k for x in kinds) for k in ('image','video','audio')}
     message=plan['message']+f"\n\nEstimated media cost: ${plan['estimate']:.3f} · {counts['image']} image, {counts['video']} video, {counts['audio']} audio reference(s). Review and approve before generation. Estimate is not a settled charge."
     guide=[r['label']+' — '+r['purpose'] for r in kinds if r.get('purpose')]
-    if guide:message+='\n\nImage references for Seedance\n'+'\n'.join(guide)
+    if guide:message+='\n\nEdit image instructions in Review production below.'
     return {'role':'assistant','text':message,'director':True,'approval':token,'proposal':dict(plan,mapping=kinds,submitted_prompt=proposal_prompt(plan))}
 
 def get_proposal(p,token):
@@ -4363,8 +4366,30 @@ def edited_proposal(p,plan,body,render_settings=None):
         draft.update(render_settings)
         locked=True
     result=clean_director(p,draft,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not locked,manual_slots=draft.get('manual_slots',{}))
+    if plan.get('guide_edits') and result.get('image_roles'):
+        edits={n:t for n,t in plan['guide_edits'].items() if n in result['image_roles']}
+        result['guide_edits']=edits
+        result['image_roles'].update(edits)
+        if len(proposal_prompt(result))>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[result['model']]['prompt_max']):
+            raise ValueError('Shorten the image instructions to fit the model prompt limit.')
     if locked:result['render_settings_locked']=True
     if result['action']!=plan['action']:raise ValueError('The edited prompt is not a valid production prompt.')
+    return result
+
+def edit_image_guide(p,plan,body):
+    rows={r['name']:r['purpose'] for r in reference_mapping(plan) if r['kind']=='image' and r.get('purpose')}
+    changes=body.get('instructions')
+    if not isinstance(changes,dict) or not changes or not set(changes)<=set(rows):
+        raise ValueError('Select a picture in the current review.')
+    edits=dict(plan.get('guide_edits',{}))
+    for name,value in changes.items():
+        if not isinstance(value,str) or not value.strip() or len(value)>600 or re.search(r'(?i)\[/?Director reference guide\]',value):
+            raise ValueError('Enter a description between 1 and 600 characters for each edited picture.')
+        edits[name]=' '.join(value.split())
+    result=edited_proposal(p,dict(plan,guide_edits=edits),body,body.get('settings'))
+    if not all(result.get('image_roles',{}).get(n)==v for n,v in edits.items()):
+        raise ValueError('The selected mode cannot use these image instructions. Your review is unchanged.')
+    result['message']='Saved image instructions for this proposal. Review before generating.'
     return result
 
 def remap_reference_tokens(text,pairs):
@@ -6989,6 +7014,11 @@ class Handler(BaseHTTPRequestHandler):
                     sample=next((x for m in reversed(e.read_chat(p)) for x in (m.get('voice_samples') or ([m['voice_sample']] if m.get('voice_sample') else [])) if isinstance(x,dict) and x.get('name')==b.get('file')),None)
                     if not sample:raise ValueError('Voice sample not found.')
                     target(p,sample['name']);remember(p,sample['alias'],[sample['name']]);return self.reply({'ok':True,'references':[sample['name']]})
+                if u.path=='/studio-api/edit-image-guide':
+                    if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
+                    old=get_proposal(p,b.get('token'))
+                    result=edit_image_guide(p,old,b)
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/update-proposal-settings':
                     old=get_proposal(p,b.get('token'))
                     if 'settings' not in b or b['settings'] is None:raise ValueError('Select render settings first.')
