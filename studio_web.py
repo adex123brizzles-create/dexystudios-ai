@@ -2050,6 +2050,27 @@ def frame_views_review(p,draft,source):
     result['message']=f'Added the ending still and setting reference from {source}. No video attached. Review both images before approval.'
     return proposal_item(p,result)
 
+def new_scene_review(p,command,names):
+    """Prepare a supplied, numbered new scene without looking for an output video."""
+    headers=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d{1,4})\b',command))
+    settings=re.search(r'(?im)^[ \t]*(\d+)\s*seconds?\s*\|\s*Seedance[ -](2\.[56])\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',command)
+    if len(headers)!=1 or not settings or not new_scene_header(command):return
+    if re.search(r'(?i)\b(?:review|estimate|calculate|rewrite|critique|do not prepare|how much)\b',command[:headers[0].start()]):return
+    cast_line=re.search(r'(?im)^[ \t]*(?:automatically )?(?:retrieve|use|load) (?:the )?(?:established |saved |approved )?(?:character )?(?:portraits|images) and voices for ([^.\n]+)',command)
+    if not cast_line:return
+    cast=[a.strip() for a in re.split(r'(?i),\s*(?:and )?|\s+(?:and|&)\s+',cast_line[1]) if a.strip()]
+    if not cast or not all(re.fullmatch(r"[\w ’'-]{1,60}",a) for a in cast):return
+    refs=[n for n in names if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')]
+    # Resolve in this project only. Leave ambiguous cast to the regular planner.
+    roles=', '.join(cast)
+    try:refs=required_scene_assets(p,f'{len(cast)} image references — {roles}\n{len(cast)} voice references — {roles}',refs,repair=True)
+    except ValueError:return
+    number=int(headers[0][1])
+    plan=dict(action='video',input_mode='reference',model='seedance-'+settings[2],seconds=int(settings[1]),
+              resolution=settings[3].lower(),ratio=settings[4],clip_number=number,references=refs,prompt=command,
+              speakers=cast,message=f'Clip {number} is ready for review as a new scene. No previous video or setting attached.')
+    return proposal_item(p,clean_director(p,plan,[],command))
+
 def frame_script_review(p,command,names):
     """Continue a numbered scene with a local still, retaining character references."""
     headings=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d+)\b',command))
@@ -3755,6 +3776,11 @@ def visual_attribute_review(command):
     return bool(re.search(r'\b(?:'+attribute+r')\b',q,re.I) and re.search(r'\b(?:'+ask+r')\b',q,re.I))
 
 def explicit_media_review(command):
+    # Stage directions and quoted dialogue are not instructions to inspect a saved take.
+    if new_scene_header(command):return False
+    if (re.search(r'(?im)\b(?:clip|scene)\s*#?\d+\b',command)
+            and re.search(r'(?im)^[ \t]*\d+[ \t]*[–—-][ \t]*\d+\s*(?:seconds?|s)\b',command)
+            and not re.match(r'(?i)^\s*(?:please )?(?:watch|review|analyse|analyze|compare|inspect|audit|check)\b',command)):return False
     if 'Explicit production settings selected by the user:' in command or script_message(command):return False
     q=command.strip()
     if re.search(r'\b(?:same|reuse|keep|retain|unchanged)\b.{0,80}\b(?:references?|settings|prompt)\b',q,re.I):return False
@@ -6566,6 +6592,12 @@ class Handler(BaseHTTPRequestHandler):
             item={'role':'assistant','text':answer[:11600]+'\n\nProduction is still running; this reply does not change its queue or submit media.'}
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+        if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
+                and new_scene_header(command)):
+            item=new_scene_review(p,command,names)
+            if item:
+                append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                return self.reply({'ok':True,'chat_reply':item})
         if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
                 and re.search(r'(?i)\b(last|final|ending)\b',command) and re.search(r'(?i)\b(?:s|secs?|seconds?)\b|\d+s\b',command)):
             seconds=ending_seconds(command)
