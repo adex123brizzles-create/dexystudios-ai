@@ -2465,6 +2465,22 @@ def apply_physique_locks(p,text,refs,prompt):
             prompt+=f"\n{marker} @Image{images.index(lock['face'])+1} is facial identity; @Image{images.index(lock['body'])+1} is the authoritative body reference. {lock['physique']} Maintain natural body and chest proportions under all costumes, including loose hospital gowns. Disregard conflicting physique in other images; use scripted wardrobe."
     return refs,prompt
 
+def accept_character_review(p,b):
+    require_project_identity(p,b)
+    if not b.get('project_id') or b.get('confirm') is not True:
+        raise ValueError('Confirm the character and preview files first.')
+    match=next((m for m in reversed(e.read_chat(p)) if m.get('role')=='assistant'
+                and m.get('reference_review') and m.get('outputs')==b.get('files')
+                and m['reference_review'].get('character')==b.get('character')),None)
+    if not match:raise ValueError('No matching character review in this project.')
+    names=match['outputs']
+    for name in names:
+        path=target(p,name)
+        if path.suffix.lower() not in e.IMAGE|{'.wav'} or not path.stat().st_size:
+            raise ValueError('A reviewed file is missing or invalid.')
+    remember(p,b['character'],names)
+    return dict(ok=True,references=names)
+
 def remember(p,alias,names):
     data=memory(p);alias=alias.strip()[:80]
     if not alias:raise ValueError('Enter a character name.')
@@ -7512,6 +7528,9 @@ class Handler(BaseHTTPRequestHandler):
                     try:return self.handle_chat(p,b)
                     finally:
                         LOCK.acquire();CHAT_ACTIVE.discard(p.name)
+                if u.path=='/studio-api/accept-character-review':
+                    if p.name in ACTIVE or p.name in CHAT_ACTIVE:raise ValueError('Wait for the current project task.')
+                    return self.reply(accept_character_review(p,b))
                 if u.path=='/studio-api/remember-voice':
                     if b.get('confirm') is not True:raise ValueError('Listen to and confirm the voice sample first.')
                     sample=next((x for m in reversed(e.read_chat(p)) for x in (m.get('voice_samples') or ([m['voice_sample']] if m.get('voice_sample') else [])) if isinstance(x,dict) and x.get('name')==b.get('file')),None)
