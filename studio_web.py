@@ -909,7 +909,7 @@ def provider_usage(response):
 def production_snapshot(plan, refs, submitted_prompt):
     out={k:plan[k] for k in TAKE_FIELDS if k in plan}
     out.update(references=list(refs),prompt=plan['prompt'],submitted_prompt=submitted_prompt,images=[])
-    for key in ('clip_number','guide_edits','manual_slots','required_voice_files','director2_images_only'):
+    for key in ('ending_edit','clip_number','guide_edits','manual_slots','required_voice_files','director2_images_only'):
         if key in plan:out[key]=plan[key]
     if isinstance(plan.get('image_roles'),dict):
         out['image_roles']={n:role for n,role in plan['image_roles'].items() if n in refs and isinstance(role,str)}
@@ -1933,6 +1933,88 @@ def latest_saved_take(p,number,take=None,filename=None):
         return dict(file=name,task_id=tid,clip_number=number),prior
     which=f' Take {take}' if take is not None else ''
     raise ValueError(f'No playable saved video for Clip {number}{which} in this project. Check Takes for a completed version.')
+
+def ending_seconds(command):
+    q=command.lower().strip()
+    if not re.match(r"^(?:(?:can|could|would) (?:you|we) |please |let's |i (?:want|need) (?:you to )?|just )*(?:re-?generate|redo|recreate|replace|remake|reshoot|retake|fix|change|re-render|rerender)\b",q):return
+    m=re.search(r'\b(?:last|final|ending)\s+(\d+|'+_CLIP_NUMBER+r')[\s‑–-]*(?:s|secs?|seconds?)\b',q[:180])
+    if not m:return
+    seconds=clip_int(m[1])
+    if not 2<=seconds<=30:raise ValueError('Choose a replacement ending between 2 and 30 seconds.')
+    return seconds
+
+def verify_ending(p,edit):
+    path=target(p,edit['file'])
+    stat=path.stat()
+    if [stat.st_size,stat.st_mtime_ns]!=edit['stamp']:raise ValueError('The source has changed. Request a fresh ending review.')
+    return path
+
+def ending_review(p,command,names,seconds):
+    label=re.search(r'(?i)\bclip\s*#?(\d+)(?:\s*[-–,]?\s*take\s*(\d+))?',command)
+    attached=[n for n in names if Path(n).suffix.lower() in e.VIDEO]
+    if len(attached)>1 and not label:raise ValueError('Select one saved clip for the ending edit.')
+    if label:
+        chosen,prior=latest_saved_take(p,int(label[1]),int(label[2]) if label[2] else None)
+    else:
+        rows=[x for x in take_options(p) if x['file'] and x['review_status'] not in ('rejected','superseded') and (not attached or x['file'] in attached)]
+        if not rows:raise ValueError('No completed numbered take is available for this ending edit.')
+        newest=max(rows,key=lambda x:x['submitted_at'] or target(p,x['file']).stat().st_mtime)
+        chosen,prior=latest_saved_take(p,newest['clip_number'],filename=newest['file'])
+    source=target(p,chosen['file']);meta=e.info(source);cut=round(meta['duration']-seconds,4)
+    if cut<.1:raise ValueError('The replacement must be shorter than the source. Use Recreate for the full clip.')
+    stat=source.stat()
+    edit=dict(file=source.name,stamp=[stat.st_size,stat.st_mtime_ns],cut=cut,seconds=seconds)
+    anchor='reference_boundary_cut_'+hashlib.sha256(json.dumps(edit).encode()).hexdigest()[:20]+'.png'
+    out=p/'Media'/anchor
+    if out.is_symlink():raise ValueError('Invalid continuity image.')
+    if not out.exists():
+        tmp=out.with_name('.'+secrets.token_hex(10)+'.png')
+        try:
+            e.frame(source,max(0,cut-1/meta['fps']),tmp)
+            tmp.replace(out)
+        finally:tmp.unlink(missing_ok=True)
+    refs=list(dict.fromkeys(n for n in prior.get('references',[]) if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
+    refs.append(anchor)
+    script=prior.get('prompt','')
+    marks=list(re.finditer(r'(?im)^[ \t]*(\d+)\s*[-–—]\s*(\d+)\s*(?:s|seconds?)\b.*$',script))
+    beats=[]
+    for i,m in enumerate(marks):
+        if int(m[2])<=cut+.1:continue
+        body=script[m.end():marks[i+1].start() if i+1<len(marks) else len(script)]
+        beats.append(re.split(r'(?im)^(?:BOUNDARY STILL:|SET CONTINUITY:|@Image\d+ shows views)',body)[0].strip())
+    context=re.split(r'(?im)^(?:BOUNDARY STILL:|SET CONTINUITY:|@Image\d+ shows views)', '\n'.join(beats) or script[-1800:])[0]
+    index=sum(Path(n).suffix.lower() in e.IMAGE for n in refs)
+    prompt=(f"Generate only the final {seconds} seconds. Start immediately at @Image{index}. Match faces, wardrobe colours, set, lighting and camera position. "
+            "Preserve the original voices. Do not replay earlier dialogue. No fade or added music.\n"
+            f"Original ending for context only:\n{context}\nApply this correction with priority over the earlier wording:\n{command}")
+    model=prior.get('model','seedance-2.5')
+    base=dict(action='video',model=model,input_mode='reference',seconds=seconds,resolution=prior.get('resolution','480p'),
+              ratio=prior.get('ratio','16:9'),clip_number=chosen['clip_number'],retake_of=chosen['task_id'],references=refs,
+              prompt=prompt,images=[],manual_slots=prior.get('manual_slots',{}),ending_edit=edit,
+              guide_edits={n:v for n,v in (prior.get('image_roles') or {}).items() if n in refs},
+              message=f"Keep the first {cut:g}s of {source.name}. Generate only the last {seconds}s and join them locally as a new take. The original stays saved.")
+    base['guide_edits'][anchor]='Opening pose and wardrobe at the cut. Match the set and lighting.'
+    return proposal_item(p,edited_proposal(p,base,{}))
+
+def save_ending(p,tid,path,edit):
+    source=verify_ending(p,edit)
+    with tempfile.TemporaryDirectory(dir=p) as folder:
+        root=Path(folder)
+        tail=e.download(KEYS['argo'],tid,root/'ending.mp4')
+        if abs(e.info(tail)['duration']-edit['seconds'])>.25:raise ValueError('Generated ending length differs from the requested duration. Original retained.')
+        joined=root/'combined.mp4'
+        w,h=e.native_size(source);fps=e.info(source)['fps']
+        filters=[]
+        for i,(video,duration) in enumerate(((source,edit['cut']),(tail,edit['seconds']))):
+            filters.append(f'[{i}:v:0]trim=duration={duration},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}[v{i}]')
+            audio=f'[{i}:a:0]aresample=48000' if e.info(video)['audio'] else 'anullsrc=r=48000:cl=stereo'
+            filters.append(f'{audio},aformat=channel_layouts=stereo,apad,atrim=duration={duration},asetpts=PTS-STARTPTS[a{i}]')
+        filters.append('[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]')
+        e.ff(['-i',source,'-i',tail,'-filter_complex',';'.join(filters),'-map','[v]','-map','[a]',*e.encode_args(),joined])
+        if abs(e.info(joined)['duration']-e.info(source)['duration'])>.3:raise ValueError('Combined take length mismatch. Original retained.')
+        if path.exists():raise ValueError('The new take already exists.')
+        joined.replace(path)
+    return path
 
 def frame_views_review(p,draft,source):
     """Attach the ending and setting as distinct project stills, without video inputs."""
@@ -4528,6 +4610,12 @@ def edited_proposal(p,plan,body,render_settings=None):
         result['image_roles'].update(edits)
         if len(proposal_prompt(result))>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[result['model']]['prompt_max']):
             raise ValueError('Shorten the image instructions to fit the model prompt limit.')
+    if plan.get('ending_edit'):
+        edit=plan['ending_edit']
+        if result['action']!='video' or result['seconds']!=edit['seconds'] or result['ratio']!=plan['ratio']:
+            raise ValueError('Request a new ending edit to change the cut length or format.')
+        verify_ending(p,edit)
+        result['ending_edit']=edit
     if locked:result['render_settings_locked']=True
     if result['action']!=plan['action']:raise ValueError('The edited prompt is not a valid production prompt.')
     return result
@@ -6479,6 +6567,13 @@ class Handler(BaseHTTPRequestHandler):
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
         if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
+                and re.search(r'(?i)\b(last|final|ending)\b',command) and re.search(r'(?i)\b(?:s|secs?|seconds?)\b|\d+s\b',command)):
+            seconds=ending_seconds(command)
+            if seconds:
+                item=ending_review(p,command,names,seconds)
+                append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                return self.reply({'ok':True,'chat_reply':item})
+        if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
                 and re.search(r'(?im)^[ \t]*frame extension from clip\b',command)):
             item=frame_script_review(p,command,names)
             if item:
@@ -7271,6 +7366,8 @@ class Handler(BaseHTTPRequestHandler):
                     result=clean_director(p,merged,[],draft['prompt'],auto_voice=False,respect_prompt_settings=not draft.get('render_settings_locked'))
                     if draft.get('render_settings_locked'):result['render_settings_locked']=True
                     if result['action'] not in ('video','extend','image'):raise ValueError('Director did not produce a revised proposal: '+result['message'])
+                    if draft.get('ending_edit'):
+                        result=edited_proposal(p,draft,{'prompt':result['prompt']})
                     item=proposal_item(p,result);append_chat_items(p,[{'role':'user','text':'Correction: '+correction.strip()},item]);return self.reply({'ok':True})
                 if u.path=='/studio-api/cancel-proposal':
                     t=b.get('token');get_proposal(p,t);PENDING.pop(t);append(p,{'role':'assistant','text':'Production proposal cancelled. No media generation started.'});return self.reply({'ok':True})
@@ -7354,12 +7451,13 @@ class Handler(BaseHTTPRequestHandler):
                         try:number=clip_job_number(clip_jobs(p).get(tid,{}))
                         except (OSError,ValueError,TypeError):number=None
                     path=reserve_numbered_output(p,tid,r,number) if number else e.unique(p/'Media',prefix+tid,'.mp4')
-                    dest=e.download(KEYS['argo'],tid,path)
+                    edit=(r.get('production') or {}).get('ending_edit')
+                    dest=save_ending(p,tid,path,edit) if edit else e.download(KEYS['argo'],tid,path)
                     receipt=provider_usage(completed)
                     row={'task_id':tid,'saved':dest.name,**({'clip_number':number} if number else {}),**({'extension':dest.name} if prefix=='extension_' else {}),**({'provider_usage':receipt} if receipt else {})}
                     with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
                         f.write(json.dumps(row)+'\n');f.flush();os.fsync(f.fileno())
-                    append(p,{'role':'assistant','text':(f'Clip {number} saved.' if number else 'Video saved.')+' Original quality retained.','task_id':tid,**row})
+                    append(p,{'role':'assistant','text':(f'Clip {number} saved.' if number else 'Video saved.')+(' Ending joined locally as a new take. Original preserved.' if edit else ' Original quality retained.'),'task_id':tid,**row})
                     return self.reply({'name':dest.name})
                 return self.reply({'error':'Not found'},404)
         except PermissionError as ex:self.reply({'error':error_text(ex)},403)
