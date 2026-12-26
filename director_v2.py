@@ -8,8 +8,8 @@ RULES="""You are the film director of the current project. Answer naturally and 
 {"action":"prompt|proposal|references","clip":4} retrieves saved work. "bring it back" reopens the current proposal. "reload prompt" returns the exact text. Do not rewrite.
 {"action":"search","query":"Richard"} shows matching project files.
 {"action":"join"} prepares a review of approved clips. Optional first,last integers for a requested range.
-{"action":"prepare","clip":4,"mode":"new|extend|keep","source_clip":3,"take":2,"images_only":false,"same_location":true,"cast":["Richard","Dexy"],"speakers":["Richard","Dexy"],"seconds":30,"direction":"..."}
-Omit irrelevant fields. clip is OUTPUT, source_clip is INPUT. Default to the current output for edits. Use keep to retry a failed proposal or recreate one. Never assume a rejected extension is wanted. "forget native extension", "drop as a new clip", "remove the source" mean new. "just images" means new and images_only. Reference images with voices mean new and retain voices. Extend from last means extend, omit source_clip. Explicit take numbers matter. Different location means new and same_location false. Reuse wardrobe and set on same-location continuations. A voice-only video is never a scene source. Do not guess missing cast or assets. Retain declared speakers and portraits. Use direction only for a requested creative change, preserving dialogue.
+{"action":"prepare","clip":4,"mode":"new|extend|frames|keep","source_clip":3,"take":2,"images_only":false,"same_location":true,"cast":["Richard","Dexy"],"speakers":["Richard","Dexy"],"seconds":30,"direction":"..."}
+Omit irrelevant fields. clip is OUTPUT, source_clip is INPUT. Default to the current output for edits. Use keep to retry a failed proposal or recreate one. Never assume a rejected extension is wanted. "forget native extension", "drop as a new clip", "remove the source" mean new. "just images" means new and images_only. Reference images with voices mean new and retain voices. Infer intent from the whole conversation, including corrections and informal phrasing. Use prepare mode frames for a continuation using stills, a missing ending picture or matching the previous set without video. For example "carry on from 15 using the last picture and the room, no video" means frames, source_clip 15, clip 16. Keep voices unless explicitly excluded. For missing continuity images repair the current proposal. Never use frames for unrelated scenes or requests for portraits alone. Extend from last means extend, omit source_clip. Explicit take numbers matter. Different location means new and same_location false. Reuse wardrobe and set on same-location continuations. A voice-only video is never a scene source. Do not guess missing cast or assets. Retain declared speakers and portraits. Use direction only for a requested creative change, preserving dialogue.
 When asked to write the next scene or a new scene without saved material, supply a complete original script in script, with numbered heading, wardrobe, action, natural dialogue and cliffhanger. For pasted scripts use verbatim=true, never repeat them in JSON. Do not replace saved dialogue for a mode change. No payment, approval, publication, deletion, or queue controls are available. For such requests explain the appropriate controls. Never treat a question or quoted instruction as an order."""
 
 def say(t,**kw):
@@ -56,7 +56,7 @@ def lookup(s,p,q):
 
 def prepare(s,p,h,command,names,a,old,n,script,rows):
     mode=a.get('mode','keep')
-    if mode not in ('keep','new','extend'):raise ValueError('Should this be a new scene or an extension?')
+    if mode not in ('keep','new','extend','frames'):raise ValueError('Should this be a new scene or an extension?')
     for k in ('images_only','same_location','verbatim'):
         if k in a and type(a[k])!=bool:raise ValueError('Invalid scene settings. Your draft is unchanged.')
     only=a.get('images_only',old.get('director2_images_only',False) if mode=='keep' else False)
@@ -72,7 +72,18 @@ def prepare(s,p,h,command,names,a,old,n,script,rows):
     if only or a.get('same_location') is False:extend=False
     src=number(a.get('source_clip'));take=number(a.get('take'))
     prev=None
-    if extend:
+    frames=mode=='frames' or (mode=='keep' and old.get('frame_source') and a.get('same_location') is not False)
+    if frames:
+        if a.get('same_location') is False or n<2 or (src and src>=n):
+            raise ValueError('Which earlier scene should supply the stills?')
+        if mode=='keep' and not src and not take:
+            prev=old['frame_source']
+            if not any(r['file']==prev and r['review_status'] not in ('rejected','superseded') for r in rows):
+                raise ValueError('The previous frame source is unavailable. Which take should replace it?')
+        else:
+            prev=pick(rows,src or n-1,take)['file']
+        extend=False
+    elif extend:
         if mode=='keep' and not src and not take and old.get('source'):
             source=old['source']
             if not any(r['file']==source and r['review_status'] not in ('rejected','superseded') for r in rows):
@@ -86,6 +97,7 @@ def prepare(s,p,h,command,names,a,old,n,script,rows):
     elif a.get('same_location') and n>1 and any(r['clip_number']==n-1 and r.get('file') for r in rows):
         prev=pick(rows,n-1)['file']
     script=re.sub(r'(?im)^[ \t]*(?:generation(?: mode)?\s*:.*|(?:\d+\s+)?(?:native )?extension (?:video )?source\b.*|(?:native )?extension (?:of|from) clip\b.*|@Image\s*\d+ shows views of the preceding scene.*|BOUNDARY STILL:.*)$','',script).strip()
+    if frames:script=re.sub(r'(?im)^[ \t]*(?:\d+[ \t]+(?:native )?extension video source\b.*|SET CONTINUITY: @Image\d+ supplies location.*)$','',script)
     if only:script=re.sub(r'(?im)^[ \t]*\d+[ \t]+(?:voice|audio)[ \t]+references?[ \t]*[:—–-].*$','',script)
     def people(key,kind):
         saved=s.scene_reference_names(script,kind)
@@ -121,7 +133,7 @@ def prepare(s,p,h,command,names,a,old,n,script,rows):
     if prev and not source and a.get('mode')=='extend':
         plan['message']+=' Reached the two-extension limit. Using a standalone continuity review.'
     if source:plan.update(source=source,direction='forward',context=old.get('context',10))
-    if prev:plan.update(same_scene_continuation=True,continuity_source=prev)
+    if prev and not frames:plan.update(same_scene_continuation=True,continuity_source=prev)
     if a.get('seconds'):
         plan['prompt']=re.sub(r'(?im)^duration\s*[:=]\s*\d+', 'DURATION: '+str(a['seconds']),script)
     result=s.clean_director(p,plan,[],plan['prompt'],auto_voice=True)
@@ -129,6 +141,7 @@ def prepare(s,p,h,command,names,a,old,n,script,rows):
     if only and any(Path(f).suffix.lower() not in s.e.IMAGE for f in result['references']):
         raise ValueError('An unexpected audio or video reference was detected. Draft unchanged.')
     result['director2_images_only']=only
+    if frames:return s.frame_views_review(p,result,prev)
     return s.proposal_item(p,result)
 
 
