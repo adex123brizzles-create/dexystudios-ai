@@ -199,5 +199,21 @@ No fade to black."""
             assert latest['frame_source']=='Clip 12 - Take 2.mp4'
             assert latest['clip_number']==16 and latest['references'][-1].startswith('reference_boundary_scene_')
         assert s.frame_script_review(p,continuation,[])['proposal']['frame_source']=='Clip 15 - Take 1.mp4'
+        (p/'Media'/'Clip 15 - Take 1.mp4').unlink()
+        shutil.copy(p/'Media'/last['file'],p/'Media'/'scene.mp4')
+        s.save_media_display_names(p,{'scene.mp4':'Clip 15 - Take 3.mp4'})
+        for version in (1,2):
+            s.Handler.handle_chat(handler,p,dict(mode='director',director_version=version,text=continuation))
+            recovered=handler.reply.call_args.args[0]['chat_reply']['proposal']
+            assert recovered['frame_source']=='scene.mp4' and len(recovered['references'])==6
+        s.save_media_display_names(p,{'scene.mp4':'Clip 14.mp4'})
+        try:s.continuity_take(p,15)
+        except ValueError:pass
+        else:raise AssertionError('Substituted another clip')
+        s.save_media_display_names(p,{})
+        remaining=[line for line in jobs.read_text().splitlines() if json.loads(line)['task_id']!='t15_1']
+        remaining.append(json.dumps(dict(task_id='legacy',prompt='DEXY: Hi\nBAYO: Hello',saved='scene.mp4',submitted_at=6000,status='done')))
+        jobs.write_text('\n'.join(remaining)+'\n')
+        assert s.continuity_take(p,15,command=continuation)[0]['file']=='scene.mp4'
         submit.assert_not_called()
     print('Both Director modes passed')
