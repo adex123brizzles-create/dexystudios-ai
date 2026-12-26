@@ -1874,6 +1874,39 @@ def _calc_duration(n):
     seconds=int(n.to_integral_value(rounding=ROUND_FLOOR));h,rem=divmod(seconds,3600);m,s=divmod(rem,60)
     return (f'{h}h ' if h else '')+(f'{m}m ' if m or h else '')+f'{s}s'
 
+def frame_views_review(p,draft,source):
+    """Attach the ending and setting as distinct project stills, without video inputs."""
+    refs=[n for n in draft['references'] if Path(n).suffix.lower() not in e.VIDEO and not n.startswith('reference_boundary_')]
+    imgs=[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE]
+    audio=[target(p,n) for n in refs if n.lower().endswith('.wav')]
+    args=(p,source,draft['model'],draft['seconds'],draft['resolution'],draft['ratio'])
+    end=boundary_reference(*args,imgs,audio)
+    if not end:raise ValueError('Unable to attach the last frame. Check the source and available reference slots.')
+    path=target(p,source)
+    try:views=boundary_reference(*args,imgs+[target(p,end['file'])],audio,native=True)
+    except ImportError:views=None
+    if not views or not views.get('scene_sheet'):
+        # Keep a separate view of the set even without a multi-shot sheet.
+        name='reference_boundary_scene_mid_'+hashlib.sha256(end['file'].encode()).hexdigest()[:20]+'.jpg'
+        out=p/'Media'/name
+        if out.is_symlink():raise ValueError('Invalid setting reference.')
+        if not out.exists():
+            tmp=out.with_name('.'+secrets.token_hex(12)+'.jpg')
+            try:
+                e.frame(path,e.info(path)['duration']/2,tmp)
+                tmp.replace(out)
+            finally:tmp.unlink(missing_ok=True)
+        views={'file':name}
+    prompt=re.sub(r'(?m)^BOUNDARY STILL: @Image\d+ is extracted from the ending of .*$', '',draft['prompt']).rstrip()
+    prompt=re.sub(r'(?m)^SET CONTINUITY: @Image\d+ supplies location, props, lighting and wardrobe only\. Never copy a grid or use it for identity\.$','',prompt).rstrip()
+    prompt+=continuity_frame_direction(len(imgs)+1,source)
+    prompt+=f"\nSET CONTINUITY: @Image{len(imgs)+2} supplies location, props, lighting and wardrobe only. Never copy a grid or use it for identity."
+    base=dict(draft,action='video',input_mode='reference',references=refs+[end['file'],views['file']],prompt=prompt)
+    for k in ('source','direction','context','visual_sources','director_continuity','same_scene_continuation','continuity_source'):base.pop(k,None)
+    result=edited_proposal(p,base,{})
+    result['message']=f'Added the ending still and setting reference from {source}. No video attached. Review both images before approval.'
+    return proposal_item(p,result)
+
 def frame_script_review(p,command,names):
     """Continue a numbered scene with a local still, retaining character references."""
     headings=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d+)\b',command))
@@ -1891,11 +1924,9 @@ def frame_script_review(p,command,names):
         if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
     base=dict(action='video',input_mode='reference',model='seedance-'+settings[2],seconds=int(settings[1]),
         resolution=settings[3].lower(),ratio=settings[4],clip_number=number,prompt=command,references=refs,
-        same_scene_continuation=True,continuity_source=last['file'],
+        
         message=f'Clip {number} uses the ending still from {last["file"]} for continuity. No video attached.')
     plan=clean_director(p,base,[],command,manual_slots=prior.get('manual_slots',{}))
-    if not plan.get('boundary_reference'):
-        raise ValueError(f'Could not attach the ending still of Clip {source}. Check the saved video and available image slots.')
     edits=prior.get('guide_edits') or prior.get('image_roles') or {}
     kept={n:v for n,v in edits.items() if n in plan.get('image_roles',{})}
     if kept:
@@ -1903,7 +1934,7 @@ def frame_script_review(p,command,names):
         plan['image_roles'].update(kept)
         if len(proposal_prompt(plan))>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[plan['model']]['prompt_max']):
             raise ValueError('Shorten image descriptions to fit the clip prompt.')
-    return proposal_item(p,plan)
+    return frame_views_review(p,plan,last['file'])
 
 
 def production_calculator(command,history=(),chosen=()):
@@ -7134,6 +7165,13 @@ class Handler(BaseHTTPRequestHandler):
                     t=b.get('token');old=get_proposal(p,t);draft=edited_proposal(p,old,b)
                     correction=b.get('correction','')
                     if not isinstance(correction,str) or not correction.strip() or len(correction)>4000:raise ValueError('Enter a correction up to 4,000 characters.')
+                    if (draft.get('action')=='video' and draft.get('input_mode')=='reference' and draft.get('model','').startswith('seedance-')
+                        and re.fullmatch(r'(?is)\s*(?:no|missing|please add|add|include)\s+(?:the )?(?:last|final|ending) frame(?: of (?:the )?(?:previous|last) (?:video|clip))?(?: was added)?(?: or| and|,)?\s*(?:the )?(?:environment|setting|location)(?: reference)?[.! ]*',correction)):
+                        last,_,_=director_auto_last(p)
+                        if not last or draft.get('clip_number')!=last['clip_number']+1:raise ValueError('Select the preceding clip before adding continuity images.')
+                        item=frame_views_review(p,draft,last['file'])
+                        append_chat_items(p,[{'role':'user','text':'Correction: '+correction.strip()},item])
+                        return self.reply({'ok':True})
                     if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
                     h=e.read_chat(p);names=list(dict.fromkeys(draft['references']+([draft['source']] if draft.get('source') else [])))
                     instruction='Revise the previous production proposal according to this instruction only: '+correction.strip()
