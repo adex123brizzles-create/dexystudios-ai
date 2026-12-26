@@ -164,4 +164,11 @@ RICHARD: "What?"
     with patch.object(s,'director_request',side_effect=RuntimeError('rate limit')):
         assert 'rate limit' in special('can we do this another way?',[])['chat_reply']['text']
         assert send('Reload the prompt')['text']==script
+    query='He is in thr clip where chief Williams was with the gang'
+    jobs={'meeting':dict(saved=src,clip_number=13,prompt='Chief Williams meets his gang.\nKOBRA:\n"No, Chief."'),
+          'wrong':dict(saved=src,clip_number=10,prompt='Chief Williams meets Richard.'),
+          'lost':dict(saved=src,clip_number=14,status='failed',prompt='Chief Williams with his gang')}
+    hits=s.scene_candidates(p,query,[dict(role='assistant',text='Where is Kobra?')],jobs)
+    assert len(hits)==1 and hits[0]['clip']==13 and hits[0]['scripted_speakers']==['KOBRA'],hits
+    assert not s.scene_candidates(p,'Use Clip 10 with Chief Williams',[],jobs)
     print(count,'Director 2 chat turns passed')
