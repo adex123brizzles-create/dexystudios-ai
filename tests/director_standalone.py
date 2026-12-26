@@ -4,7 +4,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path.cwd()))
 import engine as e
 from PIL import Image
-names=set('portrait_label_matches contextual_review media_display_names scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
+names=set('project_portrait_owners portrait_label_matches contextual_review media_display_names scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
 for node in ast.walk(ast.parse(Path("studio_web.py").read_text())):
     if isinstance(node,ast.FunctionDef) and node.name in names:
         exec(compile(ast.Module(body=[node],type_ignores=[]),'offline','exec'))
@@ -163,6 +163,19 @@ with tempfile.TemporaryDirectory() as d:
     assert set(retry['references'])=={rich,'stored.png'} and retry['action']=='video' and not retry.get('source')
     q=history[-2]['text']
     del history[-2:]
+    opaque='asset_019.png'
+    (p/'Media'/'stored.png').rename(p/'Media'/opaque)
+    history.append(dict(role='assistant',approved_proposal=dict(references=[opaque],image_roles={opaque:'Dexy — face identity only. Use scripted wardrobe.'})))
+    (p/'director_memory.json').write_text(json.dumps({'Richard Cast Reference Portrait':[rich]}))
+    ext_script=script+'\n2 image references — Dexy and Richard.'
+    refs=required_scene_assets(p,ext_script,[],repair=True)
+    assert set(refs)=={opaque,rich},refs
+    mapped=proposal_prompt(dict(action='extend',model='seedance-2.6',references=refs,source='Clip 4 - Take 3.mp4',prompt=ext_script),p)
+    assert '@Image 1 — Dexy' in mapped and '@Image 2 — Richard' in mapped
+    history.pop()
+    (p/'director_memory.json').write_text('{}')
+    (p/'Media'/opaque).rename(p/'Media'/'stored.png')
+    print('Approved image roles and labelled portrait recovery passed.')
     duplicate=p/'Media'/'Dexy_portrait.png'
     duplicate.write_bytes(b'other')
     assert 'choose a saved version' in pictures()['text']

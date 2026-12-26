@@ -1035,13 +1035,53 @@ def standalone_correction(command):
     return bool(re.fullmatch(r'(?:please )?(?:'+new+r'(?: '+negative+r')?|'+negative+r' '+new+r')(?: please)?',q))
 
 def portrait_label_matches(label,alias):
-    label=re.sub(r'[_-]+',' ',Path(label).stem).strip()
-    return bool(alias and re.fullmatch(r'(?:reference )?'+re.escape(alias)+r'(?: (?:cast reference |reference )?(?:portrait|headshot|face))?(?: [0-9a-f]{8})?',label,re.I))
+    label=re.sub(r'[\s_.()–—-]+',' ',Path(label).stem).strip()
+    label=re.sub(r'(?: [0-9a-f]{8})+$','',label,flags=re.I)
+    prefix=r'(?:(?:reference|approved|cast|character|portrait|headshot|face|master|image|photo|upload|imported) )*'
+    suffix=r'(?: (?:approved|cast|reference|character|portrait|headshot|face|identity|master|image|photo|ref))*'
+    return bool(alias and re.fullmatch(prefix+re.escape(alias)+suffix,label,re.I))
+
+def project_portrait_owners(p,cast):
+    """Use explicit project evidence, never the order of the people in the script."""
+    owners={};display=media_display_names(p)
+    def link(n,alias):
+        if isinstance(n,str) and isinstance(alias,str) and n and alias:
+            owners.setdefault(n,{})[alias.casefold()]=alias
+    for alias,items in memory(p).items():
+        if isinstance(items,list):
+            for n in items:
+                matches=[a for a in cast if portrait_label_matches(alias,a)] if isinstance(n,str) and Path(n).suffix.lower() in e.IMAGE else []
+                link(n,matches[0] if len(matches)==1 else alias)
+    locked=set()
+    for alias,lock in physique_locks(p).items():
+        if isinstance(lock,dict):
+            for k in ('face','body'):
+                locked.add(lock.get(k));link(lock.get(k),alias)
+    # Approved proposals can identify opaque asset IDs after a lost memory link.
+    prior={}
+    for msg in e.read_chat(p):
+        if not isinstance(msg,dict) or msg.get('role')!='assistant':continue
+        plan=msg.get('approved_proposal')
+        if not isinstance(plan,dict) or not isinstance(plan.get('image_roles'),dict):continue
+        for n,role in plan['image_roles'].items():
+            if not isinstance(role,str) or n not in (plan.get('references') or []):continue
+            alias,_,purpose=role.partition(' — ')
+            if purpose.startswith(('face identity only','face only','face and body proportions','preserve this subject')):
+                prior.setdefault(n,set()).add(alias)
+    root=p/'Media'
+    for path in root.iterdir() if root.is_dir() and not root.is_symlink() else ():
+        n=path.name
+        if n in locked or n.lower().startswith('reference_boundary_') or path.suffix.lower() not in e.IMAGE:continue
+        if n in owners:continue
+        for alias in prior.get(n,()):link(n,alias)
+        for alias in cast:
+            if portrait_label_matches(display.get(n,'') or n,alias) or portrait_label_matches(n,alias):link(n,alias)
+    return owners
 
 def required_scene_assets(p,text,refs,repair=False):
     """Resolve each named role independently. Never count a scene still as a portrait."""
     result=list(dict.fromkeys(refs))
-    missing=[]
+    missing=[];recovered=None
     for kind,pattern,types in [('portrait','(?:image|portrait|photo)',e.IMAGE),('voice','(?:voice|audio)',{'.wav'})]:
         names=scene_reference_names(text,pattern)
         if not names:continue
@@ -1057,16 +1097,12 @@ def required_scene_assets(p,text,refs,repair=False):
                 except (ValueError,OSError):continue
                 if path.stat().st_size and path.name not in valid:valid.append(path.name)
             if kind=='portrait' and not valid and not face:
-                # Match unlinked project portraits by exact cast label only.
-                root=p/'Media'
-                labels=media_display_names(p)
-                claimed={v for a,items in aliases.items() if isinstance(items,list) for v in items if isinstance(v,str)}
-                claimed.update(lock.get(k) for lock in locks.values() if isinstance(lock,dict) for k in ('face','body'))
-                for path in root.iterdir() if root.is_dir() and not root.is_symlink() else ():
-                    n=path.name
-                    if n in claimed or n.lower().startswith('reference_boundary_') or path.suffix.lower() not in types:continue
-                    if not portrait_label_matches(labels.get(n) or n,character):continue
-                    if not path.is_symlink() and path.is_file() and path.stat().st_size:valid.append(n)
+                if recovered is None:recovered=project_portrait_owners(p,names)
+                for n,owners in recovered.items():
+                    if set(owners)!={key} or n.lower().startswith('reference_boundary_') or Path(n).suffix.lower() not in types:continue
+                    try:path=target(p,n)
+                    except (ValueError,OSError):continue
+                    if path.stat().st_size:valid.append(n)
             if any(n in result for n in valid):continue
             if repair and len(valid)==1:result.append(valid[0])
             else:missing.append(character+' '+kind+(' (choose a saved version)' if len(valid)>1 else ''))
@@ -4125,18 +4161,11 @@ def reference_mapping(plan,project=None):
                     if isinstance(name,str):
                         owners.setdefault(name,{})[alias.casefold()]=alias
                         locks.setdefault(name,set()).add(kind)
-            # Only use a loose file when its full label matches a known cast name
-            # or a standard named portrait. A group shot never becomes a face by position.
-            missing=[x['name'] for x in rows if x['kind']=='image' and x['name'] not in owners
-                     and not x['name'].startswith('reference_boundary_')]
-            if missing:
-                display=media_display_names(project)
-                cast=set(memory(project))|set(plan.get('voice_aliases',{}).values())
-                cast.update(scene_reference_names(plan.get('prompt',''),'(?:image|portrait|photo)'))
-                for name in missing:
-                    for alias in cast:
-                        if portrait_label_matches(display.get(name) or name,alias):
-                            owners.setdefault(name,{})[alias.casefold()]=alias
+            cast=scene_reference_names(plan.get('prompt',''),'(?:image|portrait|photo)') or list(set(memory(project))|set(plan.get('voice_aliases',{}).values()))
+            if cast:
+                recovered=project_portrait_owners(project,cast)
+                for name in imgs:
+                    if name in recovered and name not in locks:owners[name]=recovered[name]
             for name,aliases in owners.items():
                 if len(aliases)!=1:
                     roles[name]='Shared reference for '+', '.join(aliases.values())+' — distinguish roles by scripted wardrobe and action. No exclusive face assignment.'
