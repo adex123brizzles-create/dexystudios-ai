@@ -171,4 +171,10 @@ RICHARD: "What?"
     hits=s.scene_candidates(p,query,[dict(role='assistant',text='Where is Kobra?')],jobs)
     assert len(hits)==1 and hits[0]['clip']==13 and hits[0]['scripted_speakers']==['KOBRA'],hits
     assert not s.scene_candidates(p,'Use Clip 10 with Chief Williams',[],jobs)
+    with patch.object(s,'extract_director_frames',return_value=({'role':'assistant','text':'Review'},['face.png'])) as frame,patch.object(s,'voice_candidates',return_value=([{'name':'voice.wav'}],[])) as audio:
+        query="Extract Kobra's clear face still and voice from Clip 3 - Take 3.mp4. He is the man in black."
+        handler=MagicMock()
+        s.Handler.handle_chat(handler,p,dict(mode='director',director_version=2,text=query))
+        assert frame.call_args.args[2]==[p/'Media'/src] and audio.call_args.args[1:3]==(p/'Media'/src,['Kobra'])
+        assert handler.reply.call_args.args[0]['references']==['face.png','voice.wav']
     print(count,'Director 2 chat turns passed')
