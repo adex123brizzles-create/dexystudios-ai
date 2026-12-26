@@ -4,7 +4,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path.cwd()))
 import engine as e
 from PIL import Image
-names=set('contextual_review media_display_names scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
+names=set('portrait_label_matches contextual_review media_display_names scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
 for node in ast.walk(ast.parse(Path("studio_web.py").read_text())):
     if isinstance(node,ast.FunctionDef) and node.name in names:
         exec(compile(ast.Module(body=[node],type_ignores=[]),'offline','exec'))
@@ -145,6 +145,27 @@ with tempfile.TemporaryDirectory() as d:
         out=interpret_scene_edit(p,dict(edit,mode=how,source_clip=num),'Pick up from the last one' if not num else 'Take it from 2',history,[],state)
         assert out['intent']==('Extend from the last clip' if not num else 'GENERATION: NATIVE EXTENSION OF CLIP 2')
     print('Context, structured corrections, conflicting sources and unauthorised actions passed.')
+    (p/'director_memory.json').write_text('{}')
+    rich='reference_Richard_Cast_Reference_Portrait_20545f0a.png'
+    (p/'Media'/'Richard.png').rename(p/'Media'/rich)
+    (p/'Media'/'Dexy.png').rename(p/'Media'/'stored.png')
+    (p/'.media-display-names.json').write_text(json.dumps({'stored.png':'Dexy'}))
+    q='Whats wrong,make this a new scene instead of extension same prompt just images'
+    def pictures():
+        return contextual_review(p,q,[],history,state,dict(action='scene_edit',mode='standalone',clip=None))
+    standalone=pictures()['proposal']
+    assert set(standalone['references'])=={rich,'stored.png'} and not standalone.get('source')
+    assert 'who are you begging' in standalone['prompt'] and 'voice references' not in standalone['prompt']
+    assert all(n in standalone['submitted_prompt'] for n in ['Richard —','Dexy —'])
+    duplicate=p/'Media'/'Dexy_portrait.png'
+    duplicate.write_bytes(b'other')
+    assert 'choose a saved version' in pictures()['text']
+    duplicate.unlink()
+    (p/'Media'/rich).rename(p/'Media'/'Richard.png')
+    (p/'Media'/'stored.png').rename(p/'Media'/'Dexy.png')
+    (p/'director_memory.json').write_text(json.dumps(cast))
+    q=original
+    print('Images-only correction, unlinked project portraits and ambiguity passed.')
     (p/'Media'/'Dexy.png').unlink()
     assert 'Dexy portrait' in replay(p)['text']
     (p/'Voices'/'Richard.wav').unlink()
