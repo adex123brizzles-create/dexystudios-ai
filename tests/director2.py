@@ -1,0 +1,160 @@
+"""Offline Director 2 integration replay. Synthetic project. Provider decisions are fixtures."""
+import json,sys,tempfile,os,wave,subprocess
+from pathlib import Path
+from unittest.mock import patch,MagicMock
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from PIL import Image
+with tempfile.TemporaryDirectory() as root:
+    os.environ['DEXY_DATA_DIR']=root
+    with patch.dict(sys.modules,{k:MagicMock() for k in ['autopublisher','autofilm','film_editor','movie_intelligence']}):
+        import studio_web as s
+    sys.modules["studio_web"]=s
+    import director_v2 as agent
+    s.KEYS['argo']='fake'
+    p=Path(root)/'sample';p.mkdir()
+    for sub in ['Media','Voices']:(p/sub).mkdir()
+    script="""CLIP 4 — OFFICE
+DURATION: 30 seconds
+WARDROBE: Keep both navy suits.
+DEXY: "The auditors are coming."
+RICHARD: "What?"
+2 image references — Dexy and Richard.
+2 voice references — Dexy and Richard.
+1 native extension video source — Clip 3."""
+    cast={}
+    for name in ['Richard','Dexy','Nicole']:
+        cast[name]=[name+'.png',name+'.wav']
+        Image.new('RGB',(480,480),'gray').save(p/'Media'/(name+'.png'))
+        with wave.open(str(p/'Voices'/(name+'.wav')),'wb') as audio:
+            audio.setparams((1,2,16000,0,'NONE','NONE'))
+            audio.writeframes(bytes(3*16000*2))
+    (p/'director_memory.json').write_text(json.dumps(cast))
+    src='Clip 3 - Take 3.mp4'
+    subprocess.run([s.e.FF,'-loglevel','error','-f','lavfi','-i','testsrc2=size=640x360:rate=8','-t','4','-pix_fmt','yuv420p',str(p/'Media'/src)],check=True)
+    rows=[dict(clip_number=3,file='clip 3.mp4',review_status='rejected'),dict(clip_number=3,file=src,review_status='approved')]
+    s.take_options=lambda p:rows
+    s.director_extension_lineage=lambda p,source:(0,{})
+    old=dict(clip_number=4,action='extend',source=src,model='seedance-2.6',seconds=30,resolution='720p',ratio='16:9',input_mode='reference',references=['Dexy.png','Richard.png','Richard.wav','Dexy.wav'],prompt=script)
+    def reset():
+        s.e.save_chat(p,[dict(role='user',text=script),dict(role='assistant',text='Review',proposal=old)])
+    reset()
+    count=0
+    def send(text,*decisions,files=None):
+        global count
+        count+=1
+        seq=iter(decisions)
+        def model(req,*args):
+            s.response_request(req,False)
+            return json.dumps(next(seq))
+        with patch.object(s,'director_request',side_effect=model),patch.object(s.e,'argo_upload',side_effect=AssertionError):
+            handler=MagicMock()
+            handler.reply=lambda obj:obj['chat_reply']
+            item=s.Handler.handle_chat(handler,p,dict(text=text,files=files or [],mode='director',director_version=2))
+            assert item.get('director_version')==2,item
+            assert next(seq,None) is None
+            return item
+    for q in ['Hello','Hi','reload the prompt','show me the prompt for clip 4','reload proposal','reopen the last draft','show references']:
+        item=send(q)
+        if 'prompt' in q:assert item['text']==script
+        if 'proposal' in q or 'draft' in q:assert item['proposal']['source']==src,item
+    def action(**kw):return dict(action='prepare',clip=4,**kw)
+    for q,only in [('foeget native extension lets generate Clips 4 using reference images',False),
+                   ('Drop it as new clip not extend',False),('Just use images only then',True),
+                   ('Whats wrong,make this a new scene instead of extension same prompt just images',True)]:
+        reset()
+        item=send(q,*(() if s.standalone_correction(q) or q.startswith('Just use') else (action(mode='new',images_only=only),)),files=[src])
+        plan=item['proposal']
+        assert plan['action']=='video' and 'source' not in plan and plan['input_mode']=='reference'
+        assert set(plan['references'])==set(['Richard.png','Dexy.png']+([] if only else ['Richard.wav','Dexy.wav']))
+        assert 'The auditors are coming.' in plan['prompt'] and 'navy suits' in plan['prompt']
+        assert '@Image 1 — Dexy' in plan['submitted_prompt'] and '@Image 2 — Richard' in plan['submitted_prompt']
+    for q in ['Recreate clip 4','Clip 4']:
+        item=send(q,*(() if q.startswith('Recreate') else (action(mode='keep'),)))
+        assert item['proposal']['action']=='video' and len(item['proposal']['references'])==2,item
+    reset()
+    item=send('Use Clip 3 Take 3 for Clip 4')
+    assert item['proposal']['source']==src,item
+    assert item['proposal'].get('boundary_reference'),item
+    item=send('Use Clip 3 Take 2',action(mode='extend',source_clip=3,take=2))
+    assert 'did not substitute' in item['text'] and not item.get('approval')
+    item=send('Bring that back',dict(action='inspect',clip=4),dict(action='proposal'))
+    assert item['proposal']['source']==src
+    assert 'Richard.png' in send('Where is his portrait?',dict(action='search',query='Richard'))['outputs']
+    assert send('Why is it failing?',dict(action='answer',message='I found a source mismatch.'))['text']=='I found a source mismatch.'
+    assert 'approval' not in send('do not generate yet',dict(action='approve'))
+    assert 'approval' not in send('Hi')
+    assert not agent.valid(s,p,'../Richard.png')
+    reset()
+    item=send('Extend from the last clip',dict(action='prepare',mode='extend'))
+    assert item['proposal']['source']==src,item
+    assert s.automation_resume_command(dict(mode='director',text='continue automation'))
+    reset()
+    # Ambiguity must persist through short retries and never choose a wrong take.
+    item=send('Use Clip 3 Take 2 for Clip 4')
+    assert not item.get('approval')
+    assert 'did not substitute' in send('retry')['text']
+    reset()
+    locks=p/'physique_locks.json'
+    locks.write_text(json.dumps({'Richard':dict(face='lost.png',body='shape.png',physique='normal')}))
+    Image.new('RGB',(480,480),'gray').save(p/'Media'/'shape.png')
+    restored=send('Just use images only then')['proposal']
+    assert {'shape.png','Richard.png','Dexy.png'}==set(restored['references'])
+    assert 'PHYSIQUE LOCK' in restored['prompt']
+    locks.unlink()
+    reset()
+    (p/'Media'/'Richard.png').rename(p/'Media'/'unidentified.png')
+    missing=send('Just use images only then')
+    assert 'Richard portrait' in missing['text'] and not missing.get('approval'),missing
+    (p/'Media'/'unidentified.png').rename(p/'Media'/'Richard.png')
+    assert not send('retry')['proposal'].get('source')
+    reset()
+    old['input_mode']='first'
+    assert send('Drop it as new clip not extend')['proposal']['input_mode']=='reference'
+    old['input_mode']='reference'
+    reset()
+    # A current project file cannot be guessed from an unsafe path or stale attachment.
+    assert not agent.valid(s,p,'../Dexy.png')
+    assert 'source' not in send('Just use images only then',files=['deleted.mp4'])['proposal']
+    reset()
+    three=script.replace('2 image references — Dexy and Richard','3 image references — Dexy, Richard and Nicole')
+    s.e.save_chat(p,[dict(role='assistant',text='review',proposal=dict(old,prompt=three))])
+    assert len(send('Just use images only then')['proposal']['references'])==3
+    reset()
+    s.director_extension_lineage=lambda p,source:(2,{})
+    s.director_auto_last=lambda p:(rows[1],{},rows)
+    item=send('Extend from the last clip',dict(action='prepare',mode='extend'))
+    assert item['proposal']['action']=='video' and 'source' not in item['proposal']
+    s.director_extension_lineage=lambda p,source:(0,{})
+    reset()
+    for q in ['Stich all','Join all clips']:
+        assert s.all_saved_join_request(q)
+    for q in ["Extract Jasmine's voice from approved Clip 23. She is the first person to speak.","Extract voice samples for Guardian Angel from approved Clip 02."]:
+        assert s.voice_request(q)['aliases'],q
+    assert s.frame_request('Just add a still of dexy from 2a')[0]=='visual'
+    assert s.automation_resume_command(dict(mode='director',text='continue automation'))
+    assert not s.automation_resume_command(dict(mode='director',text='do not continue automation'))
+    assert send('Find Richard',dict(action='inspect',query='Richard'),dict(action='references'))['outputs']
+    # Exercise dedicated commands at the HTTP handler boundary. No remote analysis.
+    def special(q,names):
+        handler=MagicMock()
+        handler.reply=lambda obj:obj
+        return s.Handler.handle_chat(handler,p,dict(text=q,mode='director',director_version=2,files=names))
+    with patch.object(s,'director_request',side_effect=AssertionError):
+        frame=special('Extract the final frame',[src])
+        assert (p/'Media'/frame['references'][0]).is_file()
+        with patch.object(s,'take_options',return_value=[dict(file=src,review_status='approved')]),patch.object(s,'voice_candidates',return_value=([],[])) as vc:
+            for q,name in [("Extract Jasmine's voice from approved Clip 23. She is the first person to speak.","Jasmine"),("Extract voice samples for Guardian Angel from approved Clip 02.","Guardian Angel")]:
+                assert special(q,[])['ok']
+                assert vc.call_args.args[1].name==src and vc.call_args.args[2]==[name],vc.call_args
+        with patch.object(s,'bulk_join_proposal',return_value=dict(role='assistant',text='Join review')) as join:
+            for q in ['Stich all','Join all clips']:assert special(q,[])['ok']
+            assert join.call_count==2
+        with patch.object(s,'append_chat_items') as log:
+            assert 'No operation' in special('I approve',[])['chat_reply']['text']
+    reset()
+    with patch.object(s,'take_options',return_value=[dict(rows[-1],task_id='old')]),patch.object(s,'recovered_take_plans',return_value={'old':dict(old,clip_number=3,prompt='Clip 3 original')}):
+        assert send('Reload prompt for clip 3')['text']=='Clip 3 original'
+    with patch.object(s,'director_request',side_effect=RuntimeError('rate limit')):
+        assert 'rate limit' in special('can we do this another way?',[])['chat_reply']['text']
+        assert send('Reload the prompt')['text']==script
+    print(count,'Director 2 chat turns passed')
