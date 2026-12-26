@@ -47,7 +47,7 @@ def pick(rows,clip,take=None):
         pool=[r for r in pool if label(r)==take]
         if len(pool)!=1:raise ValueError(f'Could not verify Clip {clip} Take {take}. I kept your draft and did not substitute another take.')
     if not pool:raise ValueError('No usable saved take for '+(f'Clip {clip}.' if clip else 'the previous scene.'))
-    return next((r for r in reversed(pool) if r['review_status']=='approved'),pool[-1])
+    return pool[-1]
 
 def lookup(s,p,q):
     if not isinstance(q,str) or not q.strip():raise ValueError('Which character or file should I find?')
@@ -142,7 +142,7 @@ def run(s,p,command,names):
     for row in rows:
         if not row.get('file') or row.get('review_status') in ('rejected','superseded'):continue
         n=row['clip_number']
-        if n not in by_clip or by_clip[n].get('review_status')!='approved':by_clip[n]=row
+        by_clip[n]=row
     if by_clip:
         saved=s.recovered_take_plans(p,history=h)
         for n,row in by_clip.items():

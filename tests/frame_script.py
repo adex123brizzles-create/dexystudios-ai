@@ -32,7 +32,24 @@ with tempfile.TemporaryDirectory() as root:
     last=dict(clip_number=7,file='Clip 7.mp4')
     handler=MagicMock()
     s.e.ff(['-f','lavfi','-i','testsrc2=s=640x360:d=2','-threads','1',p/'Media'/last['file']],30)
-    with patch.object(s,'director_auto_last',return_value=(last,prior,[])),patch.object(s,'check_current_sources'),patch.object(s,'append_chat_items'),patch.object(s.e,'submit') as submit:
+    import json,shutil
+    jobs=p/'jobs.jsonl'
+    def add(n,i,status='done'):
+        name=f'Clip {n} - Take {i}.mp4'
+        shutil.copy(p/'Media'/last['file'],p/'Media'/name)
+        with jobs.open('a') as f:print(json.dumps(dict(task_id=f't{n}_{i}',clip_number=n,saved=name,production=prior,status=status,submitted_at=100*n+i)),file=f)
+    for i in (1,2,3):add(7,i)
+    s.set_take_review(p,'t7_1','approved')
+    add(7,4,'failed')
+    assert s.latest_saved_take(p,7)[0]['task_id']=='t7_3'
+    assert s.latest_saved_take(p,7,2)[0]['task_id']=='t7_2'
+    import director_v2
+    assert director_v2.pick(s.take_options(p),7)['task_id']=='t7_3'
+    for suffix,expected in [('',3),(' - Take 2',2)]:
+        cmd='CLIP 8\nGENERATION: NATIVE EXTENSION OF CLIP 7'+suffix
+        role=s.role_selection(p,cmd,[],[],scene_text=cmd)
+        assert role['extension_source']==f'Clip 7 - Take {expected}.mp4',role
+    with patch.object(s.e,'submit') as submit:
         for version in (1,2):
             s.Handler.handle_chat(handler,p,dict(mode='director',director_version=version,text=script))
             plan=handler.reply.call_args.args[0]['chat_reply']['proposal']
@@ -40,7 +57,14 @@ with tempfile.TemporaryDirectory() as root:
             assert plan['action']=='video' and plan['input_mode']=='reference' and script in plan['prompt']
             assert plan['references'][2].startswith('reference_boundary_') and plan['references'][3].startswith('reference_boundary_scene_')
             for n in plan['references'][2:]:Image.open(p/'Media'/n).verify()
-            again=s.frame_views_review(p,plan,last['file'])['proposal']
+            assert s.take_reviews(p)['approved']['7']=='t7_3'
+            assert plan['frame_source']=='Clip 7 - Take 3.mp4'
+            again=s.frame_views_review(p,plan,plan['frame_source'])['proposal']
             assert again['references']==plan['references'] and again['prompt']==plan['prompt']
+        add(8,1)
+        assert s.frame_script_review(p,script,[])['proposal']['frame_source']=='Clip 7 - Take 3.mp4'
+        new=dict(approval='review',proposal=dict(action='video',clip_number=9))
+        s.approve_on_advance(p,[dict(role='user',text='Clip 9'),new])
+        assert s.take_reviews(p)['approved']['8']=='t8_1'
         submit.assert_not_called()
     print('Both Director modes passed')
