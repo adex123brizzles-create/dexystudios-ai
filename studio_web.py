@@ -4325,9 +4325,13 @@ def remove_proposal_reference(p,plan,body):
     selected=[(i,r) for i,r in enumerate(rows) if r['label']==body.get('label') and r['name']==body.get('file') and r['kind']==body.get('kind')]
     if len(selected)!=1:raise ValueError('Select a reference from the current proposal.')
     index,ref=selected[0];name=ref['name']
-    if ref.get('source') or plan.get('input_mode') in ('first','frames'):
+    if plan.get('input_mode') in ('first','frames'):
         raise ValueError('The extension source or required frame cannot be removed. Prepare a different source or input mode instead.')
     draft=proposal_draft(plan,body)
+    if ref.get('source'):
+        draft.update(action='video',input_mode='reference')
+        for field in ('source','context','direction','source_dimensions','director_continuity','same_scene_continuation','continuity_source'):
+            draft.pop(field,None)
     if ref['kind']=='planned_image':
         planned_index=sum(r['kind']=='planned_image' for r in rows[:index])
         draft['images']=[x for i,x in enumerate(draft.get('images',[])) if i!=planned_index]
@@ -4360,6 +4364,8 @@ def remove_proposal_reference(p,plan,body):
     if result['action']!='image' and len(updated)>e.VIDEO_CAPABILITIES[result['model']]['prompt_max']:raise ValueError('The updated prompt exceeds the selected engine limit.')
     result['prompt']=updated
     result['message']='Removed '+ref['label']+' from this render only. Other references are retained and their labels are updated; original Library files and character profiles are unchanged. Review the updated prompt and estimate before generating.'
+    if ref.get('source'):
+        result['message']='Switched to a new scene. Review the retained references, prompt and estimate. The Library video is unchanged.'
     return result
 
 
@@ -4409,6 +4415,15 @@ def copy_proposal_for_edit(p,history,b):
     return result
 
 def replace_proposal_reference(p,plan,b):
+    if plan.get('action')=='extend' and plan.get('source') and b.get('file')==plan['source'] and b.get('label')=='@Video 1':
+        video=target(p,b.get('replacement'))
+        if video.suffix.lower() not in e.VIDEO or video.name in [plan['source'],*plan['references']]:
+            raise ValueError('Choose a different project video.')
+        draft=proposal_draft(plan,b)
+        draft.update(source=video.name,director_continuity=False)
+        result=edited_proposal(p,draft,{})
+        result['message']='Extension source replaced. Check the existing scene images and new estimate before approval.'
+        return result
     rows=reference_mapping(plan)
     row=next((r for r in rows if r['label']==b.get('label') and r['name']==b.get('file') and r['kind']=='image'),None)
     if not row or row.get('source'):raise ValueError('Choose an existing image reference.')
