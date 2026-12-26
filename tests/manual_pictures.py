@@ -67,3 +67,18 @@ with tempfile.TemporaryDirectory() as root:
             try:s.recreate_failed_review(p,dict(task=task,replace_review=True))
             except ValueError:pass
             else:raise AssertionError(task)
+
+    sheet=replace(plan,2,outfit)
+    for check in (sheet,s.edited_proposal(p,sheet,{})):
+        assert check['references']==['Richard.png',outfit,*refs[2:]]
+        assert 'Chief Williams' in check['image_roles'][outfit]
+        assert s.wardrobe_reference_roles(p,check['references'],script)[0]==check['references']
+    import io
+    original=p/'Media'/face
+    Image.new('RGB',(280,216)).save(original)
+    with patch.object(s.e,'api',return_value=dict(upload_url='https://test',media_url='https://test')),patch.object(s.e.requests,'put',create=True) as put:
+        put.return_value.status_code=200
+        s.e.argo_upload(original,'test','seedance-2.5')
+        assert Image.open(io.BytesIO(put.call_args.kwargs['data'])).size==(389,300)
+        assert Image.open(original).size==(280,216)
+    print('Williams replacement and minimum upload dimensions passed')
