@@ -840,6 +840,9 @@ def clip_jobs(p):
             approved=None;recent_number=None
     for tid,row in result.items():
         n=clip_job_number(row)
+        if not n:
+            label=re.fullmatch(r'(?i)clip[ _-]*(\d{1,4})(?:[ _–-]+take[ _-]*\d+)?',Path(row.get('saved') or row.get('extension') or '').stem)
+            if label:n=int(label[1])
         if n:row['clip_number']=n
         name=saved_clip(p,tid,row)
         if name:row['saved']=name
@@ -1322,8 +1325,16 @@ def take_options(p,number=None):
         n=clip_job_number(row)
         if not n or (number is not None and n!=number):continue
         name=saved_clip(p,tid,row)
+        if str(row.get('status','')).lower() in ('failed','cancelled','canceled','error','expired','rejected','pending','queued','processing','running'):name=None
         out.append({'task_id':tid,'clip_number':n,'file':name,'recorded_file':row.get('saved') or row.get('extension'),'review_status':review_status(p,tid,row,review),'submitted_at':row.get('submitted_at'),'prompt':str(row.get('prompt',''))[:240],'model':row.get('model'),'ratio':row.get('ratio')})
-    return sorted(out,key=lambda x:(x['clip_number'],x['submitted_at'] if isinstance(x['submitted_at'],(int,float)) else 0,x['task_id']))
+    def chronology(x):
+        stamp=x['submitted_at']
+        if not isinstance(stamp,(int,float)):
+            try:stamp=target(p,x['file']).stat().st_mtime if x['file'] else 0
+            except (OSError,ValueError):stamp=0
+        take=re.search(r'(?i)take[ _-]*(\d+)',x['file'] or '')
+        return (x['clip_number'],stamp,int(take[1]) if take else 0)
+    return sorted(out,key=chronology)
 
 def set_take_review(p,tid,decision):
     if decision not in ('approved','rejected'):raise ValueError('Choose approve or reject.')
@@ -1499,7 +1510,7 @@ def production_status(p, jobs=None, history=None, include_wallet=False):
     return {'clips':list(rows.values()),'next_step':next_step,'wallet':wallet,
             'note':'Dependency checks use saved file lineage, not visual inspection. Fresh scenes may still need a character, voice, or story continuity review. No paid work is started.'}
 
-def check_current_sources(p,names,assembly=False,draft_stale=()):
+def check_current_sources(p,names,assembly=False,draft_stale=(),frame_review=False):
     # Before paid submission or assembly, reject a known superseded/rejected
     # source or a stale selected parent. Unknown imported files are allowed.
     names=set(x for x in names if isinstance(x,str) and Path(x).suffix.lower() in e.VIDEO)
@@ -1510,7 +1521,7 @@ def check_current_sources(p,names,assembly=False,draft_stale=()):
         n=clip_job_number(record)
         if not n or saved_clip(p,tid,record) not in names:continue
         parent=states.get(n,{})
-        if review['status'].get(tid) in ('rejected','superseded') or (parent.get('selection')=='user approved' and parent.get('task_id')!=tid):
+        if review['status'].get(tid) in ('rejected','superseded') or (not frame_review and parent.get('selection')=='user approved' and parent.get('task_id')!=tid):
             raise ValueError(f'Clip {n} uses a rejected or superseded take. Select its currently approved source and request a new review before '+('assembly.' if assembly else 'rendering.'))
         if parent.get('task_id')==tid and parent.get('state')=='stale' and not (assembly and saved_clip(p,tid,record) in draft_stale):
             raise ValueError(f'Clip {n} depends on superseded footage. Repair its continuity before '+('assembly.' if assembly else 'rendering.'))
@@ -1817,9 +1828,29 @@ def approved_extend(p,command):
     plan['message']=f'**Extension from approved Clip {n} — review**\n\nSource: {ordered[0]}. Original picture and voice references retained where recorded; native extension preserves the source format. Estimated cost: **${plan["estimate"]:.4f}**. Review the continuation prompt before approving.'
     return proposal_item(p,plan)
 
+def approve_on_advance(p,items):
+    """A fresh next-clip review accepts its predecessor, never the paid request."""
+    if len(items)!=2 or items[0].get('role')!='user':return
+    item=items[1];plan=item.get('proposal') or {}
+    if not item.get('approval') or plan.get('action') not in ('video','extend') or plan.get('retake_of'):return
+    n=clip_job_number(plan)
+    if not n or n<2 or re.search(r"(?i)\b(?:do not|don't|don’t|never) approve\b",items[0].get('text','')) or re.match(r'(?i)^\s*(?:correction:|recreate|redo|retake|regenerate|retry|replace|edit|revise)\b',items[0].get('text','')):return
+    if any(x['file'] and x['clip_number']>=n for x in take_options(p)):return
+    source=plan.get('source') or plan.get('frame_source')
+    try:
+        last,_=latest_saved_take(p,n-1,filename=source)
+    except ValueError:return
+    tid=last['task_id']
+    if take_reviews(p)['approved'].get(str(n-1))==tid:return
+    set_take_review(p,tid,'approved')
+    item['text']=f"Selected {last['file']} as the approved take for Clip {n-1}.\n\n"+item.get('text','')
+
 def append_chat_items(p,items):
     # Append to the latest history so a slow response cannot erase newer render notes.
-    with LOCK:e.save_chat(p,e.read_chat(p)+list(items))
+    with LOCK:
+        items=list(items)
+        approve_on_advance(p,items)
+        e.save_chat(p,e.read_chat(p)+items)
 
 def append(p,item):
     append_chat_items(p,[item])
@@ -1874,16 +1905,45 @@ def _calc_duration(n):
     seconds=int(n.to_integral_value(rounding=ROUND_FLOOR));h,rem=divmod(seconds,3600);m,s=divmod(rem,60)
     return (f'{h}h ' if h else '')+(f'{m}m ' if m or h else '')+f'{s}s'
 
+def latest_saved_take(p,number,take=None,filename=None):
+    """Choose within the requested clip. Assembly approvals remain unchanged."""
+    jobs=clip_jobs(p);review=take_reviews(p);options=[]
+    for tid,row in jobs.items():
+        name=saved_clip(p,tid,row)
+        if not name or (filename and name!=filename):continue
+        label=re.fullmatch(r'clip[ _-]*(\d+)(?:[ _–-]+take[ _-]*(\d+))?',Path(name).stem,re.I)
+        n=clip_job_number(row) or (int(label[1]) if label else None)
+        if n!=number:continue
+        version=int(label[2] or 1) if label else row.get('take_number',0)
+        if not isinstance(version,int):version=0
+        if take is not None and version!=take:continue
+        if review_status(p,tid,row,review) in ('rejected','superseded'):continue
+        if str(row.get('status','')).lower() in ('failed','cancelled','canceled','error','expired','rejected','pending','queued','processing','running'):continue
+        try:
+            stat=target(p,name).stat()
+            if not stat.st_size:continue
+            stamp=row.get('submitted_at')
+            options.append(((stamp if isinstance(stamp,(int,float)) else stat.st_mtime,version,stat.st_mtime_ns),tid,name))
+        except (ValueError,OSError):continue
+    for _,tid,name in sorted(options,reverse=True):
+        try:
+            if e.info(target(p,name))['duration']<=0:continue
+        except (ValueError,OSError,RuntimeError):continue
+        prior=recovered_take_plans(p,jobs).get(tid) or jobs[tid]
+        return dict(file=name,task_id=tid,clip_number=number),prior
+    which=f' Take {take}' if take is not None else ''
+    raise ValueError(f'No playable saved video for Clip {number}{which} in this project. Check Takes for a completed version.')
+
 def frame_views_review(p,draft,source):
     """Attach the ending and setting as distinct project stills, without video inputs."""
     refs=[n for n in draft['references'] if Path(n).suffix.lower() not in e.VIDEO and not n.startswith('reference_boundary_')]
     imgs=[target(p,n) for n in refs if Path(n).suffix.lower() in e.IMAGE]
     audio=[target(p,n) for n in refs if n.lower().endswith('.wav')]
     args=(p,source,draft['model'],draft['seconds'],draft['resolution'],draft['ratio'])
-    end=boundary_reference(*args,imgs,audio)
+    end=boundary_reference(*args,imgs,audio,frame_review=True)
     if not end:raise ValueError('Unable to attach the last frame. Check the source and available reference slots.')
     path=target(p,source)
-    try:views=boundary_reference(*args,imgs+[target(p,end['file'])],audio,native=True)
+    try:views=boundary_reference(*args,imgs+[target(p,end['file'])],audio,native=True,frame_review=True)
     except ImportError:views=None
     if not views or not views.get('scene_sheet'):
         # Keep a separate view of the set even without a multi-shot sheet.
@@ -1904,6 +1964,7 @@ def frame_views_review(p,draft,source):
     base=dict(draft,action='video',input_mode='reference',references=refs+[end['file'],views['file']],prompt=prompt)
     for k in ('source','direction','context','visual_sources','director_continuity','same_scene_continuation','continuity_source'):base.pop(k,None)
     result=edited_proposal(p,base,{})
+    result['frame_source']=source
     result['message']=f'Added the ending still and setting reference from {source}. No video attached. Review both images before approval.'
     return proposal_item(p,result)
 
@@ -1916,9 +1977,8 @@ def frame_script_review(p,command,names):
     number=clip_int(headings[0][1])
     settings=re.search(r'(?im)^\s*(\d+)\s*seconds?\s*\|\s*Seedance[ -](2\.[56])\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',command)
     if not settings or source+1!=number:return
-    last,row,_=director_auto_last(p)
-    if not last or last['clip_number']!=source:
-        raise ValueError(f'Clip {source} is not the latest usable clip. Select its intended take for frame continuity.')
+    specified=re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+\d+[ \t,–—-]+take[ \t]+(\d+)\b',command)
+    last,row=latest_saved_take(p,source,int(specified[1]) if specified else None)
     prior=row.get('production') or row
     refs=list(dict.fromkeys(n for n in [*names,*prior.get('references',[])]
         if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
@@ -2828,6 +2888,23 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
             if v not in pool:continue
             if v not in found:found.append(v)
             if row.get('review_status')=='approved' and v not in approved:approved.append(v)
+        if len(found)>1 and not re.search(r'\bapproved\s+clip\b',q):
+            explicit_files=[v for v in found if v in selected]
+            if len(explicit_files)==1:return explicit_files
+            ranked=[]
+            for tid,row in jobs.items():
+                if clip_job_number(row)!=n:continue
+                name=saved_clip(p,tid,row)
+                candidate=next((v for v in found if v.name==name),None)
+                if candidate is None:continue
+                stamp=row.get('submitted_at')
+                label=re.search(r'(?i)\btake[ _-]*(\d+)',name)
+                rank=(stamp if isinstance(stamp,(float,int)) else 0,int(label[1]) if label else 0)
+                ranked.append((rank,candidate))
+            if ranked:
+                newest=max(k for k,v in ranked)
+                best=[v for k,v in ranked if k==newest]
+                if len(best)==1:return best
         return approved if len(approved)==1 else found
     if explicit is not None:
         if not isinstance(explicit,dict):raise ValueError('Invalid reference roles.')
@@ -4166,8 +4243,9 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
         marked_new=bool(re.search(r'(?im)^\s*(?:CLIP[^\n]*\[\s*NEW(?: SCENE)?\s*\]|(?:TRANSITION|OPENING MODE)\s*:\s*NEW SCENE)',command))
         if action=='video':
             try:
-                last,_,_=director_auto_last(p)
-                n=prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
+                n=plan.get('clip_number') or prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
+                if n and n>1:last,_=latest_saved_take(p,n-1,filename=previous)
+                else:last,_,_=director_auto_last(p)
                 if not last or previous!=last['file'] or (n is not None and n!=last['clip_number']+1) or marked_new:previous=None
             except ValueError:previous=None
         if previous and not marked_new and not new_scene_header(command):
@@ -4177,7 +4255,7 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
             reserved=existing_images+result['images']
             existing_voices=[target(p,x) for x in refs if x.lower().endswith('.wav')]
             extra_videos=sum(Path(x).suffix.lower() in e.VIDEO and x!=previous for x in refs)+int(action=='extend')
-            boundary=boundary_reference(p,previous,model,sec,res,ratio,reserved,existing_voices,extra_videos,native=action=='extend')
+            boundary=boundary_reference(p,previous,model,sec,res,ratio,reserved,existing_voices,extra_videos,native=action=='extend',frame_review=True)
             if boundary and boundary['file'] not in refs:
                 refs.append(boundary['file']);result['references']=refs
                 direction=scene_direction(len(existing_images)+1) if boundary.get('scene_sheet') else continuity_frame_direction(len(existing_images)+1,previous)
@@ -4956,7 +5034,7 @@ def director_auto_last(p):
     opts=[x for x in all_saved if x['review_status'] not in ('rejected','superseded')]
     candidates=[x for x in opts if x['clip_number']==n]
     if not candidates:raise ValueError(f'Clip {n} has no usable take. Select an approved source before continuing; it will not be regenerated automatically.')
-    selected=next((x for x in candidates if x['review_status']=='approved'),candidates[-1])
+    selected=candidates[-1]
     record=jobs[selected['task_id']];plans=recovered_take_plans(p,jobs)
     return selected,dict(record,**{k:v for k,v in plans.get(selected['task_id'],{}).items() if k not in record}),opts
 
@@ -5047,14 +5125,14 @@ def scene_direction(index):
             'Continue the source video in one full frame. Never reproduce panels, duplicate people or replay earlier action.')
 
 
-def boundary_reference(p,source,model,seconds,res,ratio,imgs,voices,video_count=0,native=False):
+def boundary_reference(p,source,model,seconds,res,ratio,imgs,voices,video_count=0,native=False,frame_review=False):
     """Prepare a cached project-local boundary frame before a paid submission.
     Never displace a master image/voice or exceed the selected model's capacity.
     The preceding source is verified by the caller's scene routing.
     """
     if not source:return None
     try:
-        check_current_sources(p,[source])
+        check_current_sources(p,[source],frame_review=frame_review)
         path=target(p,source)
         if path.suffix.lower() not in e.VIDEO:return None
         stats=path.stat()
@@ -7167,8 +7245,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(correction,str) or not correction.strip() or len(correction)>4000:raise ValueError('Enter a correction up to 4,000 characters.')
                     if (draft.get('action')=='video' and draft.get('input_mode')=='reference' and draft.get('model','').startswith('seedance-')
                         and re.fullmatch(r'(?is)\s*(?:no|missing|please add|add|include)\s+(?:the )?(?:last|final|ending) frame(?: of (?:the )?(?:previous|last) (?:video|clip))?(?: was added)?(?: or| and|,)?\s*(?:the )?(?:environment|setting|location)(?: reference)?[.! ]*',correction)):
-                        last,_,_=director_auto_last(p)
-                        if not last or draft.get('clip_number')!=last['clip_number']+1:raise ValueError('Select the preceding clip before adding continuity images.')
+                        number=draft.get('clip_number') or prompt_clip_number(draft['prompt'])
+                        if not number or number<2:raise ValueError('Which clip should supply the ending still?')
+                        last,_=latest_saved_take(p,number-1)
                         item=frame_views_review(p,draft,last['file'])
                         append_chat_items(p,[{'role':'user','text':'Correction: '+correction.strip()},item])
                         return self.reply({'ok':True})
