@@ -6864,7 +6864,23 @@ class Handler(BaseHTTPRequestHandler):
             if request:
                 chosen=[target(p,n) for n in names]
                 emit=self.stream_emitter() if b.get('stream') is True else None
-                item,refs=extract_director_frames(p,command,chosen,request,emit)
+                pair=re.match(r"(?i)^(?:please +)?(?:extract|get|capture|save) +([a-z][\w'-]*(?: +[a-z][\w'-]*){0,2}?)['’]s +(?:clear +)?(?:face +)?(?:still|frame|picture|image) +and +(?:clean +)?voice(?: +sample)? +from +clip +#?(\d+)\b",command)
+                if pair and request[0]=='visual':
+                    alias=pair[1]
+                    h=e.read_chat(p)
+                    source=voice_source(p,[],command,h)
+                    item,refs=extract_director_frames(p,command,[source],request,emit)
+                    if refs:
+                        try:
+                            samples,_=voice_candidates(p,source,[alias],command,KEYS['argo'],h,emit)
+                        except (ValueError,OSError,RuntimeError,e.requests.RequestException):
+                            samples=[]
+                        item['voice_samples']=samples
+                        refs=list(refs)+[x['name'] for x in samples]
+                        item['outputs']=refs
+                        item['text']+=('\nSaved a voice sample too. Check the speaker and face before approval.' if samples else '\nI could not verify a solo voice sample. The still is available for review.')
+                else:
+                    item,refs=extract_director_frames(p,command,chosen,request,emit)
                 append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
                 return self.reply({'ok':True,'references':refs,'chat_reply':item})
         # Treat voice recovery as an explicit audio operation before any
