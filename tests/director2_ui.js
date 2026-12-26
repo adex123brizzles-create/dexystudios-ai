@@ -19,3 +19,14 @@ buttons['Director · AI']()
 assert.equal(label.textContent,'Director · AI')
 assert.equal(prefs.dexyDirectorBeta,'1')
 console.log('Default agent, routing flag and classic mode return passed')
+
+{
+ let visible=false
+ const ctx={state:{project:'abc'},busy:false,current:'chat',requestAnimationFrame:f=>f(),
+ document:{querySelectorAll:()=>[{scrollIntoView(){visible=true}}]}}
+ vm.runInNewContext(html.slice(html.indexOf('function openClipDraft'),html.indexOf('function proposalInThread')),ctx)
+ ctx.focusClipReview({proposal:{}},'other')
+ assert.equal(visible,false)
+ ctx.focusClipReview({proposal:{}},'abc')
+ assert.equal(visible,true)
+}
