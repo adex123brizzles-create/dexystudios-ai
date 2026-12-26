@@ -57,3 +57,42 @@ No background music."""
             assert set(plan['references'])==set(sum(cast.values(),[]))
             assert s.take_reviews(p)['approved']['10']=='t10'
     print('New scene, both Directors, saved cast and existing take approval passed')
+
+    ambush="""THE UNINVITED HUSBAND — CLIP 17
+THE AMBUSH
+30 seconds | Seedance 2.5 | 480p | 16:9
+GENERATION: NEW SCENE.
+Automatically retrieve Dexy's established character portraits and voice. Retrieve Kobra's facial identity and voice from the previous scene with Chief Williams and the gang.
+WARDROBE:
+DEXY — Fitted navy-blue polo shirt, beige trousers.
+KOBRA — Black fitted T-shirt and black tactical trousers.
+0–6 SECONDS
+Dexy drives alone.
+DEXY:
+"This Bayo will not kill me."
+26–30 SECONDS
+KOBRA:
+"Open this door! Open this door now!"
+No subtitles."""
+    from shutil import copyfile
+    copyfile(p/'Media'/'Richard.png',p/'Media'/'Clip_14_still.png')
+    copyfile(p/'Voices'/'Richard.wav',p/'Voices'/'Kobra_voice.wav')
+    cast['Kobra']=['Kobra_voice.wav']
+    (p/'director_memory.json').write_text(json.dumps(cast))
+    def request(text,version=2):
+        handler=MagicMock()
+        s.Handler.handle_chat(handler,p,dict(text=text,mode='director',director_version=version,files=['Dexy.png','Dexy.wav','Clip_14_still.png']))
+        return handler.reply.call_args.args[0]['chat_reply']
+    with patch.object(s,'director_request',side_effect=AssertionError),patch.object(s.e,'submit',side_effect=AssertionError):
+        for text,version in [(ambush,1),(ambush,2),('Load Clip 17',2)]:
+            reply=request(text,version)
+            assert reply.get('approval') and reply['text']=='Clip 17',reply
+            plan=reply['proposal']
+            assert plan['prompt']==ambush and plan['clip_number']==17 and plan['action']=='video'
+            assert set(plan['references'])=={'Dexy.png','Dexy.wav','Clip_14_still.png','Kobra_voice.wav'},plan['references']
+        short=request('Render Clip 18 for 5 seconds with Dexy driving')
+        assert short['production_draft']['seconds']==5 and not short.get('approval')
+        failed=request(ambush.replace('480p','999p'))
+        assert failed['production_draft']['prompt'].startswith('THE UNINVITED') and not failed.get('approval')
+        assert not s.clip_review(p,'What would this cost?\n'+ambush,[])
+    print('Ambush, attached still, automatic voice, reload, correction draft and no billing passed')
