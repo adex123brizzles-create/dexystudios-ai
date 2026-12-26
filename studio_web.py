@@ -3711,8 +3711,9 @@ def contextual_review(p,command,chosen,h,state,raw):
             return answer(str(raw.get('message') or 'Which part of the current scene should change?')[:12000])
         if action=='scene_edit':
             item=interpret_scene_edit(p,raw,command,h,names,state)
-            if raw.get('mode')=='standalone' and item.get('proposal'):
-                item['standalone_clip']=item['proposal'].get('clip_number')
+            if raw.get('mode')=='standalone':
+                item['standalone_instruction']=command
+                item['standalone_clip']=raw.get('clip') or state.get('clip')
             return item
         if action=='retake':
             n=raw.get('clip') if raw.get('clip') is not None else state.get('clip')
@@ -6154,20 +6155,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({'ok':True,'chat_reply':item})
         # A bare clip number may retry a correction after a validation failure.
         # Stop at newer production instructions, especially a new extension.
-        bare=re.fullmatch(r'(?i)\s*clips?\s*#?\s*([1-9]\d{0,3})[.!\s]*',command)
-        retry_standalone=False
+        bare=re.fullmatch(r'(?i)\s*(?:(?:recreate|redo|remake|regenerate) )?clips?\s*#?\s*([1-9]\d{0,3})[.!\s]*',command)
+        retry_standalone=False;retry_instruction=None;missing_cast=False
         if mode=='director' and bare and not b.get('reference_roles'):
             n=int(bare[1])
             for entry in reversed(e.read_chat(p)):
                 if entry.get('role')=='assistant':
                     draft=entry.get('proposal') or entry.get('approved_proposal') or {}
+                    if 'Please link or select the project references' in entry.get('text',''):missing_cast=True
                     if entry.get('standalone_clip')==n:
+                        retry_instruction=entry.get('standalone_instruction')
                         retry_standalone=True
                         break
                     if draft or entry.get('voice_extension') or entry.get('task_id'):break
                 elif entry.get('role')=='user':
                     prior=entry.get('text','')
                     if bare[0].strip().lower()==prior.strip().lower():continue
+                    if missing_cast and re.search(r'\bnew scene instead of (?:native )?extension\b',prior,re.I):
+                        mentioned=re.findall(r'\bclips?\s*#?\s*(\d+)\b',prior,re.I)
+                        active=(scene_discussion(e.read_chat(p)) or {}).get('clip')
+                        if (mentioned==[str(n)] or (not mentioned and active==n)):
+                            retry_standalone=True;retry_instruction=prior
+                        break
                     retry_standalone=bool(standalone_correction(prior) and re.search(r'\bclips?\s*#?\s*'+str(n)+r'\b',prior,re.I))
                     break
         if mode=='director' and not any(b.get(k) for k in ('reply_only','attachments_only','creative_workflow')) and (retry_standalone or standalone_correction(command)):
@@ -6176,10 +6185,11 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 for token,entry in list(PENDING.items()):
                     if entry[0]==p.name and entry[1].get('action')=='extend':PENDING.pop(token,None)
-            try:item=standalone_proposal(p,command,h,names)
+            try:item=standalone_proposal(p,command,h,names,instruction=retry_instruction)
             except (ValueError,OSError) as exc:
                 item={'role':'assistant','text':'Standalone scene requested. '+str(exc)}
             requested=re.search(r'\bclips?\s*#?\s*(\d+)\b',command,re.I)
+            item['standalone_instruction']=retry_instruction or command
             item['standalone_clip']=int(requested[1]) if requested else item.get('proposal',{}).get('clip_number')
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'references':item.get('proposal',{}).get('references',[])})
