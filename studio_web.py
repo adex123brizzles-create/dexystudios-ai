@@ -2049,6 +2049,11 @@ def frame_views_review(p,draft,source):
     base=dict(draft,action='video',input_mode='reference',references=refs+[end['file'],views['file']],prompt=prompt)
     for k in ('source','direction','context','visual_sources','director_continuity','same_scene_continuation','continuity_source'):base.pop(k,None)
     result=edited_proposal(p,base,{})
+    expected={end['file'],views['file']}
+    attached=result.get('references',[])
+    if (len(expected)!=2 or not expected.issubset(attached) or result.get('source')
+            or any(Path(f).suffix.lower() in e.VIDEO for f in attached)):
+        raise ValueError(f'Could not retain both continuity images from {source}. The existing review is unchanged.')
     result['frame_source']=source
     result['message']=f'Added the ending still and setting reference from {source}. No video attached. Review both images before approval.'
     return proposal_item(p,result)
@@ -4630,6 +4635,13 @@ def reuse_production(p,command,h):
     return proposal_item(p,plan)
 
 def proposal_item(p,plan):
+    # Repair incomplete initial reviews, including restored drafts from older versions.
+    # An existing frame_source marks an already prepared, user-editable review.
+    if plan.get('action')=='video' and not plan.get('frame_source') and not plan.get('source'):
+        header=FRAME_HEADER.search(plan.get('prompt',''))
+        if header and not new_scene_header(plan['prompt']):
+            last,_=latest_saved_take(p,int(header[1]),int(header[2]) if header[2] else None)
+            return frame_views_review(p,plan,last['file'])
     # Replace earlier, unapproved production proposals; never start a paid job here.
     with LOCK:
         for token,entry in list(PENDING.items()):
@@ -4691,6 +4703,8 @@ def edited_proposal(p,plan,body,render_settings=None):
             raise ValueError('Request a new ending edit to change the cut length or format.')
         verify_ending(p,edit)
         result['ending_edit']=edit
+    if plan.get('frame_source') and result['action']=='video':
+        result['frame_source']=plan['frame_source']
     if locked:result['render_settings_locked']=True
     if result['action']!=plan['action']:raise ValueError('The edited prompt is not a valid production prompt.')
     return result
