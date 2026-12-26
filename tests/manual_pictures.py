@@ -39,3 +39,19 @@ with tempfile.TemporaryDirectory() as root:
     else:raise AssertionError('Conflicting character accepted')
     assert plan['references']==refs
     print('Clip 7 multi-add, replacements, revalidation, conflicting roles and originals passed')
+
+    edits={'new.jpg':'Chief Williams — Use only his expression and beard.', 'reference_boundary_scene_old.jpg':'Office — Lighting only.','extra.jpg':'Richard — Navy suit only.'}
+    saved=s.edit_image_guide(p,reopened,dict(instructions=edits))
+    approved=s.edited_proposal(p,saved,{})
+    for review in (saved,approved):
+        assert review['image_roles']==saved['image_roles']
+        assert review['references']==reopened['references']
+        assert review['prompt']==reopened['prompt']
+        for name,value in edits.items():
+            assert review['image_roles'][name]==value and value in s.proposal_prompt(review)
+    assert 'Lighting only.' not in s.proposal_prompt(reopened)
+    for bad in [{'not-attached.png':'Other'},{'new.jpg':''}]:
+        try:s.edit_image_guide(p,saved,dict(instructions=bad))
+        except ValueError:pass
+        else:raise AssertionError('Invalid assignment accepted')
+    print('Manual descriptions, exact prompt, approval and invalid inputs passed')
