@@ -2109,16 +2109,19 @@ def resume_frame_review(p,tid):
             append(p,item)
             return
 
+FRAME_HEADER=re.compile(r'(?im)^[ \t]*(?:generation(?:[ \t]+mode)?[ \t]*:[ \t]*)?frame[ \t]+extension[ \t]+from[ \t]+clip[ \t]+(\d+)\b(?:[ \t,–—-]+take[ \t]+(\d+)\b)?')
+
 def frame_script_review(p,command,names,saved_task=None):
     """Continue a numbered scene with a local still, retaining character references."""
     headings=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d+)\b',command))
-    if len(headings)!=1 or not re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+(\d+)\b',command):return
+    header=FRAME_HEADER.search(command)
+    if len(headings)!=1 or not header:return
     if re.search(r'(?i)\b(?:estimate|calculate|how much|review only|critique|rewrite|do not prepare)\b',command[:headings[0].start()]):return
-    source=int(re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+(\d+)\b',command)[1])
+    source=int(header[1])
     number=clip_int(headings[0][1])
     settings=re.search(r'(?im)^\s*(\d+)\s*seconds?\s*\|\s*Seedance[ -](2\.[56])\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',command)
     if not settings or source+1!=number:return
-    specified=re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+\d+[ \t,–—-]+take[ \t]+(\d+)\b',command)
+    specified=header[2]
     filename=None
     if saved_task:
         filename=saved_clip(p,saved_task,clip_jobs(p).get(saved_task,{}))
@@ -2127,7 +2130,7 @@ def frame_script_review(p,command,names,saved_task=None):
         waiting=waiting_frame_source(p,source)
         if waiting:
             return dict(role='assistant',waiting_frame_task=waiting,text=f'Clip {source} is still rendering or saving. I kept Clip {number} and will prepare its review when Clip {source} saves. No need to resend.')
-    last,row=latest_saved_take(p,source,int(specified[1]) if specified else None,filename=filename)
+    last,row=latest_saved_take(p,source,int(specified) if specified else None,filename=filename)
     prior=row.get('production') or row
     refs=list(dict.fromkeys(n for n in [*names,*prior.get('references',[])]
         if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
@@ -6652,7 +6655,7 @@ class Handler(BaseHTTPRequestHandler):
                 append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
                 return self.reply({'ok':True,'chat_reply':item})
         if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
-                and re.search(r'(?im)^[ \t]*frame extension from clip\b',command)):
+                and FRAME_HEADER.search(command)):
             item=frame_script_review(p,command,names)
             if item:
                 with LOCK:
