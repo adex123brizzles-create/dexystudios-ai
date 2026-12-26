@@ -6,6 +6,8 @@ import engine as e
 from PIL import Image
 names=set('project_portrait_owners portrait_label_matches contextual_review media_display_names scene_discussion add_language_context interpret_scene_edit handle_chat standalone_correction standalone_proposal required_scene_assets target memory physique_locks voice_aliases prompt_clip_number clip_int clip_job_number project_script_index script_headings proposal_item proposal_prompt reference_mapping scene_reference_names clean_director apply_physique_locks wardrobe_reference_roles resolve_library_reference'.split())
 for node in ast.walk(ast.parse(Path("studio_web.py").read_text())):
+    if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='FRAME_HEADER' for t in node.targets):
+        exec(compile(ast.Module(body=[node],type_ignores=[]),'offline','exec'))
     if isinstance(node,ast.FunctionDef) and node.name in names:
         exec(compile(ast.Module(body=[node],type_ignores=[]),'offline','exec'))
 q='Drop it as new clip not extend'
