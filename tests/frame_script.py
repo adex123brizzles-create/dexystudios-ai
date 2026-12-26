@@ -31,12 +31,16 @@ with tempfile.TemporaryDirectory() as root:
     prior=dict(references=['Richard.png','Williams.png','reference_boundary_old.png','old.mp4'])
     last=dict(clip_number=7,file='Clip 7.mp4')
     handler=MagicMock()
-    with patch.object(s,'director_auto_last',return_value=(last,prior,[])),patch.object(s,'boundary_reference',return_value=dict(file=still)) as extract,patch.object(s,'append_chat_items'),patch.object(s.e,'submit') as submit:
+    s.e.ff(['-f','lavfi','-i','testsrc2=s=640x360:d=2','-threads','1',p/'Media'/last['file']],30)
+    with patch.object(s,'director_auto_last',return_value=(last,prior,[])),patch.object(s,'check_current_sources'),patch.object(s,'append_chat_items'),patch.object(s.e,'submit') as submit:
         for version in (1,2):
             s.Handler.handle_chat(handler,p,dict(mode='director',director_version=version,text=script))
             plan=handler.reply.call_args.args[0]['chat_reply']['proposal']
-            assert plan['references']==['Richard.png','Williams.png',still]
+            assert plan['references'][:2]==['Richard.png','Williams.png'] and len(plan['references'])==4
             assert plan['action']=='video' and plan['input_mode']=='reference' and script in plan['prompt']
-            assert extract.call_args.kwargs['native'] is False
+            assert plan['references'][2].startswith('reference_boundary_') and plan['references'][3].startswith('reference_boundary_scene_')
+            for n in plan['references'][2:]:Image.open(p/'Media'/n).verify()
+            again=s.frame_views_review(p,plan,last['file'])['proposal']
+            assert again['references']==plan['references'] and again['prompt']==plan['prompt']
         submit.assert_not_called()
     print('Both Director modes passed')
