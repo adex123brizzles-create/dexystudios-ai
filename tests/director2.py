@@ -57,6 +57,13 @@ RICHARD: "What?"
         item=send(q)
         if 'prompt' in q:assert item['text']==script
         if 'proposal' in q or 'draft' in q:assert item['proposal']['source']==src,item
+    fixed=send("carry on from 3 using the last picture and the room, no video",
+               dict(action='prepare',clip=4,mode='frames',source_clip=3))
+    plan=fixed['proposal']
+    assert plan['frame_source']==src and not plan.get('source') and plan['action']=='video'
+    assert set(old['references'])<=set(plan['references']) and len(plan['references'])==6
+    assert 'SET CONTINUITY:' in plan['prompt'] and 'native extension video source' not in plan['prompt']
+    reset()
     def action(**kw):return dict(action='prepare',clip=4,**kw)
     for q,only in [('foeget native extension lets generate Clips 4 using reference images',False),
                    ('Drop it as new clip not extend',False),('Just use images only then',True),
