@@ -66,31 +66,138 @@ with tempfile.TemporaryDirectory() as root:
         new=dict(approval='review',proposal=dict(action='video',clip_number=9))
         s.approve_on_advance(p,[dict(role='user',text='Clip 9'),new])
         assert s.take_reviews(p)['approved']['8']=='t8_1'
+        import wave
+        (p/'Voices').mkdir(exist_ok=True)
+        cast={}
+        for actor in ['Dexy','Bayo']:
+            cast[actor]=[actor+'.png',actor+'.wav']
+            Image.new('RGB',(480,480),'gray').save(p/'Media'/(actor+'.png'))
+            with wave.open(str(p/'Voices'/(actor+'.wav')),'wb') as audio:
+                audio.setparams((1,2,16000,0,'NONE','NONE'))
+                audio.writeframes(bytes(3*16000*2))
+        (p/'director_memory.json').write_text(json.dumps(cast))
+        prior=dict(references=[])
         add(15,1)
         continuation="""THE UNINVITED HUSBAND — CLIP 16
+
 30 seconds | Seedance 2.5 | 480p | 16:9
+
 GENERATION: FRAME EXTENSION FROM CLIP 15.
+
 Automatically retrieve the latest successful take of Clip 15. Use its final frame and environment images for visual continuity. No native video extension.
+
 Automatically retrieve the established character portraits and voices of Dexy and Bayo.
+
+LOCATION:
+Maintain the exact location, furniture, lighting, background and seating positions established in Clip 15.
+
 WARDROBE:
-Preserve the exact clothing colours from Clip 15.
+DEXY — Preserve the exact outfit, clothing colours, footwear, wristwatch and wedding band from Clip 15. Maintain his established physique, hairstyle and beard. No earrings.
+
+BAYO — Preserve the exact outfit, clothing colours, footwear, accessories and hairstyle from Clip 15.
+
+STORY CONTINUITY:
+Bayo has already requested a loan of two hundred thousand naira and sent Dexy his account number. Continue their conversation naturally without repeating the previous dialogue.
+
+0–6 SECONDS
+
+Dexy looks at Bayo incredulously.
+
+DEXY:
+"Bayo, what happened to the hundred thousand I gave you last month?"
+
 BAYO:
-"You're laughing, but I've not seen any alert." """
+"Last month? Are we still in last month?"
+
+6–12 SECONDS
+
+Dexy bursts into laughter.
+
+DEXY:
+"So every month, I must give you money?"
+
+BAYO:
+"Is it every month you make money or once a year?"
+
+12–19 SECONDS
+
+Dexy shakes his head, thoroughly amused.
+
+DEXY:
+"Why don't you just come and work for me?"
+
+Bayo immediately becomes serious.
+
+BAYO:
+"Dexy, please. Let's not allow money to destroy this family."
+
+19–25 SECONDS
+
+DEXY:
+"How?"
+
+BAYO:
+"Today you're my cousin. Tomorrow you'll start calling me stupid in front of your staff."
+
+25–30 SECONDS
+
+Dexy laughs uncontrollably.
+
+Bayo checks his phone and looks back at Dexy with genuine concern.
+
+BAYO:
+"You're laughing, but I've not seen any alert."
+
+Dexy stops laughing and stares at him in disbelief.
+
+Bayo impatiently checks his phone again.
+
+End on Dexy's hilarious reaction.
+
+PERFORMANCE AND CINEMATOGRAPHY:
+
+Premium cinematic Nigerian comedy-drama.
+Natural Nigerian English with authentic Lagos expressions.
+Bayo is shamelessly entitled, witty and completely serious about his ridiculous arguments.
+Dexy genuinely loves his cousin and finds him effortlessly entertaining.
+Maintain their warm family chemistry.
+Natural facial expressions and believable body language.
+Use intimate reaction shots and alternating over-the-shoulder camera angles.
+Excellent comedic timing without unnecessary pauses.
+Accurate lip synchronisation and speaker assignment.
+Preserve established facial identities throughout.
+No exaggerated slapstick.
+No artificial laughter.
+No background music.
+No subtitles.
+No fade to black."""
         assert s.frame_script_review(p,continuation,[])
         for version in (1,2):
             s.Handler.handle_chat(handler,p,dict(mode='director',director_version=version,text=continuation))
             plan=handler.reply.call_args.args[0]['chat_reply']['proposal']
             assert plan['frame_source']=='Clip 15 - Take 1.mp4'
-            assert len(plan['references'])==4 and plan['references'][-1].startswith('reference_boundary_scene_')
-        partial=dict(plan,references=plan['references'][:2],prompt=continuation)
+            assert set(plan['references'][:4])==set(cast['Dexy']+cast['Bayo']) and plan['references'][-1].startswith('reference_boundary_scene_')
+        partial=dict(plan,references=plan['references'][:4],prompt=continuation)
         partial.pop('frame_source')
         repaired=s.proposal_item(p,partial)['proposal']
-        assert repaired['frame_source']=='Clip 15 - Take 1.mp4' and len(repaired['references'])==4
+        assert repaired['frame_source']=='Clip 15 - Take 1.mp4' and len(repaired['references'])==6
         edited=s.edited_proposal(p,repaired,{})
         assert edited['frame_source']==repaired['frame_source']
         with patch.object(s,'edited_proposal',return_value=partial):
             try:s.proposal_item(p,partial)
             except ValueError as exc:assert 'both continuity images' in str(exc)
             else:raise AssertionError('Incomplete review passed validation')
+        add(20,1)
+        add(12,2)
+        with jobs.open('a') as f:
+            print(json.dumps(dict(task_id='t12_2',clip_number=12,saved='Clip 12 - Take 2.mp4',production=prior,status='done',submitted_at=4000)),file=f)
+        add(50,1,'failed')
+        relative=continuation.replace('CLIP 15','THE LAST GENERATED CLIP').replace('Clip 15','the previous clip')
+        for version in (1,2):
+            s.Handler.handle_chat(handler,p,dict(mode='director',director_version=version,text=relative))
+            latest=handler.reply.call_args.args[0]['chat_reply']['proposal']
+            assert latest['frame_source']=='Clip 12 - Take 2.mp4'
+            assert latest['clip_number']==16 and latest['references'][-1].startswith('reference_boundary_scene_')
+        assert s.frame_script_review(p,continuation,[])['proposal']['frame_source']=='Clip 15 - Take 1.mp4'
         submit.assert_not_called()
     print('Both Director modes passed')
