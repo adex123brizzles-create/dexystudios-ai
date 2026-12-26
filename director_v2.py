@@ -73,10 +73,12 @@ def prepare(s,p,h,command,names,a,old,n,script,rows):
     src=number(a.get('source_clip'));take=number(a.get('take'))
     prev=None
     frames=mode=='frames' or (mode=='keep' and old.get('frame_source') and a.get('same_location') is not False)
+    latest=a.get('_resolved_latest')
     if frames:
         if a.get('same_location') is False or n<2 or (src and src>=n):
             raise ValueError('Which earlier scene should supply the stills?')
-        if mode=='keep' and not src and not take:
+        if latest:prev=latest
+        elif mode=='keep' and not src and not take:
             prev=old['frame_source']
             if not any(r['file']==prev and r['review_status'] not in ('rejected','superseded') for r in rows):
                 raise ValueError('The previous frame source is unavailable. Which take should replace it?')
@@ -84,7 +86,8 @@ def prepare(s,p,h,command,names,a,old,n,script,rows):
             prev=pick(rows,src or n-1,take)['file']
         extend=False
     elif extend:
-        if mode=='keep' and not src and not take and old.get('source'):
+        if latest:source=latest
+        elif mode=='keep' and not src and not take and old.get('source'):
             source=old['source']
             if not any(r['file']==source and r['review_status'] not in ('rejected','superseded') for r in rows):
                 raise ValueError('The saved source is unavailable or rejected. Choose a replacement take.')
@@ -220,9 +223,21 @@ def run(s,p,command,names):
         if not first or not last or last<=first or last-first>=200:raise ValueError('Which clip range should I assemble?')
         return s.clip_join_proposal(p,first,last)
     n=number(a.get('clip')) or current
-    usable=[r['clip_number'] for r in rows if r.get('file') and r['review_status'] not in ('rejected','superseded')]
-    if action=='prepare' and not a.get('clip') and a.get('mode')=='extend' and usable and not a.get('source_clip'):
-        n=max(usable)+1
+    # Resolve relative sources from the project, never a filename returned by the model.
+    a.pop('_resolved_latest',None)
+    if (action=='prepare' and a.get('mode') in ('frames','extend') and not a.get('take')
+            and s.LAST_GENERATED.search(command) and not re.search(r'(?i)\b(?:from|of|use)\s+clip\s*#?\d',command)):
+        if s.clip_jobs(p):
+            latest,_=s.latest_saved_take(p,None)
+        else:
+            latest=pick(rows,None)
+        a['_resolved_latest']=latest['file']
+        a.pop('source_clip',None)
+        if not a.get('clip') and latest.get('clip_number') and (a['mode']=='extend' or not n):
+            n=latest['clip_number']+1
+    elif action=='prepare' and not a.get('clip') and a.get('mode')=='extend' and not a.get('source_clip'):
+        usable=[r['clip_number'] for r in rows if r.get('file') and r['review_status'] not in ('rejected','superseded')]
+        if usable:n=max(usable)+1
     old,script=read(n)
     if action=='prompt':
         return say(script or 'No saved prompt for this clip.',script_recalled=True)

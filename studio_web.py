@@ -1916,7 +1916,8 @@ def latest_saved_take(p,number,take=None,filename=None):
         if not name or (filename and name!=filename):continue
         label=re.fullmatch(r'clip[ _-]*(\d+)(?:[ _–-]+take[ _-]*(\d+))?',Path(name).stem,re.I)
         n=clip_job_number(row) or (int(label[1]) if label else None)
-        if n!=number:continue
+        if number is not None and n!=number:continue
+        if row.get('deleted_output') or row.get('review_status') in ('rejected','superseded'):continue
         version=int(label[2] or 1) if label else row.get('take_number',0)
         if not isinstance(version,int):version=0
         if take is not None and version!=take:continue
@@ -1926,14 +1927,15 @@ def latest_saved_take(p,number,take=None,filename=None):
             stat=target(p,name).stat()
             if not stat.st_size:continue
             stamp=row.get('submitted_at')
-            options.append(((stamp if isinstance(stamp,(int,float)) else stat.st_mtime,version,stat.st_mtime_ns),tid,name))
+            options.append(((stamp if isinstance(stamp,(int,float)) else stat.st_mtime,stat.st_mtime_ns if number is None else version,stat.st_mtime_ns),tid,name,n))
         except (ValueError,OSError):continue
-    for _,tid,name in sorted(options,reverse=True):
+    for _,tid,name,n in sorted(options,reverse=True):
         try:
             if e.info(target(p,name))['duration']<=0:continue
         except (ValueError,OSError,RuntimeError):continue
         prior=recovered_take_plans(p,jobs).get(tid) or jobs[tid]
-        return dict(file=name,task_id=tid,clip_number=number),prior
+        return dict(file=name,task_id=tid,clip_number=n),prior
+    if number is None:raise ValueError("No completed playable take in this project yet. Your draft is unchanged.")
     which=f' Take {take}' if take is not None else ''
     raise ValueError(f'No playable saved video for Clip {number}{which} in this project. Check Takes for a completed version.')
 
@@ -2116,22 +2118,33 @@ def resume_frame_review(p,tid):
 
 FRAME_HEADER=re.compile(r'(?im)^[ \t]*(?:generation(?:[ \t]+mode)?[ \t]*:[ \t]*)?frame[ \t]+extension[ \t]+from[ \t]+clip[ \t]+(\d+)\b(?:[ \t,–—-]+take[ \t]+(\d+)\b)?')
 
+LAST_GENERATED=re.compile(r'(?i)\b(?:last|latest|previous|most recent)\s+(?:(?:successfully|successful|generated|rendered|completed|saved|finished)\s+)*(?:clip|video|take|render)\b(?![ \t]*#?\d)')
+def frame_origin(command):
+    header=FRAME_HEADER.search(command)
+    if header:return int(header[1]),int(header[2]) if header[2] else None
+    directions=re.split(r'(?im)^\s*(?:\d+\s*[-–—]\s*\d+\s*sec|dialogue\s*:)',command,1)[0]
+    for line in directions.splitlines():
+        if not LAST_GENERATED.search(line):continue
+        if re.search(r"(?i)\b(?:do not|don['’]?t|never|avoid|without|ignore|skip)\b",line.split('.')[0]):continue
+        if re.search(r'(?i)\b(?:frame extension|frames?|stills?|pictures?|images?)\b',line):
+            return None,None
+    return None
+
 def frame_script_review(p,command,names,saved_task=None):
     """Continue a numbered scene with a local still, retaining character references."""
     headings=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d+)\b',command))
-    header=FRAME_HEADER.search(command)
-    if len(headings)!=1 or not header:return
+    origin=frame_origin(command)
+    if len(headings)!=1 or not origin:return
     if re.search(r'(?i)\b(?:estimate|calculate|how much|review only|critique|rewrite|do not prepare)\b',command[:headings[0].start()]):return
-    source=int(header[1])
+    source,specified=origin
     number=clip_int(headings[0][1])
     settings=re.search(r'(?im)^\s*(\d+)\s*seconds?\s*\|\s*Seedance[ -](2\.[56])\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',command)
-    if not settings or source+1!=number:return
-    specified=header[2]
+    if not settings or (source is not None and source>=number):return
     filename=None
     if saved_task:
         filename=saved_clip(p,saved_task,clip_jobs(p).get(saved_task,{}))
         if not filename:raise ValueError('The selected source is no longer saved.')
-    elif not specified:
+    elif source is not None and not specified:
         waiting=waiting_frame_source(p,source)
         if waiting:
             return dict(role='assistant',waiting_frame_task=waiting,text=f'Clip {source} is still rendering or saving. I kept Clip {number} and will prepare its review when Clip {source} saves. No need to resend.')
@@ -2139,8 +2152,16 @@ def frame_script_review(p,command,names,saved_task=None):
     prior=row.get('production') or row
     refs=list(dict.fromkeys(n for n in [*names,*prior.get('references',[])]
         if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
+    requested=re.search(r'(?im)^[ \t]*(?:automatically )?(?:retrieve|use|load) (?:the )?(?:established |saved |approved )?(?:character )?(?:portraits|images) and voices (?:for|of) ([^.\n]+)',command)
+    cast=[]
+    if requested:
+        cast=[a.strip() for a in re.split(r'(?i),\s*(?:and )?|\s+(?:and|&)\s+',requested[1]) if a.strip()]
+        if cast and all(re.fullmatch(r"[\w ’'-]{1,60}",a) for a in cast):
+            roles=', '.join(cast)
+            refs=required_scene_assets(p,f'{len(cast)} image references — {roles}\n{len(cast)} voice references — {roles}',refs,repair=True)
+        else:cast=[]
     base=dict(action='video',input_mode='reference',model='seedance-'+settings[2],seconds=int(settings[1]),
-        resolution=settings[3].lower(),ratio=settings[4],clip_number=number,prompt=command,references=refs,
+        resolution=settings[3].lower(),ratio=settings[4],clip_number=number,prompt=command,references=refs,speakers=cast or None,
         
         message=f'Clip {number} uses the ending still from {last["file"]} for continuity. No video attached.')
     plan=clean_director(p,base,[],command,manual_slots=prior.get('manual_slots',{}))
@@ -6669,7 +6690,7 @@ class Handler(BaseHTTPRequestHandler):
                 append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
                 return self.reply({'ok':True,'chat_reply':item})
         if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
-                and FRAME_HEADER.search(command)):
+                and "seedance" in command.lower() and frame_origin(command)):
             item=frame_script_review(p,command,names)
             if item:
                 with LOCK:
