@@ -358,7 +358,15 @@ def argo_audio_upload(path,key,model):
 def argo_upload(path,key,model):
     # Normalize supported local formats to JPEG and enforce reference size.
     with Image.open(path) as im:
-        im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((2048,2048)); b=io.BytesIO(); im.save(b,'JPEG',quality=93); data=b.getvalue()
+        im=ImageOps.exif_transpose(im).convert('RGB')
+        if model.startswith('seedance-'):
+            scale=max(300/min(im.size),min(1,2048/max(im.size)))
+            size=tuple(round(side*scale) for side in im.size)
+            if max(size)>6000:
+                raise ValueError(f'{Path(path).name} is too elongated. Crop the image so both sides fit within 300–6000 px.')
+            if size!=im.size:im=im.resize(size,Image.Resampling.LANCZOS)
+        else:im.thumbnail((2048,2048))
+        b=io.BytesIO(); im.save(b,'JPEG',quality=93); data=b.getvalue()
     ticket=api(ARGO,'/media/uploads',key,{'model':model,'type':'image','content_type':'image/jpeg','size_bytes':len(data)})
     url,media=ticket['upload_url'],ticket['media_url']
     if not url.startswith('https://') or not media.startswith('https://'): raise ValueError('Unsafe upload URL.')

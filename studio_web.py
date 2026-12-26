@@ -1139,6 +1139,9 @@ def required_scene_assets(p,text,refs,repair=False,slots=None):
                     try:path=target(p,n)
                     except (ValueError,OSError):continue
                     if path.stat().st_size:valid.append(n)
+            if kind=='portrait' and p.name=='Yhe uninvited husband' and key in ('chief williams','mr. williams','mr williams','williams') and _WILLIAMS_COSTUME_MASTER in result:
+                target(p,_WILLIAMS_COSTUME_MASTER)
+                continue
             if kind=='portrait' and any(n in result and purpose.partition(' — ')[0].casefold()==key and purpose.partition(' — ')[2].startswith(('face identity only','face only','face and body proportions','preserve this subject')) for n,purpose in (slots or {}).items()):continue
             if any(n in result for n in valid):continue
             if repair and len(valid)==1:result.append(valid[0])
@@ -2043,15 +2046,13 @@ _WILLIAMS_COSTUME_MASTER='reference_Mr._Williams_-_Standalone_Character_Referenc
 _WILLIAMS_FACE_MASTER='reference_Williams_FACE_IDENTITY.png'
 
 def wardrobe_reference_roles(p,refs,prompt):
-    """Use the verified derived face crop in this movie only, not a costume sheet."""
-    if p.name!='Yhe uninvited husband' or _WILLIAMS_COSTUME_MASTER not in refs and _WILLIAMS_FACE_MASTER not in refs:
-        return refs,prompt
-    try:target(p,_WILLIAMS_FACE_MASTER)
-    except ValueError:return refs,prompt
-    refs=list(dict.fromkeys(_WILLIAMS_FACE_MASTER if n==_WILLIAMS_COSTUME_MASTER else n for n in refs))
+    # Keep the actual selected asset. A wardrobe instruction must never swap files.
+    if p.name!='Yhe uninvited husband':return refs,prompt
+    selected=next((n for n in refs if n in (_WILLIAMS_COSTUME_MASTER,_WILLIAMS_FACE_MASTER)),None)
+    if not selected:return refs,prompt
     images=[n for n in refs if Path(n).suffix.lower() in e.IMAGE]
-    if _WILLIAMS_FACE_MASTER in images:
-        index=images.index(_WILLIAMS_FACE_MASTER)+1
+    if selected in images:
+        index=images.index(selected)+1
         prompt+=f'\nCHIEF WILLIAMS — WARDROBE PRIORITY: @Image{index} is solely the face identity of Chief Williams (Mr. Williams); preserve facial features, age, beard and identity. It is not a costume, bead, cap, physique or colour reference. The current clip script is authoritative for his clothes and accessories. Never default to the red agbada, red cap or coral necklace from the old character sheet. If this scene specifies cream, white, dark, burgundy or any other clothing, reproduce that exact scripted clothing. Maintain the scripted same-scene wardrobe for extensions. Do not introduce him into a scene where he is not physically present. Keep all other characters, voices, dialogue and action unchanged.'
     return refs,prompt
 
@@ -4265,7 +4266,7 @@ def reference_mapping(plan,project=None):
                     row['purpose']='Boundary sheet — match each character’s own wardrobe, hair, lighting and location only. No face assignment or split screen.'
                 elif name.startswith('reference_boundary_'):
                     row['purpose']='Boundary frame — match wardrobe, pose, positions, lighting and location only. Never use as a face master.'
-                elif project is not None and project.name=='Yhe uninvited husband' and name==_WILLIAMS_FACE_MASTER:
+                elif project is not None and project.name=='Yhe uninvited husband' and name in (_WILLIAMS_FACE_MASTER,_WILLIAMS_COSTUME_MASTER) and name not in plan.get('manual_slots',{}):
                     row['purpose']='Chief Williams — face only. Use scripted wardrobe.'
                 else:
                     row['purpose']=plan.get('manual_slots',{}).get(name) or roles.get(name,'Unassigned visual — '+name+'. Do not infer a character identity.')
@@ -4357,6 +4358,13 @@ def proposal_draft(plan,body):
 
 def edited_proposal(p,plan,body,render_settings=None):
     draft=proposal_draft(plan,body)
+    if p.name=='Yhe uninvited husband' and draft.get('prompt'):
+        # Strip only the legacy generated line when its image slot has changed.
+        pictures=[n for n in draft.get('references',[]) if Path(n).suffix.lower() in e.IMAGE]
+        def current_note(match):
+            i=int(match[1])-1
+            return match[0] if 0<=i<len(pictures) and (pictures[i] in (_WILLIAMS_COSTUME_MASTER,_WILLIAMS_FACE_MASTER) or draft.get('manual_slots',{}).get(pictures[i],'').startswith('Chief Williams — ')) else ''
+        draft['prompt']=re.sub(r'\nCHIEF WILLIAMS — WARDROBE PRIORITY: @Image(\d+) is solely the face identity of Chief Williams [^\n]*?Keep all other characters, voices, dialogue and action unchanged\.',current_note,draft['prompt'])
     locked=plan.get('action') in ('video','extend') or bool(plan.get('render_settings_locked'))
     if render_settings is not None:
         if plan.get('action') not in ('video','extend') or not isinstance(render_settings,dict) or set(render_settings)!={'model','seconds','resolution','ratio'}:
