@@ -82,5 +82,15 @@ BAYO:
             plan=handler.reply.call_args.args[0]['chat_reply']['proposal']
             assert plan['frame_source']=='Clip 15 - Take 1.mp4'
             assert len(plan['references'])==4 and plan['references'][-1].startswith('reference_boundary_scene_')
+        partial=dict(plan,references=plan['references'][:2],prompt=continuation)
+        partial.pop('frame_source')
+        repaired=s.proposal_item(p,partial)['proposal']
+        assert repaired['frame_source']=='Clip 15 - Take 1.mp4' and len(repaired['references'])==4
+        edited=s.edited_proposal(p,repaired,{})
+        assert edited['frame_source']==repaired['frame_source']
+        with patch.object(s,'edited_proposal',return_value=partial):
+            try:s.proposal_item(p,partial)
+            except ValueError as exc:assert 'both continuity images' in str(exc)
+            else:raise AssertionError('Incomplete review passed validation')
         submit.assert_not_called()
     print('Both Director modes passed')
