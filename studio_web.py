@@ -1096,6 +1096,22 @@ def project_portrait_owners(p,cast):
             if portrait_label_matches(display.get(n,'') or n,alias) or portrait_label_matches(n,alias):link(n,alias)
     return owners
 
+def verified_face(p,alias,lock):
+    """Repair a broken pointer only when one project identity is unambiguous."""
+    face=lock.get('face')
+    if not face:return None
+    try:
+        if target(p,face).stat().st_size:return face
+    except (ValueError,OSError):pass
+    matches=[]
+    for n,owners in project_portrait_owners(p,[alias]).items():
+        if set(owners)!={alias.casefold()} or n==lock.get('body') or Path(n).suffix.lower() not in e.IMAGE or n.lower().startswith('reference_boundary_'):continue
+        try:
+            if target(p,n).stat().st_size:matches.append(n)
+        except (ValueError,OSError):pass
+    if len(matches)==1:return matches[0]
+    raise ValueError(f'The saved face for {alias} is unavailable. Found {len(matches)} possible replacements in this project.')
+
 def required_scene_assets(p,text,refs,repair=False):
     """Resolve each named role independently. Never count a scene still as a portrait."""
     result=list(dict.fromkeys(refs))
@@ -1107,7 +1123,7 @@ def required_scene_assets(p,text,refs,repair=False):
         for character in names:
             key=character.casefold()
             group=next((v for a,v in aliases.items() if a.casefold()==key and isinstance(v,list)),[])
-            face=next((v.get('face') for a,v in locks.items() if a.casefold()==key and isinstance(v,dict)),None)
+            face=next((verified_face(p,a,v) for a,v in locks.items() if a.casefold()==key and isinstance(v,dict)),None)
             valid=[]
             for n in ([face] if face else group):
                 if not isinstance(n,str) or Path(n).suffix.lower() not in types or n.startswith('reference_boundary_'):continue
@@ -2041,6 +2057,7 @@ def apply_physique_locks(p,text,refs,prompt):
     # are authoritative even when the planner selected a different cast sheet.
     for alias,lock in physique_locks(p).items():
         if not re.search(r'(?<!\w)'+re.escape(alias)+r'(?!\w)',text,re.I):continue
+        lock=dict(lock,face=verified_face(p,alias,lock))
         for role in ('face','body'):
             n=target(p,lock[role]).name
             if n not in refs:refs.append(n)
@@ -6246,6 +6263,15 @@ class Handler(BaseHTTPRequestHandler):
             item={'role':'assistant','text':answer[:11600]+'\n\nProduction is still running; this reply does not change its queue or submit media.'}
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+        if (mode=='director' and b.get('director_version')==2 and len(command)<=12000
+                and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
+                and len(script_headings(command))<2 and not automation_resume_command(b)
+                and not (voice_request(command) or frame_request(command) or inventory_request(command)
+                         or production_status_request(command) or take_audit_number(command) or director_auto_intent(command)
+                         or all_saved_join_request(command) or all_approved_join_request(command) or numbered_join_request(command))
+                and not re.match(r'(?i)^\s*(?:please )?(?:i )?(?:approve[d]?|reject|register|mark as approved)\b',command)):
+            import director_v2
+            return self.reply(director_v2.handle(sys.modules[__name__],p,command,names))
         if mode=='director' and not names and not any(b.get(k) for k in ('reply_only','attachments_only','production_mode','creative_workflow')) and re.fullmatch(r'\s*(?:please\s+)?(?:i\s+)?approve\s+all\s+(?:the\s+)?single\s+takes(?:\s+please)?[.!]?\s*',command,re.I):
             with LOCK:
                 if p.name in ACTIVE:raise ValueError('Wait for the current production workflow.')
