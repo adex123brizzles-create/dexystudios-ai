@@ -1,0 +1,41 @@
+"""Run from repo root. Test only a disposable proposal and local image files."""
+import os,sys,tempfile,wave,json
+from pathlib import Path
+from unittest.mock import patch,MagicMock
+from PIL import Image
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+with tempfile.TemporaryDirectory() as root:
+    os.environ['DEXY_DATA_DIR']=root
+    with patch.dict(sys.modules,{k:MagicMock() for k in ['autopublisher','autofilm','film_editor','movie_intelligence']}):
+        import studio_web as s
+    p=Path(root)/'Yhe uninvited husband'
+    (p/'Media').mkdir(parents=True)
+    (p/'Voices').mkdir()
+    with wave.open(str(p/'Voices'/'Richard.wav'),'wb') as a:
+        a.setparams((1,2,16000,0,'NONE','NONE'))
+        a.writeframes(bytes(96000))
+    face=s._WILLIAMS_FACE_MASTER
+    outfit=s._WILLIAMS_COSTUME_MASTER
+    for f in [face,outfit,'Richard.png','reference_boundary_scene_old.jpg','phone.png','new.jpg','extra.jpg','Nicole.png']:
+        Image.new('RGB',(480,480),'gray').save(p/'Media'/f)
+    (p/'director_memory.json').write_text(json.dumps({'Richard':['Richard.png','Richard.wav'],'Chief Williams':[face],'Nicole':['Nicole.png']}))
+    script='CLIP 7\nRichard and Chief Williams in the study.\n2 image references — Richard and Chief Williams.\n1 voice reference — Richard.'
+    refs=['Richard.png',face,'reference_boundary_scene_old.jpg','Richard.wav']
+    plan=s.clean_director(p,dict(action='video',model='seedance-2.5',resolution='480p',seconds=30,ratio='16:9',references=refs,prompt=script),[],script)
+    extra=s.add_proposal_references(p,plan,dict(files=[outfit,'extra.jpg']))
+    assert extra['references']==refs+[outfit,'extra.jpg']
+    def replace(plan,pos,name):
+        return s.replace_proposal_reference(p,plan,dict(file=plan['references'][pos-1],label='@Image '+str(pos),replacement=name))
+    updated=replace(extra,1,'phone.png')
+    updated=replace(updated,2,'new.jpg')
+    reopened=s.edited_proposal(p,updated,{})
+    assert reopened['references']==['phone.png','new.jpg',*refs[2:],outfit,'extra.jpg']
+    assert reopened['prompt']==plan['prompt']
+    assert '@Image 1 — Richard' in s.proposal_prompt(reopened)
+    assert '@Image 2 — Chief Williams' in s.proposal_prompt(reopened)
+    assert len(reopened['prompt'].split('WARDROBE PRIORITY'))<=2
+    try:replace(plan,1,'Nicole.png')
+    except ValueError:pass
+    else:raise AssertionError('Conflicting character accepted')
+    assert plan['references']==refs
+    print('Clip 7 multi-add, replacements, revalidation, conflicting roles and originals passed')
