@@ -906,6 +906,8 @@ def provider_usage(response):
 def production_snapshot(plan, refs, submitted_prompt):
     out={k:plan[k] for k in TAKE_FIELDS if k in plan}
     out.update(references=list(refs),prompt=plan['prompt'],submitted_prompt=submitted_prompt,images=[])
+    for key in ('clip_number','guide_edits','manual_slots','required_voice_files','director2_images_only'):
+        if key in plan:out[key]=plan[key]
     if isinstance(plan.get('image_roles'),dict):
         out['image_roles']={n:role for n,role in plan['image_roles'].items() if n in refs and isinstance(role,str)}
     if isinstance(plan.get('voice_aliases'),dict):out['voice_aliases']={n:a for n,a in plan['voice_aliases'].items() if n in refs and isinstance(a,str)}
@@ -4485,6 +4487,25 @@ def add_proposal_references(p,plan,b):
     result['message']='Added '+str(len(added))+' reference(s) to this proposal only. Review their roles, prompt and estimate before approving. No media submitted.'
     return result
 
+def recreate_failed_review(p,b):
+    require_project_identity(p,b)
+    if p.name in ACTIVE or p.name in CHAT_ACTIVE:raise ValueError('Wait for the current project request to finish.')
+    tid=b.get('task')
+    jobs=records(p)
+    if not isinstance(tid,str) or tid not in jobs:raise ValueError('This attempt is not in this project.')
+    row=jobs[tid]
+    if row.get('deleted_output') or row.get('saved') or row.get('extension'):
+        raise ValueError('This attempt already has an output. Check Takes first.')
+    saved=recovered_take_plans(p,jobs).get(tid)
+    if not saved or saved.get('action') not in ('extend','video') or not saved.get('prompt'):
+        raise ValueError('No complete saved settings for this attempt. Open its original proposal to edit it.')
+    plan=dict(saved)
+    if row.get('clip_number'):plan['clip_number']=row['clip_number']
+    if plan.get('image_roles'):plan['guide_edits']=dict(plan['image_roles'])
+    result=copy_proposal_for_edit(p,[dict(proposal=plan)],dict(index=0,replace_review=b.get('replace_review')))
+    result['message']='Recreated the selected attempt for review. Check the settings and references before approving. No render started.'
+    return result
+
 def copy_proposal_for_edit(p,history,b):
     index=b.get('index')
     if type(index) is not int or not 0<=index<len(history):raise ValueError('Select a saved proposal.')
@@ -7033,6 +7054,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('A current production proposal already exists. Refresh the project.')
                     result=edited_proposal(p,history[index]['proposal'],{})
                     result['message']='Saved proposal reopened. Review the render settings and cost before generating.'
+                    append(p,proposal_item(p,result));return self.reply({'ok':True})
+                if u.path=='/studio-api/recreate-failed-review':
+                    result=recreate_failed_review(p,b)
                     append(p,proposal_item(p,result));return self.reply({'ok':True})
                 if u.path=='/studio-api/copy-proposal-for-edit':
                     if p.name in ACTIVE:raise ValueError('Pause or end the active production before creating a new proposal.')
