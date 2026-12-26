@@ -55,3 +55,15 @@ with tempfile.TemporaryDirectory() as root:
         except ValueError:pass
         else:raise AssertionError('Invalid assignment accepted')
     print('Manual descriptions, exact prompt, approval and invalid inputs passed')
+
+    snapshot=s.production_snapshot(approved,approved['references'],s.proposal_prompt(approved))
+    jobs={'failed-7':dict(production=snapshot,clip_number=7),'saved':dict(saved='a.mp4')}
+    with patch.object(s,'records',return_value=jobs):
+        review=s.recreate_failed_review(p,dict(task='failed-7',replace_review=True))
+        assert review['clip_number']==7
+        for key in ('prompt','references','image_roles'):
+            assert review[key]==approved[key],key
+        for task in ('saved','missing'):
+            try:s.recreate_failed_review(p,dict(task=task,replace_review=True))
+            except ValueError:pass
+            else:raise AssertionError(task)
