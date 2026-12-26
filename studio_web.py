@@ -2148,6 +2148,84 @@ def frame_views_review(p,draft,source):
     result['message']=f'Added the ending still and setting reference from {source}. No video attached. Review both images before approval.'
     return proposal_item(p,result)
 
+def clip_review(p,command,names):
+    """Prepare a pasted single scene locally, before conversational planning."""
+    def valid_review_asset(p,f):
+        try:return bool(target(p,f).stat().st_size)
+        except (ValueError,OSError):return False
+    text=command
+    reload=re.fullmatch(r'(?i)(?:please\s+)?(?:load|reload|open|reopen|prepare|render|generate|recreate|retry|show)\s+(?:the\s+)?(?:review for |proposal for )?clip\s*#?(\d+)(?:\s+(?:for review|again|now|for rendering))?[.! ]*',command)
+    if reload:
+        for m in reversed(e.read_chat(p)):
+            if m.get('role')!='user':continue
+            candidate=m.get('text','')
+            if prompt_clip_number(candidate)==int(reload[1]) and re.search(r'(?im)^\s*\d+\s*seconds?\s*\|',candidate):
+                text=candidate
+                names=names or m.get('attachments',[])
+                break
+    if len(text)>12000 or len(script_headings(text))>1:return
+    direct=re.match(r'(?i)^(?:please\s+)?(?:render|generate|create|prepare)\s+(?:a |the )?clip\s*#?(\d+)\b',text)
+    if direct and not extension_intent(text) and not frame_origin(text) and not re.search(r'(?i)\bclip\s*#?\d+',text[direct.end():]):
+        duration=re.search(r'(?i)\b(\d+)\s*(?:seconds?|secs?|s)\b',text)
+        quality=re.search(r'(?i)\b\d+p\b',text)
+        ratio=re.search(r'\b\d+:\d+\b',text)
+        model=re.search(r'(?i)Seedance[ -](2\.\d+)',text)
+        return dict(role='assistant',text=f'Clip {direct[1]}',production_draft=dict(
+            action='video',input_mode='reference',model='seedance-'+(model[1] if model else '2.5'),
+            seconds=int(duration[1]) if duration else 30,resolution=quality[0].lower() if quality else '480p',
+            ratio=ratio[0] if ratio else '16:9',clip_number=int(direct[1]),prompt=text,
+            references=[f for f in names if isinstance(f,str) and valid_review_asset(p,f)]))
+    headers=list(re.finditer(r'(?im)^[ \t#*>🎬]*(?:[^\n]*?[—–-][ \t]+)?clip[ \t]*#?(\d{1,4})\b',text))
+    if len(headers)!=1:return
+    header=headers[0]
+    if re.search(r'(?i)\b(?:review only|explain|estimate|cost|calculate|rewrite|critique|how much|do not|don.t|analyse|analyze|translate|summarize)\b|\?',text[:header.start()]):return
+    settings=re.search(r'(?im)^\s*(\d+)\s*(?:seconds?|s)\s*\|\s*Seedance[ -](2\.\d+)\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',text)
+    if not settings:return
+    new=new_scene_header(text) or bool(re.search(r'(?i)\[new(?: scene)?\]',header[0]+text[header.end():].split('\n')[0]))
+    frames=not new and frame_origin(text)
+    if not new and not frames and (extension_intent(text) or re.search(r'(?im)^\s*(?:generation.*extension|\[extend\])',text)):return
+    if not new and not frames and not re.search(r'(?im)^\s*(?:wardrobe|location|dialogue|action|\d+\s*[–-]\s*\d+\s*sec)',text):return
+    n=int(header[1])
+    refs=[f for f in names if isinstance(f,str) and Path(f).suffix.lower() in e.IMAGE|{'.wav'} and valid_review_asset(p,f)]
+    if not new and not frames:
+        refs.extend(f for f in names if isinstance(f,str) and Path(f).suffix.lower() in e.VIDEO and valid_review_asset(p,f))
+    only=bool(re.search(r'(?im)^\s*(?:use )?(?:images only|no (?:audio|voice) references?)\b',text))
+    roles=re.findall(r'(?m)^[ \t]*([A-Z][A-Z .-]{1,35}?)[ \t]*(?:[—–]|(?:\([^\n)]*\))?:[ \t]*\n?[ \t]*["“])',text)
+    cast={r.strip().casefold() for r in roles}
+    for alias,items in memory(p).items():
+        if not isinstance(items,list) or alias.casefold() not in cast:continue
+        for types in (e.IMAGE,{'.wav'}):
+            choices=[f for f in items if isinstance(f,str) and Path(f).suffix.lower() in types and valid_review_asset(p,f)]
+            if len(choices)==1 and choices[0] not in refs:refs.append(choices[0])
+    if not only:
+        declared=re.search(r'(?im)^[ \t]*(?:automatically )?(?:retrieve|use|load) (?:the )?(?:established |saved |approved )?(?:character )?(?:portraits|images) and voices (?:for|of) ([^.\n]+)',text)
+        if declared:
+            for name in re.split(r'(?i),\s*(?:and )?|\s+(?:and|&)\s+',declared[1]):
+                cast.add(name.strip().casefold())
+        for person in sorted(cast):
+            for kind in ('image','voice'):
+                try:refs=required_scene_assets(p,f'1 {kind} reference — {person}',refs,repair=True)
+                except ValueError:pass
+    if only:refs=[f for f in refs if not f.lower().endswith('.wav')]
+    plan=dict(action='video',input_mode='reference',model='seedance-'+settings[2],seconds=int(settings[1]),
+              resolution=settings[3].lower(),ratio=settings[4],clip_number=n,prompt=text,references=list(dict.fromkeys(refs)),
+              speakers=list(cast),message=f'Clip {n}')
+    try:
+        if frames:
+            item=frame_script_review(p,text,plan['references'])
+            if not item:raise ValueError('Choose a continuity source.')
+            if item.get('waiting_frame_task'):return item
+        else:
+            checked=clean_director(p,plan,[],text,auto_voice=not only)
+            if checked.get('action')!='video':raise ValueError(checked.get('message','Check the settings.'))
+            item=proposal_item(p,checked)
+        item['text']=f'Clip {n}'
+        return item
+    except (ValueError,OSError,RuntimeError) as exc:
+        # Never issue an approval token for an incomplete or invalid plan.
+        plan['issue']=str(exc)[:300]
+        return dict(role='assistant',text=f'Clip {n}',production_draft=plan)
+
 def new_scene_review(p,command,names):
     """Prepare a supplied, numbered new scene without looking for an output video."""
     headers=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d{1,4})\b',command))
@@ -6784,6 +6862,15 @@ class Handler(BaseHTTPRequestHandler):
             item={'role':'assistant','text':answer[:11600]+'\n\nProduction is still running; this reply does not change its queue or submit media.'}
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+        if (mode=='director' and not any(b.get(k) for k in ('reply_only','attachments_only','reference_roles','creative_workflow'))
+                and ('seedance' in command.lower() or not b.get('production_mode') and re.match(r'(?i)^(?:please +)?(?:render|generate|create|prepare) +(?:a |the )?clip *#?\d+\b',command) or not b.get('production_mode') and re.fullmatch(r'(?i)(?:please )?(?:load|reload|open|reopen|prepare|render|generate|recreate|retry|show) +(?:the )?(?:review for |proposal for )?clip *#?\d+(?: +(?:for review|again|now|for rendering))?[.! ]*',command))):
+            item=clip_review(p,command,names)
+            if item:
+                with LOCK:
+                    append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                    waiting=item.get('waiting_frame_task')
+                    if waiting and saved_clip(p,waiting,records(p).get(waiting,{})):resume_frame_review(p,waiting)
+                return self.reply({'ok':True,'chat_reply':item})
         if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
                 and new_scene_header(command)):
             item=new_scene_review(p,command,names)
