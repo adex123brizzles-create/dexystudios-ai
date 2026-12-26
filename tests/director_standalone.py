@@ -25,6 +25,8 @@ RICHARD: "Ah! Guy, you scared me!"
 old=dict(action='extend',source='Clip 3 - Take 2.mp4',seconds=30,clip_number=4,ratio='16:9',resolution='720p',model='seedance-2.6',references=['missing.png','Richard.png','Richard.wav','Dexy.wav','reference_boundary_scene_old.jpg'])
 history=[dict(role='user',text=script),dict(role='assistant',text='review',approved_proposal=old)]
 e.read_chat=lambda p:history
+jobs_for_test={}
+records=lambda p:jobs_for_test
 clip_jobs=lambda p:{}
 _CLIP_NUMBER=r'\d+(?!\w)'
 require_project_identity=append_chat_items=lambda *a:None
@@ -174,6 +176,15 @@ with tempfile.TemporaryDirectory() as d:
     assert '@Image 1 — Dexy' in mapped and '@Image 2 — Richard' in mapped
     history.pop()
     (p/'director_memory.json').write_text('{}')
+    jobs_for_test['clip5']=dict(saved='Clip 5.mp4',submission_receipt=dict(image_count=2,
+        reference_files={'images':[rich,opaque]},submitted_prompt='Scene\n[Director reference guide]\n@Image 1 — Richard — face identity only.\n@Image 2 — Dexy — preserve this subject’s appearance.\n[/Director reference guide]'))
+    assert required_scene_assets(p,ext_script,[],repair=True)==[opaque,rich]
+    jobs_for_test['clip5']['submission_receipt']['image_count']=3
+    try:required_scene_assets(p,ext_script,[],repair=True)
+    except ValueError as ex:assert 'Dexy portrait' in str(ex)
+    else:raise AssertionError('Mismatched receipt accepted')
+    jobs_for_test.clear()
+    print('Saved Clip 5 receipt, reversed image order and rejected mismatched count passed.')
     (p/'Media'/opaque).rename(p/'Media'/'stored.png')
     print('Approved image roles and labelled portrait recovery passed.')
     duplicate=p/'Media'/'Dexy_portrait.png'

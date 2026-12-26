@@ -906,6 +906,8 @@ def provider_usage(response):
 def production_snapshot(plan, refs, submitted_prompt):
     out={k:plan[k] for k in TAKE_FIELDS if k in plan}
     out.update(references=list(refs),prompt=plan['prompt'],submitted_prompt=submitted_prompt,images=[])
+    if isinstance(plan.get('image_roles'),dict):
+        out['image_roles']={n:role for n,role in plan['image_roles'].items() if n in refs and isinstance(role,str)}
     if isinstance(plan.get('voice_aliases'),dict):out['voice_aliases']={n:a for n,a in plan['voice_aliases'].items() if n in refs and isinstance(a,str)}
     if plan.get('retake_of'):out['retake_of']=plan['retake_of']
     if plan.get('correction'):out['correction']=plan['correction']
@@ -1059,15 +1061,31 @@ def project_portrait_owners(p,cast):
                 locked.add(lock.get(k));link(lock.get(k),alias)
     # Approved proposals can identify opaque asset IDs after a lost memory link.
     prior={}
-    for msg in e.read_chat(p):
-        if not isinstance(msg,dict) or msg.get('role')!='assistant':continue
-        plan=msg.get('approved_proposal')
-        if not isinstance(plan,dict) or not isinstance(plan.get('image_roles'),dict):continue
+    def record_role(n,role):
+        if not isinstance(n,str) or not isinstance(role,str):return
+        alias,_,purpose=role.partition(' — ')
+        if purpose.startswith(('face identity only','face only','face and body proportions','preserve this subject')):
+            prior.setdefault(n,set()).add(alias)
+    def from_plan(plan):
+        if not isinstance(plan,dict) or not isinstance(plan.get('image_roles'),dict):return
         for n,role in plan['image_roles'].items():
-            if not isinstance(role,str) or n not in (plan.get('references') or []):continue
-            alias,_,purpose=role.partition(' — ')
-            if purpose.startswith(('face identity only','face only','face and body proportions','preserve this subject')):
-                prior.setdefault(n,set()).add(alias)
+            if n in (plan.get('references') or []):record_role(n,role)
+    for msg in e.read_chat(p):
+        if isinstance(msg,dict) and msg.get('role')=='assistant':from_plan(msg.get('approved_proposal'))
+    # Recover only a provider slot with an explicit identity in the final generated guide.
+    # Do not infer identity from cast order or use a scene sheet as an actor.
+    for job in records(p).values():
+        if job.get('deleted_output') or job.get('status') in ('failed','cancelled','error','rejected'):continue
+        from_plan(job.get('production'))
+        receipt=job.get('submission_receipt')
+        if not isinstance(receipt,dict) or not isinstance(receipt.get('reference_files'),dict):continue
+        images=receipt['reference_files'].get('images')
+        if not isinstance(images,list) or not images or receipt.get('image_count')!=len(images):continue
+        _,marker,tail=str(receipt.get('submitted_prompt','')).rpartition('\n[Director reference guide]\n')
+        if not marker or not tail.endswith('\n[/Director reference guide]'):continue
+        pairs=re.findall(r'(?m)^@Image (\d{1,2}) — ([^\n]+)$',tail)
+        if [int(i) for i,_ in pairs]!=list(range(1,len(images)+1)):continue
+        for n,(_,role) in zip(images,pairs):record_role(n,role)
     root=p/'Media'
     for path in root.iterdir() if root.is_dir() and not root.is_symlink() else ():
         n=path.name
@@ -6459,7 +6477,11 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError,RuntimeError,OSError,e.requests.RequestException) as ex:
                     # Preserve both media roles and the script if external voice
                     # analysis or proposal validation fails. A retry is safe.
-                    item={'role':'assistant','text':'I selected the extension and voice sources but could not prepare the proposal: '+error_text(ex)+'. The roles and scene are saved; no video generation started. Tell me to retry.','voice_extension':dict(roles,scene_prompt=actual_scene or original_command)}
+                    detail=error_text(ex)
+                    if 'Please link or select the project references' in detail:
+                        detail='Kept '+str(roles.get('extension_source') or 'the source')+' and the saved scene. '+detail+' In this project, label the correct picture with the character’s name, then retry.'
+                    else:detail+=' The roles and scene are saved. No generation started.'
+                    item={'role':'assistant','text':detail,'voice_extension':dict(roles,scene_prompt=actual_scene or original_command)}
                 append_chat_items(p,[{'role':'user','text':original_command,'attachments':resolved_names},item]);return self.reply({'ok':True,'keep_references':bool(item.get('voice_extension'))})
             if not cfg and re.fullmatch(r'\s*(?:please\s+)?(?:continue|resume|carry on)(?:\s+(?:the |my |this )?(?:work|project|production|filming|movie|scene|clip))?\s*[.!]?\s*',command,re.I):
                 index=project_script_index(h)['clips'];jobs=clip_jobs(p)
