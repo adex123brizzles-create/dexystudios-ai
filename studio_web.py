@@ -1874,8 +1874,45 @@ def _calc_duration(n):
     seconds=int(n.to_integral_value(rounding=ROUND_FLOOR));h,rem=divmod(seconds,3600);m,s=divmod(rem,60)
     return (f'{h}h ' if h else '')+(f'{m}m ' if m or h else '')+f'{s}s'
 
+def frame_script_review(p,command,names):
+    """Continue a numbered scene with a local still, retaining character references."""
+    headings=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d+)\b',command))
+    if len(headings)!=1 or not re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+(\d+)\b',command):return
+    if re.search(r'(?i)\b(?:estimate|calculate|how much|review only|critique|rewrite|do not prepare)\b',command[:headings[0].start()]):return
+    source=int(re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+(\d+)\b',command)[1])
+    number=clip_int(headings[0][1])
+    settings=re.search(r'(?im)^\s*(\d+)\s*seconds?\s*\|\s*Seedance[ -](2\.[56])\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',command)
+    if not settings or source+1!=number:return
+    last,row,_=director_auto_last(p)
+    if not last or last['clip_number']!=source:
+        raise ValueError(f'Clip {source} is not the latest usable clip. Select its intended take for frame continuity.')
+    prior=row.get('production') or row
+    refs=list(dict.fromkeys(n for n in [*names,*prior.get('references',[])]
+        if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
+    base=dict(action='video',input_mode='reference',model='seedance-'+settings[2],seconds=int(settings[1]),
+        resolution=settings[3].lower(),ratio=settings[4],clip_number=number,prompt=command,references=refs,
+        same_scene_continuation=True,continuity_source=last['file'],
+        message=f'Clip {number} uses the ending still from {last["file"]} for continuity. No video attached.')
+    plan=clean_director(p,base,[],command,manual_slots=prior.get('manual_slots',{}))
+    if not plan.get('boundary_reference'):
+        raise ValueError(f'Could not attach the ending still of Clip {source}. Check the saved video and available image slots.')
+    edits=prior.get('guide_edits') or prior.get('image_roles') or {}
+    kept={n:v for n,v in edits.items() if n in plan.get('image_roles',{})}
+    if kept:
+        plan['guide_edits']=kept
+        plan['image_roles'].update(kept)
+        if len(proposal_prompt(plan))>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[plan['model']]['prompt_max']):
+            raise ValueError('Shorten image descriptions to fit the clip prompt.')
+    return proposal_item(p,plan)
+
+
 def production_calculator(command,history=(),chosen=()):
     q=command.lower().replace('–','-').replace('—','-').strip()
+    # Distinguish the user's request from staged speech in a single scene.
+    heading=re.search(r'(?im)\b(?:clip|scene|shot)\s*#?\d+\b',q)
+    staged=re.search(r'(?im)^[ \t]*(?:\d+(?::\d+)?\s*-\s*\d+(?::\d+)?\s*(?:s|sec|seconds?)\b|(?:wardrobe|dialogue|cinematography)\s*:)',q)
+    if heading and staged and not re.search(r'\b(?:estimate|calculate|how much|budget|pricing|cost)\b',q[:heading.start()]):return None
+    q=re.sub(r'"[^"]*"|“[^”]*”',' ',q)
     # Never turn an explicit script/scene instruction into a calculator response.
     if re.match(r'^\s*(?:please\s+)?(?:write|draft|script|make|create|generate|render|extend|animate|produce)\b',q) and not re.search(r'\b(?:estimate|calculate|how much|how many|cost of|budget for)\b',q):return None
     if re.search(r'\b(?:wallet|balance|credits? left|money left)\b',q) and re.search(r'\b(?:what|how much|check|show|remaining|available|left|balance)\b',q) and not re.search(r'\b(?:video|movie|clip|seconds?|minutes?|hours?|generate|cost per)\b',q):
@@ -6332,6 +6369,12 @@ class Handler(BaseHTTPRequestHandler):
             item={'role':'assistant','text':answer[:11600]+'\n\nProduction is still running; this reply does not change its queue or submit media.'}
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'keep_references':True})
+        if (mode=='director' and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
+                and re.search(r'(?im)^[ \t]*frame extension from clip\b',command)):
+            item=frame_script_review(p,command,names)
+            if item:
+                append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                return self.reply({'ok':True,'chat_reply':item})
         if (mode=='director' and b.get('director_version')==2 and len(command)<=12000
                 and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
                 and len(script_headings(command))<2 and not automation_resume_command(b)
