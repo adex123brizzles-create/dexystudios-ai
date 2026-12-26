@@ -679,6 +679,9 @@ def prompt_clip_number(text):
     if not isinstance(text,str):return None
     # Recognise headings and explicit generation requests, not casual mentions of source clips.
     pattern=r'(?im)^[ \t#*>🎬-]*(?:\[(?:NEW(?: SCENE)?|EXTEND)(?:\][ \t]*|[ \t]+))?(?:(?:please\s+)?(?:can you\s+|could you\s+)?(?:prepare|generate|create|render|produce|make)\s+(?:the\s+)?)?(?:scene\s+\d+\s*[,/:\-–—]\s*)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')'
+    # A film title may precede the output heading. Exclude source directions.
+    text=re.sub(r'(?im)^[ \t#*🎬]*([^\n]{1,120}?)[ \t]+[—–-][ \t]+(?=clip[ \t]+#?\d+\b)',
+                lambda m:m[0] if re.search(r'\b(?:clip|source|extend|extension|from|take|reference|previous|continue|use|based on)\b',m[1],re.I) else '',text)
     values=set()
     for match in re.finditer(pattern,text):
         n=clip_int(match[1]);rest=text[match.end():].split('\n',1)[0]
@@ -2071,7 +2074,42 @@ def new_scene_review(p,command,names):
               speakers=cast,message=f'Clip {number} is ready for review as a new scene. No previous video or setting attached.')
     return proposal_item(p,clean_director(p,plan,[],command))
 
-def frame_script_review(p,command,names):
+def waiting_frame_source(p,source):
+    jobs=clip_jobs(p)
+    candidates=[(row.get('submitted_at') or 0,i,tid,row) for i,(tid,row) in enumerate(jobs.items())
+                if clip_job_number(row)==source and not row.get('deleted_output')
+                and row.get('review_status') not in ('rejected','superseded')]
+    if not candidates:return
+    _,_,tid,row=max(candidates)
+    if saved_clip(p,tid,row) or row.get('saved') or row.get('extension'):return
+    if str(row.get('status','')).lower() in ('expired','failed','error','cancelled','canceled','rejected'):return
+    if not KEYS.get('argo'):return
+    try:state=str(e.status(KEYS['argo'],tid).get('status','')).lower()
+    except Exception:return
+    if state in ('done','queued','processing','running','pending','in_progress','generating','submitted','rendering'):return tid
+
+def resume_frame_review(p,tid):
+    # Only the still-current instruction may create a review. Never submit media here.
+    with LOCK:
+        history=e.read_chat(p)
+        for i in range(len(history)-1,-1,-1):
+            entry=history[i]
+            if entry.get('role')=='user' or entry.get('proposal') or entry.get('resumed_frame_task'):return
+            if not entry.get('waiting_frame_task'):continue
+            if entry['waiting_frame_task']!=tid or i==0:return
+            user=history[i-1]
+            if user.get('role')!='user':return
+            try:
+                item=frame_script_review(p,user['text'],user.get('attachments',[]),saved_task=tid)
+                if not item:return
+                approve_on_advance(p,[user,item])
+            except Exception as ex:
+                item=dict(role='assistant',text='Source saved. Could not prepare the next review: '+error_text(ex))
+            item['resumed_frame_task']=tid
+            append(p,item)
+            return
+
+def frame_script_review(p,command,names,saved_task=None):
     """Continue a numbered scene with a local still, retaining character references."""
     headings=list(re.finditer(r'(?im)^(?:[^\n]*?[—–-][ \t]+)?[ \t]*clip[ \t]+(\d+)\b',command))
     if len(headings)!=1 or not re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+(\d+)\b',command):return
@@ -2081,7 +2119,15 @@ def frame_script_review(p,command,names):
     settings=re.search(r'(?im)^\s*(\d+)\s*seconds?\s*\|\s*Seedance[ -](2\.[56])\s*\|\s*(\d+p)\s*\|\s*(\d+:\d+)',command)
     if not settings or source+1!=number:return
     specified=re.search(r'(?im)^[ \t]*frame extension from clip[ \t]+\d+[ \t,–—-]+take[ \t]+(\d+)\b',command)
-    last,row=latest_saved_take(p,source,int(specified[1]) if specified else None)
+    filename=None
+    if saved_task:
+        filename=saved_clip(p,saved_task,clip_jobs(p).get(saved_task,{}))
+        if not filename:raise ValueError('The selected source is no longer saved.')
+    elif not specified:
+        waiting=waiting_frame_source(p,source)
+        if waiting:
+            return dict(role='assistant',waiting_frame_task=waiting,text=f'Clip {source} is still rendering or saving. I kept Clip {number} and will prepare its review when Clip {source} saves. No need to resend.')
+    last,row=latest_saved_take(p,source,int(specified[1]) if specified else None,filename=filename)
     prior=row.get('production') or row
     refs=list(dict.fromkeys(n for n in [*names,*prior.get('references',[])]
         if Path(n).suffix.lower() in e.IMAGE|{'.wav'} and not n.startswith('reference_boundary_')))
@@ -6609,7 +6655,10 @@ class Handler(BaseHTTPRequestHandler):
                 and re.search(r'(?im)^[ \t]*frame extension from clip\b',command)):
             item=frame_script_review(p,command,names)
             if item:
-                append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                with LOCK:
+                    append_chat_items(p,[dict(role='user',text=command,attachments=names),item])
+                    waiting=item.get('waiting_frame_task')
+                    if waiting and saved_clip(p,waiting,records(p).get(waiting,{})):resume_frame_review(p,waiting)
                 return self.reply({'ok':True,'chat_reply':item})
         if (mode=='director' and b.get('director_version')==2 and len(command)<=12000
                 and not any(b.get(k) for k in ('reply_only','production_mode','creative_workflow','attachments_only','reference_roles'))
@@ -7490,6 +7539,7 @@ class Handler(BaseHTTPRequestHandler):
                     with (p/('extensions.jsonl' if prefix=='extension_' else 'jobs.jsonl')).open('a',encoding='utf-8') as f:
                         f.write(json.dumps(row)+'\n');f.flush();os.fsync(f.fileno())
                     append(p,{'role':'assistant','text':(f'Clip {number} saved.' if number else 'Video saved.')+(' Ending joined locally as a new take. Original preserved.' if edit else ' Original quality retained.'),'task_id':tid,**row})
+                    resume_frame_review(p,tid)
                     return self.reply({'name':dest.name})
                 return self.reply({'error':'Not found'},404)
         except PermissionError as ex:self.reply({'error':error_text(ex)},403)
