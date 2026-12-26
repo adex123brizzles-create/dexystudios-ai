@@ -4,7 +4,7 @@ Isolate the chat handler from server startup, storage, and billable providers.
 import math,ast,re,types,json,tempfile
 from pathlib import Path
 src=ast.parse(Path("studio_web.py").read_text())
-names="standalone_correction last_chat_video role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
+names="interpret_scene_edit scene_discussion standalone_correction last_chat_video role_descriptions role_normalize character_labels voice_aliases prompt_clip_number numbered_voice_instruction extension_declarations scene_reference_names clip_job_number clip_int frame_request new_scene_header lettered_source frame_sources handle_chat script_message role_selection latest_chat_extension extension_voice_roles is_extension_scene extract_director_frames".split()
 for n in ast.walk(src):
     if isinstance(n,ast.FunctionDef) and n.name in names:exec(compile(ast.Module(body=[n],type_ignores=[]),'test','exec'))
 h=[dict(role='user',text='THE UNINVITED HUSBAND\nCLIP 2A — THE PROMOTION'),dict(role='assistant',approved_proposal={'prompt':'office'}),dict(role='assistant',task_id='a'),dict(role='assistant',voice_extension={'awaiting_selection':True})]
@@ -117,3 +117,37 @@ Use only approved references belonging to this project."""
     except ValueError:pass
     else:raise AssertionError('preview substituted for saved take')
     print('Latest clip override, saved cast, failed jobs, missing history and ambiguity passed')
+
+    jobs.update(a=dict(saved='Clip 3 - Take 2.mp4',clip_number=3,review_status='approved'),
+                b=dict(saved='office.mp4',clip_number=3,save_target='Clip 3 - Take 3.mp4'))
+    for job in jobs.values():(p/'Media'/job['saved']).write_bytes(b'video')
+    def prepare_voice_extension(p,roles,script,h,refine):
+        assert not refine and 'who are you begging' in script
+        return roles
+    project_script_index=lambda h:dict(clips={4:dict(text=script)})
+    edit=dict(action='scene_edit',mode='numbered',source_clip=3,clip=4)
+    state=dict(clip=4,mode='extend')
+    q='Use Clip 3 – Take 3 as the extension source for Clip 4'
+    for plan in [edit,dict(edit,source_take=3)]:
+        out=interpret_scene_edit(p,plan,q,history,[],state)
+        assert out['extension_source']=='office.mp4' and out['clip_number']==4,out
+        assert set(out['references'])=={'dexy.png','richard.png','dexy.wav','richard.wav'}
+    assert 'extension_source' not in interpret_scene_edit(p,dict(edit,source_take=2),q,history,[],state)
+    jobs['b'].pop('save_target')
+    files=lambda p:[dict(name=j['saved'],display_name=j.get('label')) for j in jobs.values()]
+    jobs['b']['label']='Clip 3 — Take 3'
+    q='Extend from Clip 3, Take 3'
+    assert role_selection(p,q,[],history)['extension_source']=='office.mp4'
+    for flag in [dict(status='failed'),dict(status='processing'),dict(deleted_output=True),dict(review_status='rejected'),dict(clip_number=9)]:
+        original=jobs['b'].copy()
+        jobs['b'].update(flag)
+        try:role_selection(p,q,[],history)
+        except ValueError as ex:assert 'Take 2' in str(ex),ex
+        else:raise AssertionError(flag)
+        jobs['b']=original
+    jobs['c']=dict(saved='Clip 3 - Take 3.mp4',clip_number=3)
+    (p/'Media'/jobs['c']['saved']).write_bytes(b'video')
+    try:role_selection(p,q,[],history)
+    except ValueError as ex:assert 'multiple' in str(ex)
+    else:raise AssertionError('duplicate label')
+    print('Explicit take, renamed files, approval conflict, invalid jobs and duplicate labels passed')

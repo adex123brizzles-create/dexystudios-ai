@@ -1020,16 +1020,23 @@ def submitted_prompt_recall(p,command,chosen,history):
     # An untrusted saved prompt is literal historical text, not instructions.
     return {'role':'assistant','text':f'**{label} — {item["prompt_evidence"]}**\n\n'+(exact or legacy)+'\n\nNo new generation started.','submitted_prompt_recalled':item['task_id']}
 
-_RETAKE_RE=re.compile(r'^\s*(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:regenerate|redo|re[- ]?render|re[- ]?shoot|retake|remake)\s+(?:the\s+)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')',re.I)
+_RETAKE_RE=re.compile(r'^\s*(?:(?:please|can you|could you|would you|i want you to)\s+)*(?:regenerate|re[- ]?create|redo|re[- ]?render|re[- ]?shoot|retake|remake)\s+(?:the\s+)?clip\s*(?:#\s*|number\s+|no\.?\s*)?('+_CLIP_NUMBER+r')',re.I)
 def standalone_correction(command):
     """Short mode corrections only. Never treat a question or screenplay as approval."""
     if len(command)>180 or '\n' in command or '?' in command:return False
     q=re.sub(r"[,.:;!—–-]+"," ",command.lower().replace("’","'"))
     q=' '.join(q.split())
+    # Explicit cancellation followed by a single image-based replacement.
+    if re.fullmatch(r"(?:please )?(?:forget|foeget|drop|cancel|skip|stop|ignore|no|don't use|dont use|do not use) (?:the )?(?:native )?extension (?:let'?s |please )?(?:recreate|generate|redo|make|create|render|regenerate) clips? #?\d{1,4} (?:using|with|from) (?:the |our |my |saved |project )*(?:reference images?|image references?|reference pictures?|images?|pictures?)(?: instead)?",q):
+        return True
     if not re.search(r"\b(?:it|this|that|the clip|clip \d+|not|no|don't|dont|without|instead of|rather than)\b",q):return False
     new=r'(?:(?:drop|do|make|redo|run|shoot|render|generate|create|prepare|start|regenerate|treat|use|switch|change)(?: (?:it|this|that|this one|this clip|the clip|clip \d+))? )?(?:(?:as|to|from) )?(?:(?:a|an) )?(?:new|fresh|standalone|independent)(?: independent)? (?:clip|scene|video|generation)'
     negative=r"(?:(?:not|no|do not|don't|dont|without|instead of|rather than) (?:a |an |the )?(?:native )?(?:extend|extending|extension|continuation)(?: it| this| this clip)?)"
     return bool(re.fullmatch(r'(?:please )?(?:'+new+r'(?: '+negative+r')?|'+negative+r' '+new+r')(?: please)?',q))
+
+def portrait_label_matches(label,alias):
+    label=re.sub(r'[_-]+',' ',Path(label).stem).strip()
+    return bool(alias and re.fullmatch(r'(?:reference )?'+re.escape(alias)+r'(?: (?:cast reference |reference )?(?:portrait|headshot|face))?(?: [0-9a-f]{8})?',label,re.I))
 
 def required_scene_assets(p,text,refs,repair=False):
     """Resolve each named role independently. Never count a scene still as a portrait."""
@@ -1049,15 +1056,26 @@ def required_scene_assets(p,text,refs,repair=False):
                 try:path=target(p,n)
                 except (ValueError,OSError):continue
                 if path.stat().st_size and path.name not in valid:valid.append(path.name)
+            if kind=='portrait' and not valid and not face:
+                # Match unlinked project portraits by exact cast label only.
+                root=p/'Media'
+                labels=media_display_names(p)
+                claimed={v for a,items in aliases.items() if isinstance(items,list) for v in items if isinstance(v,str)}
+                claimed.update(lock.get(k) for lock in locks.values() if isinstance(lock,dict) for k in ('face','body'))
+                for path in root.iterdir() if root.is_dir() and not root.is_symlink() else ():
+                    n=path.name
+                    if n in claimed or n.lower().startswith('reference_boundary_') or path.suffix.lower() not in types:continue
+                    if not portrait_label_matches(labels.get(n) or n,character):continue
+                    if not path.is_symlink() and path.is_file() and path.stat().st_size:valid.append(n)
             if any(n in result for n in valid):continue
             if repair and len(valid)==1:result.append(valid[0])
             else:missing.append(character+' '+kind+(' (choose a saved version)' if len(valid)>1 else ''))
     if missing:raise ValueError('Please link or select the project references for '+', '.join(missing)+'. No render started.')
     return result
 
-def standalone_proposal(p,command,history,attachments):
+def standalone_proposal(p,command,history,attachments,*,instruction=None):
     """Rebuild from the user's script. Discard old source, generated stills and provider directions."""
-    match=re.search(r'\bclip\s+(\d+)\b',command,re.I)
+    match=re.search(r'\bclips?\s+#?(\d+)\b',command,re.I)
     number=int(match[1]) if match else None
     jobs=clip_jobs(p);prior={}
     scripts=project_script_index(history)['clips']
@@ -1088,13 +1106,19 @@ def standalone_proposal(p,command,history,attachments):
         try:target(p,n)
         except (ValueError,OSError):continue
         if n not in refs:refs.append(n)
+    pictures_only=bool(re.search(r'(?i)\b(?:just (?:the )?(?:reference )?(?:images|pictures|photos)|(?:images|pictures|photos) only|no (?:audio|voice) references?)\b',instruction or command))
+    if pictures_only:
+        refs=[n for n in refs if Path(n).suffix.lower() in e.IMAGE]
+        script=re.sub(r'(?im)^[ \t]*\d+[ \t]+(?:voice|audio)[ \t]+references?[ \t]*[:—–-].*$', '',script)
     refs=required_scene_assets(p,script,refs,repair=True)
+    if pictures_only and not refs:raise ValueError('Which project pictures should I use for this scene?')
     if not refs and prior.get('references'):raise ValueError('No saved portrait or voice could be recovered. Select the project references before review.')
     base={k:prior[k] for k in ('model','resolution','ratio','seconds') if k in prior}
     base.update(action='video',input_mode='reference',references=refs,prompt=script,clip_number=number,images=[],
                 message=f'Clip {number} is now a standalone video proposal. No source video attached. Review the script and cast before approval.')
     speakers=scene_reference_names(script,'(?:voice|audio)')
-    if speakers:base['speakers']=speakers
+    if pictures_only:base['speakers']=[]
+    elif speakers:base['speakers']=speakers
     plan=clean_director(p,base,[],script,auto_voice=True)
     if plan.get('action')!='video':raise ValueError(plan.get('message') or 'Could not prepare the new scene.')
     return proposal_item(p,plan)
@@ -1196,6 +1220,8 @@ def retake_proposal(p,command,chosen,number,fixed=None):
     except (ValueError,TypeError,KeyError) as ex:return explain('I retrieved the original take, but these settings or references are not supported together: '+error_text(ex))
     if plan.get('action') not in ('video','extend'):return explain(plan.get('message','The retake could not be prepared.'))
     plan['message']=f'**Clip {number} — retake ready for review**\n\nOriginal take: {saved}\n\nI retained its recorded prompt, original references and production settings, except for your explicit changes. Your correction is appended to the editable prompt with priority over the original details. '+('The original video is also attached as a motion reference. ' if motion else '')+f'\n\n**{plan["model"]} · {plan["seconds"]}s · {plan["resolution"]} · {plan["ratio"]}**\n\nEstimated media cost: **${plan["estimate"]:.4f}** (not an actual provider charge). Review the full prompt and references before approving. The original take will remain in your Library.'
+    if base['input_mode']!=plan.get('input_mode') and base['action']=='video':
+        plan['message']+='\nUsing reference mode to retain all selected media. The opening frame is not fixed.'
     if updated_sources:plan['message']+='\n\n**Corrected source(s) for this retake:** '+', '.join(updated_sources)+'. The previous source was superseded; review the replacement before approval.'
     return proposal_item(p,plan)
 
@@ -1907,7 +1933,7 @@ def social_reply(command):
     if q in {'how are you','how are you doing',"how's it going"}:
         return "I'm ready to work with you! What are we creating today?"
     if q in {'thanks','thank you','cheers','ok','okay'}:
-        return "Of course. What would you like to do next?"
+        return "Understood."
     return None
 
 def memory(p):
@@ -2578,9 +2604,10 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
     user-selected references and explicit context. Never analyse unrelated video."""
     selected=list(dict.fromkeys(v for v in chosen if v.suffix.lower() in e.VIDEO))
     recent=role_video_candidates(p,chosen,role_thread(h))
-    local=[]
+    local=[];labels={}
     for f in files(p):
         if Path(f['name']).suffix.lower() not in e.VIDEO:continue
+        labels[f['name']]=f.get('display_name')
         try:local.append(target(p,f['name']))
         except ValueError:continue
     locked=None if locked_voice_names is None else list(dict.fromkeys(target(p,n) for n in locked_voice_names))
@@ -2668,9 +2695,51 @@ def role_selection(p,command,chosen,h,explicit=None,settings=None,scene_text='',
         source=target(p,explicit.get('extension_source'))
         return make(source,[target(p,n) for n in dict.fromkeys(names)],[target(p,n) for n in dict.fromkeys(visual_names)])
     part=re.search(r'\b(?:extend|continue|(?:native\s+)?extension|continuation)\s+(?:(?:of|from|the|original|successful|approved|directly|seamlessly)\s+)*clip\s*#?(\d{1,4}[a-z])\b',source_text,re.I)
-    if len(declarations)>1:
+    # Resolve a named take before any approval, filename hint or recency fallback.
+    # Only read source directives, never a dialogue line or an audio assignment.
+    directive=(r'(?im)^[ \t]*(?:(?:please|generation(?: mode)?[ \t]*:|\d+|native)[ \t]+)*(?:extend|continue|continuation|extension(?:[ \t]+(?:video[ \t]+)?source)?)'
+               r'[ \t:=–—-]+(?:(?:from|of|the|approved|saved|directly|only)[ \t]+)*'
+               r'clip[ \t]*#?(\d+)[ \t,–—_-]*take[ \t]*#?(\d+)\b')
+    pairs={(int(c),int(t)) for c,t in re.findall(directive,command)}
+    if not pairs and not use_latest and not source_hint and not number and not extension_declarations(command):
+        pairs={(int(c),int(t)) for c,t in re.findall(directive,scene_text or '')}
+    if pairs:
+        if len(pairs)!=1:raise ValueError('Which single clip and take should supply the extension?')
+        c,t=next(iter(pairs))
+        if not (1<=c<=9999 and 1<=t<=9999):raise ValueError('Invalid source clip or take number.')
+        if (extension_declarations(command) if re.search(directive,command) else declarations)-{str(c)}:
+            raise ValueError('The script specifies different extension clips.')
+        declarations={str(c)}
+        jobs=clip_jobs(p)
+        blocked=set();available={}
+        def identity(name):
+            m=re.fullmatch(r'clip[ _]*#?(\d+)(?:[ _–—,-]*take[ _]*#?(\d+))?(?:\.mp4)?',name or '',re.I)
+            return (int(m[1]),int(m[2] or 1)) if m else None
+        for tid,row in jobs.items():
+            name=saved_clip(p,tid,row) or row.get('saved') or row.get('extension') or row.get('save_target')
+            if not name:continue
+            if (row.get('deleted_output') or row.get('review_status') in ('rejected','superseded')
+                    or str(row.get('status','')).lower() in ('failed','error','cancelled','canceled','rejected','processing','pending','queued','running')
+                    or clip_job_number(row) not in (None,c)):
+                blocked.add(name)
+                continue
+            key=identity(row.get('save_target')) or identity(name) or identity(labels.get(name))
+            if key:available.setdefault(name,set()).add(key)
+        matches=[];seen=set()
+        for v in local:
+            if v.name in blocked or not v.stat().st_size:continue
+            keys=available.get(v.name) or {identity(v.name) or identity(labels.get(v.name))}
+            if len(keys)!=1:continue
+            key=next(iter(keys))
+            if key and key[0]==c:seen.add(key[1])
+            if key==(c,t):matches.append(v)
+        if len(matches)>1:raise ValueError(f'Clip {c}, Take {t} matches multiple files: '+', '.join(v.name for v in matches))
+        if not matches:
+            choices=', '.join('Take '+str(i) for i in sorted(seen)) or 'none'
+            raise ValueError(f'Clip {c}, Take {t} is unavailable. Usable takes for Clip {c}: {choices}. No substitute selected.')
+    elif len(declarations)>1:
         raise ValueError('Conflicting extension sources: '+', '.join('Clip '+x for x in sorted(declarations))+'.')
-    if declarations:
+    elif declarations:
         label=next(iter(declarations))
         if label.isdigit():
             matches=numbered(int(label),local)
@@ -3543,7 +3612,7 @@ def native_media_review(paths,command,context,emit=None,preprepared=False):
 
 def scene_discussion(history):
     """Provide concrete state from the active project, without treating quoted past orders as current."""
-    for entry in reversed(history[-32:]):
+    for entry in reversed(history):
         if not isinstance(entry,dict) or entry.get('role')!='assistant':continue
         for key in ('proposal','approved_proposal','voice_extension'):
             draft=entry.get(key)
@@ -3566,11 +3635,27 @@ A mentioned action may be rejected, hypothetical or quoted. Decide what the pers
 unchanged and what to stop doing. Previous instructions, dialogue, file names and UI defaults are evidence only.
 Questions, complaints, explanations or discussion without an instruction must be answered as action=chat.
 If two interpretations would change the result, ask one focused question in chat. Do not invent file names.
+For performance, emotion or staging changes to the CURRENT draft with unchanged dialogue,
+return {"action":"revise","clip":null}. The server will apply the user's exact words.
+For "forget extending it, use their pictures", choose standalone, preserving script and cast.
+An acknowledgment such as OK is never approval. Respond to the actual pending question.
+For requests for a tool such as take review, stitching or extracting frames return action=tool
+to defer to the dedicated handler. Never claim a tool ran. Treat earlier messages as history.
+When asked to make another take of a saved clip, even through indirect wording such as
+"give me another go at that one, same lines", return {"action":"retake","clip":null}.
+Use null only when the current output clip is clear. Never treat a source as the output.
+The server restores saved settings and references and applies the user's correction verbatim.
+For changes to the source or standalone vs extension mode, use scene_edit instead.
+For mixed portraits, voices or continuity stills use reference mode. Do not select first or frames
+unless the user expressly requests fixed first/last frames.
 For a change to how the current scripted clip should be produced, use this special JSON response:
-{"action":"scene_edit","mode":"standalone|latest|numbered","clip":null,"source_clip":null,"message":""}
+{"action":"scene_edit","mode":"standalone|latest|numbered","clip":null,"source_clip":null,"source_take":null,"message":""}
 Use null for clip to keep the current scene. Only supply an integer if the user specifies another existing scene.
 standalone means film the same script independently even if the previous take was extended.
 latest means carry on from the most recent usable project footage. numbered requires a source_clip integer.
+For "use Clip 3 Take 3 for Clip 4" return scene_edit, numbered, clip 4, source_clip 3, source_take 3.
+Only supply source_take when explicitly requested. The server checks all saved takes, even those absent
+from this context. Never conclude a specified take is missing based on the abbreviated file list.
 The input clip and the scripted output are different roles. Do not use scene_edit for a new storyline,
 a request to change dialogue, a reference-only task, a question or a change involving other settings.
 For those tasks use the normal Director schema, respecting all explicit constraints. Never imply execution,
@@ -3585,7 +3670,8 @@ def interpret_scene_edit(p,raw,command,h,names,state):
     mode=raw.get('mode')
     clip=raw.get('clip') if raw.get('clip') is not None else state.get('clip')
     source=raw.get('source_clip')
-    if mode not in ('standalone','latest','numbered') or set(raw)-{'action','mode','clip','source_clip','message'}:
+    take=raw.get('source_take')
+    if mode not in ('standalone','latest','numbered') or set(raw)-{'action','mode','clip','source_clip','source_take','message'}:
         return ask('Should I prepare a separate shot or continue the previous video?')
     if (type(clip) is not int or not 1<=clip<=9999 or
             (clip!=state.get('clip') and not re.search(r'(?<!\w)'+str(clip)+r'(?!\w)',command))):
@@ -3593,13 +3679,20 @@ def interpret_scene_edit(p,raw,command,h,names,state):
     if mode=='numbered':
         if type(source) is not int or not 1<=source<=9999 or source==clip:
             return ask('Which earlier clip should supply the footage?')
-    elif source is not None:return ask('Which source should I use, if any?')
+        mentioned={int(x) for x in re.findall(r'\btake\s*#?\s*(\d+)\b',command,re.I)}
+        if take is None and len(mentioned)==1:take=next(iter(mentioned))
+        pairs={(int(c),int(t)) for c,t in re.findall(r'\bclip\s*#?(\d+)[ ,–—_-]*take\s*#?(\d+)\b',command,re.I)}
+        if pairs and (source,take) not in pairs:return ask('Which clip and take should supply the extension?')
+        if (take is not None or mentioned) and (type(take) is not int or take not in mentioned or not 1<=take<=9999):
+            return ask(f'Which take of Clip {source} should I use?')
+    elif source is not None or take is not None:return ask('Which source should I use, if any?')
     try:
         if mode=='standalone':
-            return standalone_proposal(p,f'Make clip {clip} a new scene',h,names)
+            return standalone_proposal(p,f'Make clip {clip} a new scene',h,names,instruction=command)
         script=project_script_index(h)['clips'].get(clip,{}).get('text')
         if not script:return ask(f'I need the script for Clip {clip} to keep its dialogue unchanged.')
         instruction='Extend from the last clip' if mode=='latest' else f'GENERATION: NATIVE EXTENSION OF CLIP {source}'
+        if take is not None:instruction+=f' - Take {take}'
         script=re.sub(r'(?im)^[ \t]*(?:generation(?: mode)?[ \t]*:.*|(?:\d+\s+)?(?:native )?extension (?:video )?source\b.*|(?:native )?extension (?:of|from) clip\b.*)$','',script)
         chosen=[target(p,n) for n in names if Path(n).suffix.lower() in e.IMAGE|{'.wav'}]
         roles=role_selection(p,instruction,chosen,h,scene_text=script,voice_intent=script)
@@ -3607,6 +3700,41 @@ def interpret_scene_edit(p,raw,command,h,names,state):
         return prepare_voice_extension(p,roles,script,h,refine=False)
     except (ValueError,OSError) as exc:return ask(str(exc))
 
+
+def contextual_review(p,command,chosen,h,state,raw):
+    """A model decision can produce an answer or a proposal, never a paid submission."""
+    names=[x.name for x in chosen]
+    action=raw.get('action')
+    def answer(text):return {'role':'assistant','text':text}
+    try:
+        if action=='chat':
+            return answer(str(raw.get('message') or 'Which part of the current scene should change?')[:12000])
+        if action=='scene_edit':
+            item=interpret_scene_edit(p,raw,command,h,names,state)
+            if raw.get('mode')=='standalone':
+                item['standalone_instruction']=command
+                item['standalone_clip']=raw.get('clip') or state.get('clip')
+            return item
+        if action=='retake':
+            n=raw.get('clip') if raw.get('clip') is not None else state.get('clip')
+            if (set(raw)-{'action','message','clip'} or type(n) is not int or not 1<=n<=9999 or
+                (n!=state.get('clip') and not re.search(r'(?<!\w)'+str(n)+r'(?!\w)',command))):
+                return answer('Which saved clip should I remake?')
+            return retake_proposal(p,command,chosen,n)
+        if action=='revise':
+            # Apply creative corrections to the saved draft without rebuilding the cast.
+            draft=next((m.get('proposal') or m.get('approved_proposal') for m in reversed(h)
+                        if m.get('role')=='assistant' and (m.get('proposal') or m.get('approved_proposal'))),None)
+            if (not draft or draft.get('action') not in ('extend','video') or not draft.get('prompt')
+                    or not state.get('clip') or clip_job_number(draft)!=state['clip']
+                    or raw.get('clip') not in (None,state['clip']) or draft.get('images')):
+                return answer('Which saved scene should I apply this correction to?')
+            edit=dict(draft,prompt=draft['prompt']+'\nDirection for this revision, overriding only conflicting details: '+command,
+                      message='Revised Clip '+str(state['clip'])+' for review. Original dialogue and references retained.')
+            return proposal_item(p,clean_director(p,edit,chosen,command,auto_voice=False))
+    except (ValueError,OSError) as exc:
+        return answer(str(exc)+' No render started.')
+    return None
 
 def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False,discussion=None):
     director_stage(emit,'context','Reviewing project context','Reading saved script, character memory and recent jobs')
@@ -3681,7 +3809,7 @@ def director_plan(p,command,chosen,h,emit=None,previous=None,reply_only=False,di
         report['omitted'].extend({'name':x.name,'reason':'Native audio review requires a Google Gemini API key'} for x in wavs)
     context['visual_review']=report
     content[0]['text']=json.dumps(context,ensure_ascii=False)
-    deep=deep or bool(inspect)
+    deep=deep or bool(inspect) or bool(discussion)
     if inspect:context['recent_conversation']=director_history(h,command,True);content[0]['text']=json.dumps(context,ensure_ascii=False)
     if inspect and not report['inspected']:
         return {'action':'chat','message':'I could not read the selected visual media. No image or video was inspected.'+visual_notice(report),'references':[]}
@@ -3763,6 +3891,16 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     # Do not silently discard attached image, video or audio references for generation.
     if action in ('video','extend'):
         refs=list(dict.fromkeys(refs+[x for x in attached if Path(x).suffix.lower() in e.IMAGE|e.VIDEO|{'.wav'}]))
+        # Reconcile inferred frame mode before voice recovery and cast locks.
+        frame_count={'first':1,'frames':2}.get(plan.get('input_mode'))
+        if (action=='video' and frame_count and (auto_voice or plan.get('retake_of'))
+                and str(plan.get('model','seedance-2.5')).startswith('seedance-')
+                and (len(refs)>frame_count or any(Path(x).suffix.lower() not in e.IMAGE for x in refs))
+                and not re.search(r'\b(?:first|start|opening|last|end)(?: and last)?[ -]frame\b',command,re.I)):
+            plan=dict(plan,input_mode='reference')
+            if plan.get('ratio')=='adaptive':
+                return {'action':'chat','message':'These references need a fixed aspect ratio. Should I use 16:9 or 9:16?','references':refs,'prompt':''}
+            plan['message']=str(plan.get('message',''))+'\nUsing reference mode to retain the selected media. The opening frame is not fixed.'
         if auto_voice and (action=='extend' or (plan.get('input_mode','reference') in ('reference','edit') and plan.get('model','seedance-2.5') in e.CUSTOM_AUDIO)) and not re.search(r'\b(?:no (?:voice|audio) references?|without (?:voice|audio) references?|do not use (?:saved )?voices)\b',command,re.I):
             scene=command+'\n'+str(plan.get('prompt',''))
             speakers=plan.get('speakers')
@@ -3862,7 +4000,7 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
             if boundary and boundary['file'] not in refs:
                 refs.append(boundary['file']);result['references']=refs
                 direction=scene_direction(len(existing_images)+1) if boundary.get('scene_sheet') else continuity_frame_direction(len(existing_images)+1,previous)
-                mapped=proposal_prompt(dict(result,model=model,source=previous if action=='extend' else None,input_mode=input_mode))
+                mapped=proposal_prompt(dict(result,model=model,source=previous if action=='extend' else None,input_mode=input_mode),p)
                 if len(mapped)+len(direction)<=min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
                     result['prompt']+=direction;result['boundary_reference']=boundary
                     if boundary.get('scene_sheet'):result['message']+=' Added source views for wardrobe and location. Review the sheet for cast coverage.'
@@ -3912,6 +4050,10 @@ def clean_director(p,plan,chosen,command,auto_voice=True,respect_prompt_settings
     if action in ('video','extend') and input_mode=='reference':
         required_scene_assets(p,command+'\n'+result['prompt'],refs)
     result.update(seconds=sec,resolution=res,ratio=ratio,model=model,input_mode=input_mode,estimate=round(cost+video_cost,4),voice_aliases=voice_aliases(p,refs))
+    if model.startswith('seedance-') and input_mode=='reference':
+        result['image_roles']={r['name']:r['purpose'] for r in reference_mapping(result,p) if r['kind']=='image'}
+        if len(proposal_prompt(result))>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
+            raise ValueError('The script and reference guide exceed the model limit. Shorten the prompt before generation.')
     number=plan.get('clip_number') or prompt_clip_number(command) or prompt_clip_number(plan.get('prompt'))
     if type(number) is not int or not 1<=number<=9999:number=None
     if number:result['clip_number']=number
@@ -3956,7 +4098,7 @@ def manual_plan(p,b):
     return clean_director(p,plan,chosen,command,auto_voice=False)
 
 
-def reference_mapping(plan):
+def reference_mapping(plan,project=None):
     if plan.get('input_mode') in ('first','frames'):
         return [{'label':'First frame' if i==0 else 'Last frame','name':x,'kind':'image'} for i,x in enumerate(plan['references'])]
     refs=plan['references']; imgs=[x for x in refs if Path(x).suffix.lower() in e.IMAGE]; vids=[x for x in refs if Path(x).suffix.lower() in e.VIDEO]; audio=[x for x in refs if x.lower().endswith('.wav')]
@@ -3966,10 +4108,62 @@ def reference_mapping(plan):
         rows += [{'label':(f'<IMAGE_{len(imgs)+i}>' if plan.get('model')=='grok-imagine-video-1.5' else f'@image{len(imgs)+i+1}' if plan.get('model','').startswith('kling') else f'@Image {len(imgs)+i+1}'),'name':x['name'],'kind':'planned_image'} for i,x in enumerate(plan.get('images',[]))]
     rows += [{'label':f'@Video {i+1}','name':x,'kind':'video','source':x==plan.get('source')} for i,x in enumerate(vids)]
     rows += [{'label':f'@Audio {i+1}','name':x,'kind':'audio','character':plan.get('voice_aliases',{}).get(x,'')} for i,x in enumerate(audio)]
+    if plan['action'] in ('video','extend') and plan.get('model','').startswith('seedance-'):
+        # Bind by project file, never script order, upload position, or a guessed face.
+        roles=plan.get('image_roles',{}) if project is None else {}
+        if project is not None:
+            owners={}
+            for alias,group in memory(project).items():
+                if not isinstance(group,list):continue
+                for name in group:
+                    if isinstance(name,str):owners.setdefault(name,{})[alias.casefold()]=alias
+            locks={}
+            for alias,lock in physique_locks(project).items():
+                if not isinstance(lock,dict):continue
+                for kind in ('face','body'):
+                    name=lock.get(kind)
+                    if isinstance(name,str):
+                        owners.setdefault(name,{})[alias.casefold()]=alias
+                        locks.setdefault(name,set()).add(kind)
+            # Only use a loose file when its full label matches a known cast name
+            # or a standard named portrait. A group shot never becomes a face by position.
+            missing=[x['name'] for x in rows if x['kind']=='image' and x['name'] not in owners
+                     and not x['name'].startswith('reference_boundary_')]
+            if missing:
+                display=media_display_names(project)
+                cast=set(memory(project))|set(plan.get('voice_aliases',{}).values())
+                cast.update(scene_reference_names(plan.get('prompt',''),'(?:image|portrait|photo)'))
+                for name in missing:
+                    for alias in cast:
+                        if portrait_label_matches(display.get(name) or name,alias):
+                            owners.setdefault(name,{})[alias.casefold()]=alias
+            for name,aliases in owners.items():
+                if len(aliases)!=1:
+                    roles[name]='Shared reference for '+', '.join(aliases.values())+' — distinguish roles by scripted wardrobe and action. No exclusive face assignment.'
+                    continue
+                alias=' '.join(next(iter(aliases.values())).split())[:80]
+                kinds=locks.get(name,set())
+                if kinds=={'body'}:roles[name]=alias+' — body proportions only. Keep the assigned face.'
+                elif kinds=={'face'}:roles[name]=alias+' — face identity only. Use scripted wardrobe.'
+                elif kinds:roles[name]=alias+' — face and body proportions. Use scripted wardrobe.'
+                else:roles[name]=alias+' — preserve this subject’s appearance and facial features where applicable. Use scripted wardrobe.'
+        for row in rows:
+            name=row['name']
+            if row['kind']=='planned_image':
+                row['purpose']='Planned visual reference for '+name
+            elif row['kind']=='image':
+                if name.startswith('reference_boundary_scene_'):
+                    row['purpose']='Boundary sheet — match each character’s own wardrobe, hair, lighting and location only. No face assignment or split screen.'
+                elif name.startswith('reference_boundary_'):
+                    row['purpose']='Boundary frame — match wardrobe, pose, positions, lighting and location only. Never use as a face master.'
+                elif project is not None and project.name=='Yhe uninvited husband' and name==_WILLIAMS_FACE_MASTER:
+                    row['purpose']='Chief Williams — face only. Use scripted wardrobe.'
+                else:
+                    row['purpose']=roles.get(name,'Unassigned visual — '+name+'. Do not infer a character identity.')
     return rows
 
-def proposal_prompt(plan):
-    rows=reference_mapping(plan)
+def proposal_prompt(plan,project=None):
+    rows=reference_mapping(plan,project)
     def purpose(x):
         if x['kind']=='image' and x['name'].startswith('reference_boundary_scene_'):return ' (source scene wardrobe and setting only, no panels)'
         if x['kind']=='image' and x['name'].startswith('reference_boundary_'):return ' (preceding ending still; scene continuity only, not a master identity)'
@@ -3978,6 +4172,17 @@ def proposal_prompt(plan):
         if x['kind']=='audio':
             return ' (voice of '+x['character']+'; voice only)' if x.get('character') else ' (audio reference only)'
         return ''
+    if any(x.get('purpose') for x in rows):
+        lines=['[Director reference guide]']
+        for x in rows:
+            role=x.get('purpose') or purpose(x).strip(' ()') or 'visual reference only'
+            lines.append(x['label']+' — '+role)
+        lines.append('Keep each face, build, voice and dialogue with its assigned character. Never swap or duplicate people. Show only the scripted cast. Do not display these labels.')
+        lines.append('[/Director reference guide]')
+        # Retakes may reuse a previous automated submission. Replace only our own block.
+        script=re.sub(r'(?ms)^\[Director reference guide\]\n.*?^\[/Director reference guide\]\n?', '',plan['prompt'])
+        prompt=script+'\n'+'\n'.join(lines)
+        return ('Extend '+plan.get('direction','forward')+': '+prompt) if plan['action']=='extend' else prompt
     mapping='; '.join(x['label']+': '+x['name']+purpose(x) for x in rows)
     prompt=plan['prompt']+('\nReference mapping (use only as appropriate): '+mapping if mapping else '')
     return ('Extend '+plan.get('direction','forward')+': '+prompt) if plan['action']=='extend' else prompt
@@ -4019,7 +4224,9 @@ def proposal_item(p,plan):
     kinds=reference_mapping(plan)
     counts={k:sum(x['kind']==k for x in kinds) for k in ('image','video','audio')}
     message=plan['message']+f"\n\nEstimated media cost: ${plan['estimate']:.3f} · {counts['image']} image, {counts['video']} video, {counts['audio']} audio reference(s). Review and approve before generation. Estimate is not a settled charge."
-    return {'role':'assistant','text':message,'director':True,'approval':token,'proposal':dict(plan,mapping=reference_mapping(plan),submitted_prompt=proposal_prompt(plan))}
+    guide=[r['label']+' — '+r['purpose'] for r in kinds if r.get('purpose')]
+    if guide:message+='\n\nImage references for Seedance\n'+'\n'.join(guide)
+    return {'role':'assistant','text':message,'director':True,'approval':token,'proposal':dict(plan,mapping=kinds,submitted_prompt=proposal_prompt(plan))}
 
 def get_proposal(p,token):
     entry=PENDING.get(token)
@@ -5519,7 +5726,7 @@ def production_worker(p,ident):
                                 for n in names:labels.setdefault(n,alias)
                             if p.name=='Yhe uninvited husband' and _WILLIAMS_FACE_MASTER in refs:labels[_WILLIAMS_FACE_MASTER]='Chief Williams (face identity only; scripted wardrobe)'
                             mapping=[f'@Image {k+1}: {labels.get(x.name,x.name)}' for k,x in enumerate(imgs)]+[f'@Audio {k+1}: {labels.get(x.name,x.name)} (voice reference)' for k,x in enumerate(voices)]
-                            if mapping:prompt+='\nReference roles: '+'; '.join(mapping)
+                            if mapping and not (imgs and model.startswith('seedance-')):prompt+='\nReference roles: '+'; '.join(mapping)
                             if job.get('auto_voice'):
                                 locked=job.get('voice_locks',{})
                                 assignments=[f'@Audio{k+1} is exclusively {labels[x.name]}: preserve accent, pitch, timbre and cadence; never assign this voice to another speaker.' for k,x in enumerate(voices) if x.name in labels]
@@ -5529,6 +5736,15 @@ def production_worker(p,ident):
                                 if anchor:prompt+='\nVoice anchor for '+', '.join(anchor)+': where the existing dialogue allows, give each a clean solo 2–3 second spoken line with no overlapping voices or loud music. Preserve the exact script.'
 
                             if len(prompt)>MAX_PRODUCTION_CHARS:raise ValueError('Reference-mapped prompt exceeds the maximum length; no video submitted.')
+                        if imgs and model.startswith('seedance-'):
+                            # Render the same ordered guide after all automatic additions, including boundary sheets.
+                            submitted=[v.name for v in imgs+voices]
+                            mapped=proposal_prompt(dict(action='extend' if source else 'video',source=source,
+                                references=submitted,voice_aliases=voice_aliases(p,submitted),
+                                model=model,prompt=prompt),p)
+                            if len(mapped)>min(MAX_PRODUCTION_CHARS,e.VIDEO_CAPABILITIES[model]['prompt_max']):
+                                raise ValueError('The script and reference guide exceed the model limit. No generation submitted.')
+                            prompt=mapped.removeprefix('Extend forward: ') if source else mapped
                         e.validate_video_settings(model,sec,res,ratio,imgs,voices,[source] if source else []);e.validate_voice_refs(model,voices,imgs,'reference')
                         key=KEYS['argo']
                         if not key:job.update(state='paused',error='Connect ArgoLink, then resume.');production_write(p,job);return
@@ -5917,7 +6133,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b);remaining-=len(b)
     def handle_chat(self,p,b):
         require_project_identity(p,b)
-        command,names=validate_chat_message(b);mode=b.get('mode','local');discussion=None
+        command,names=validate_chat_message(b);mode=b.get('mode','local');discussion=None;interpreted=None
         if p.name in ACTIVE:
             if mode!='director' or b.get('reply_only') is not True or b.get('production_mode') is not None or b.get('creative_workflow') is not None:raise ValueError('Wait for the current production workflow.')
             if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
@@ -5937,15 +6153,44 @@ class Handler(BaseHTTPRequestHandler):
                 item={'role':'assistant','text':single_take_approval_message(result),'take_review_list':True}
                 append_chat_items(p,[{'role':'user','text':command,'attachments':[]},item])
             return self.reply({'ok':True,'chat_reply':item})
-        if mode=='director' and not any(b.get(k) for k in ('reply_only','attachments_only','creative_workflow')) and standalone_correction(command):
+        # A bare clip number may retry a correction after a validation failure.
+        # Stop at newer production instructions, especially a new extension.
+        bare=re.fullmatch(r'(?i)\s*(?:(?:recreate|redo|remake|regenerate) )?clips?\s*#?\s*([1-9]\d{0,3})[.!\s]*',command)
+        retry_standalone=False;retry_instruction=None;missing_cast=False
+        if mode=='director' and bare and not b.get('reference_roles'):
+            n=int(bare[1])
+            for entry in reversed(e.read_chat(p)):
+                if entry.get('role')=='assistant':
+                    draft=entry.get('proposal') or entry.get('approved_proposal') or {}
+                    if 'Please link or select the project references' in entry.get('text',''):missing_cast=True
+                    if entry.get('standalone_clip')==n:
+                        retry_instruction=entry.get('standalone_instruction')
+                        retry_standalone=True
+                        break
+                    if draft or entry.get('voice_extension') or entry.get('task_id'):break
+                elif entry.get('role')=='user':
+                    prior=entry.get('text','')
+                    if bare[0].strip().lower()==prior.strip().lower():continue
+                    if missing_cast and re.search(r'\bnew scene instead of (?:native )?extension\b',prior,re.I):
+                        mentioned=re.findall(r'\bclips?\s*#?\s*(\d+)\b',prior,re.I)
+                        active=(scene_discussion(e.read_chat(p)) or {}).get('clip')
+                        if (mentioned==[str(n)] or (not mentioned and active==n)):
+                            retry_standalone=True;retry_instruction=prior
+                        break
+                    retry_standalone=bool(standalone_correction(prior) and re.search(r'\bclips?\s*#?\s*'+str(n)+r'\b',prior,re.I))
+                    break
+        if mode=='director' and not any(b.get(k) for k in ('reply_only','attachments_only','creative_workflow')) and (retry_standalone or standalone_correction(command)):
             h=e.read_chat(p)
             # Supersede any old extension approval even when reference repair is incomplete.
             with LOCK:
                 for token,entry in list(PENDING.items()):
                     if entry[0]==p.name and entry[1].get('action')=='extend':PENDING.pop(token,None)
-            try:item=standalone_proposal(p,command,h,names)
+            try:item=standalone_proposal(p,command,h,names,instruction=retry_instruction)
             except (ValueError,OSError) as exc:
                 item={'role':'assistant','text':'Standalone scene requested. '+str(exc)}
+            requested=re.search(r'\bclips?\s*#?\s*(\d+)\b',command,re.I)
+            item['standalone_instruction']=retry_instruction or command
+            item['standalone_clip']=int(requested[1]) if requested else item.get('proposal',{}).get('clip_number')
             append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
             return self.reply({'ok':True,'chat_reply':item,'references':item.get('proposal',{}).get('references',[])})
         # Extraction is independent of any unresolved video roles in chat history.
@@ -6042,6 +6287,43 @@ class Handler(BaseHTTPRequestHandler):
                 if recalled is not None:
                     append_chat_items(p,[{'role':'user','text':command,'attachments':names},recalled])
                     return self.reply({'ok':True,'chat_reply':recalled})
+            # Interpret free-form follow-ups before inherited extension roles and canned replies.
+            # Structured workflows and exact asset operations retain their own validators.
+            if (not screenplay and explicit is None and not b.get('reference_roles_only')
+                    and not script_headings(command) and not extension_declarations(command)
+                    and not frame_request(command) and not numbered_join_request(command)
+                    and not new_scene_header(command) and cfg.get('action') in (None,'extend')
+                    and not re.fullmatch(r'(?i)\s*(?:please )?(?:recreate|redo|remake|retake|regenerate) clip \d+[.! ]*',command)
+                    and KEYS.get('argo')):
+                state=scene_discussion(h)
+                if state:
+                    state['recent_turns']=[{'role':m.get('role'),'text':str(m.get('text',''))[:650]}
+                                          for m in h[-8:] if m.get('role') in ('user','assistant')]
+                    state['selected_files']=names
+                    interpreted=director_plan(p,command,chosen,h,discussion=state)
+                    item=contextual_review(p,command,chosen,h,state,interpreted)
+                    if item is not None:
+                        append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
+                        return self.reply({'ok':True,'chat_reply':item,'keep_references':not bool(item.get('approval')),
+                                           'references':item.get('proposal',{}).get('references',names)})
+                    if interpreted.get('action')=='tool':interpreted=None
+            # A complete, unambiguous source correction needs no model or filename guess.
+            correction=re.fullmatch(
+                r'(?i)\s*(?:please\s+)?(?:(?:use|extend|continue|extend from|continue from)\s+)?'
+                r'clip\s*#?(\d{1,4})[ ,–—_-]*take\s*#?(\d{1,4})'
+                r'(?:\s+as\s+(?:the\s+)?(?:native\s+)?(?:extension\s+)?source)?'
+                r'(?:\s+(?:for|to extend)\s+clip\s*#?(\d{1,4}))?[.!\s]*',command)
+            if (correction and explicit is None and not screenplay and not b.get('reference_roles_only')
+                    and not b.get('reply_only') and cfg.get('action') in (None,'extend')):
+                state=scene_discussion(h)
+                if correction[3] and not state:state={'clip':int(correction[3])}
+                if state and (correction[3] or state.get('mode')=='extend'):
+                    edit=dict(action='scene_edit',mode='numbered',source_clip=int(correction[1]),
+                              source_take=int(correction[2]),clip=int(correction[3]) if correction[3] else None)
+                    item=interpret_scene_edit(p,edit,command,h,names,state)
+                    append_chat_items(p,[{'role':'user','text':command,'attachments':names},item])
+                    return self.reply({'ok':True,'chat_reply':item,'keep_references':not bool(item.get('approval')),
+                                       'references':item.get('proposal',{}).get('references',[])})
             brief_number=brief_clip_request(command)
             stored_scene=project_script_index(h)['clips'].get(brief_number) if brief_number is not None else None
             pending=pending_voice_roles(h)
@@ -6076,7 +6358,7 @@ class Handler(BaseHTTPRequestHandler):
                     if cfg.get('action')=='extend':
                         b=dict(b,production_mode=None)
                         cfg={}
-            if role_flow and not fresh and cfg.get('action') not in ('image','video') and not (not cfg and full_screenplay_message(command)):
+            if role_flow and not retake_number(command) and not fresh and cfg.get('action') not in ('image','video') and not (not cfg and full_screenplay_message(command)):
                 original_command=command;roles=None;prior={} if part_header else dict(pending or {})
                 # A source correction or voice-only assignment must not replace
                 # a saved screenplay or reinterpret an audio clip as footage.
@@ -6246,7 +6528,19 @@ class Handler(BaseHTTPRequestHandler):
                 emit=self.stream_emitter()
             instruction=command
             if fixed:instruction+='\nExplicit production settings selected by the user: '+json.dumps(fixed)+'. Prepare a paid media proposal for review only, honoring those settings; do not execute local actions. For extension preserve the specified direction and boundary continuity.'
-            raw=director_plan(p,instruction,chosen,h,emit,discussion=discussion)
+            if not fixed and not screenplay and not discussion and not script_headings(command):
+                discussion=scene_discussion(h) or {'clip':None,'mode':'unspecified'}
+            raw=interpreted or director_plan(p,instruction,chosen,h,emit,discussion=discussion)
+            if discussion and not fixed and raw.get('action')=='retake':
+                n=raw.get('clip')
+                if n is None:n=discussion.get('clip')
+                if (type(n) is not int or not 1<=n<=9999 or
+                        (n!=discussion.get('clip') and not re.search(r'(?<!\w)'+str(n)+r'(?!\w)',command))):
+                    item={'role':'assistant','text':'Which saved clip should I remake?'}
+                else:
+                    item=retake_proposal(p,command,chosen,n)
+                append_chat_items(p,[new,item])
+                return self.reply({'ok':True,'chat_reply':item,'keep_references':not bool(item.get('approval'))})
             if discussion and raw.get('action')=='scene_edit':
                 item=interpret_scene_edit(p,raw,command,h,names,discussion)
                 append_chat_items(p,[new,item])
@@ -6611,6 +6905,8 @@ class Handler(BaseHTTPRequestHandler):
                         if p.name in ACTIVE:raise ValueError('A director workflow is already running.')
                         if not KEYS['argo']:raise ValueError('Connect ArgoLink first.')
                         approved=edited_proposal(p,get_proposal(p,t),b)
+                        if item[1].get('image_roles') and approved.get('image_roles')!=item[1]['image_roles']:
+                            raise ValueError('Image assignments changed since review. Refresh the proposal to verify the new guide. No render started.')
                         check_current_sources(p,[approved.get('source')]+approved.get('references',[])+approved.get('visual_sources',[]))
                         PENDING.pop(t);record_typed_approval(p,approval);append(p,{'role':'assistant','text':'Approved production prompt and references.','approved_proposal':dict(approved,mapping=reference_mapping(approved),submitted_prompt=proposal_prompt(approved))});start_director(p,approved);return self.reply({'ok':True})
                     if item[1].get('bulk_takes'):
