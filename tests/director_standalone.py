@@ -157,6 +157,12 @@ with tempfile.TemporaryDirectory() as d:
     assert set(standalone['references'])=={rich,'stored.png'} and not standalone.get('source')
     assert 'who are you begging' in standalone['prompt'] and 'voice references' not in standalone['prompt']
     assert all(n in standalone['submitted_prompt'] for n in ['Richard —','Dexy —'])
+    history.extend([dict(role='user',text=q),dict(role='assistant',text='Please link or select the project references for Dexy portrait, Richard portrait. No render started.')])
+    q='Recreate clip 4'
+    retry=replay(p)['proposal']
+    assert set(retry['references'])=={rich,'stored.png'} and retry['action']=='video' and not retry.get('source')
+    q=history[-2]['text']
+    del history[-2:]
     duplicate=p/'Media'/'Dexy_portrait.png'
     duplicate.write_bytes(b'other')
     assert 'choose a saved version' in pictures()['text']
